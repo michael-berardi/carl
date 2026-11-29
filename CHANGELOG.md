@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.19.3 (2026-11-28)
+
+- **Group work requests keep their Telegram message IDs.** Telegram group messages now include `#<message_id>` in the sender header so the agent can cite the triggering message without an extra history call. When `work_queue` is called in a group with no `message_ids`, Carl falls back to the triggering message ID from the current turn's conversation history (race-safe against later group chatter, skipped for direct-chat calls and already-queued IDs) and attaches any files from that message. `WorkLedger.markQueued` now records every successful job even when `ids` is empty without writing `lastQueuedId: 0`, and handles malformed ledger records safely.
+
 ## 0.19.2 (2026-11-26)
 
 - **Stronger UltraCompress release checks.** Regression tests now prove that, on the live path, the `vcc` policy and a model outside the configured image providers never start the CLI, and mutation checks confirm the frame-data and no-resend tests fail on the broken adapter. `vendor/ultracompress/UPSTREAM.txt` now describes the real Carl differences: snapshots and stats use `ULTRACOMPRESS_STATE_ROOT`, recall is confined to Carl's session root, and the settings-path override is test-only. Command names remain the same as upstream. No runtime behavior changed in this release.

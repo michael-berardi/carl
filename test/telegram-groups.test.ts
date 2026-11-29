@@ -46,7 +46,7 @@ test("in a listed group Carl answers listed members only when addressed, names t
   tg.groupMessage(GROUP, MEMBER, "just chatting with the team");              // not addressed: ignored
   tg.groupMessage(GROUP, OTHER_MEMBER, "plain message from Lee");                   // not addressed: ignored
   tg.groupMessage(GROUP, STRANGER, "@carl_test_bot hello", { firstName: "X" });   // not a member: ignored
-  tg.groupMessage(GROUP, MEMBER, "@carl_test_bot the fee is USD 185", { firstName: "Dana" }); // addressed: answered
+  const feeId = tg.groupMessage(GROUP, MEMBER, "@carl_test_bot the fee is USD 185", { firstName: "Dana" }); // addressed: answered
   tg.groupMessage(-1, MEMBER, "@carl_test_bot other group");                         // member, but not in this group: ignored
   tg.groupMessage(GROUP, MEMBER, "/model claude", { firstName: "Dana" });       // operator command: refused
   tg.groupMessage(GROUP, OP, "@carl_test_bot status please", { firstName: "Alex" }); // operator in the group: answered
@@ -55,7 +55,7 @@ test("in a listed group Carl answers listed members only when addressed, names t
   await new Promise((r) => setTimeout(r, 400));
 
   assert.equal(asked.length, 3, `only addressed member/operator messages reach the brain: ${JSON.stringify(asked)}`);
-  assert.match(asked[0].text, /^\[from Dana \(reviewer\) \(Dana\)\]/);
+  assert.match(asked[0].text, new RegExp(`^\\[from Dana \\(reviewer\\) \\(Dana\\) #${feeId}\\]`));
   assert.match(asked[0].text, /the fee is USD 185/);
   assert.equal(asked[0].member, "Dana (reviewer)", "a member's words are marked, so they never approve operator-only tools");
   assert.match(asked[1].text, /^\[from the operator/);

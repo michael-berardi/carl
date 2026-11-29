@@ -44,22 +44,60 @@ export class WorkLedger {
   }
   /** Highest group message id already turned into queued work, if any. */
   lastQueued(chat: number): number | undefined {
-    try { return JSON.parse(readFileSync(this.file(chat), "utf8")).lastQueuedId; } catch { return undefined; }
+    try {
+      const id = JSON.parse(readFileSync(this.file(chat), "utf8"))?.lastQueuedId;
+      return Number.isSafeInteger(id) ? id : undefined;
+    } catch { return undefined; }
   }
   /** Jobs Carl queued for this group, oldest first: its own record of what work_queue returned. */
   jobs(chat: number): { job: string; ids: number[]; at: string }[] {
-    try { return JSON.parse(readFileSync(this.file(chat), "utf8")).jobs ?? []; } catch { return []; }
+    try {
+      const jobs = JSON.parse(readFileSync(this.file(chat), "utf8"))?.jobs;
+      return Array.isArray(jobs) ? jobs.filter((j) => j && typeof j === "object").map((j) => ({ ...j, ids: Array.isArray(j.ids) ? j.ids : [] })) : [];
+    } catch { return []; }
   }
   markQueued(chat: number, ids: number[], job: string): void {
     const f = this.file(chat);
     mkdirSync(join(this.home, "groups", String(chat)), { recursive: true, mode: 0o700 });
-    let cur: { lastQueuedId?: number; jobs?: { job: string; ids: number[]; at: string }[] } = {};
-    try { cur = JSON.parse(readFileSync(f, "utf8")); } catch { /* first */ }
-    const last = Math.max(cur.lastQueuedId ?? 0, ...ids);
-    const jobs = [...(cur.jobs ?? []), { job, ids, at: new Date().toISOString() }].slice(-200);
+    let cur: { lastQueuedId?: unknown; jobs?: unknown } = {};
+    try { cur = JSON.parse(readFileSync(f, "utf8")) ?? {}; } catch { /* first */ }
+    if (typeof cur !== "object") cur = {};
+    // An empty ids list means "this job came from no particular message": it still gets a record, and it must not
+    // invent a lastQueuedId of 0 or move the pointer backwards. A brand-new or damaged record has no pointer yet.
+    const prev = Number.isSafeInteger(cur.lastQueuedId) ? cur.lastQueuedId as number : undefined;
+    const last = ids.length ? Math.max(prev ?? 0, ...ids) : prev;
+    const jobs = [...(Array.isArray(cur.jobs) ? cur.jobs : []), { job, ids, at: new Date().toISOString() }].slice(-200);
     writeFileSync(`${f}.tmp`, JSON.stringify({ lastQueuedId: last, jobs }, null, 2), { mode: 0o600 });
     renameSync(`${f}.tmp`, f);
   }
+}
+
+/** Carl's header on a group message handed to the agent, always its first line: `[from <who> #<message id>]`. */
+const GROUP_HEADER = /^\[from [^\n]* #(\d+)\](?:\n|$)/;
+/** Carl's own corrective prompt within a turn (workStatusCheck); it carries no group message. */
+const CARL_CHECK = "[Carl check, not from the group]";
+
+/**
+ * The group message the running turn answers: the newest user message of this conversation, which in a group is
+ * the triggering message or a follow-up steered into the turn. Read from the conversation itself, not the group
+ * archive: the archive also holds later messages from anyone in the chat (or another topic), which a turn never saw.
+ * Carl's own reply checks are skipped; any other user message without the header ends the search, so a message
+ * from an earlier turn is never picked.
+ */
+export function triggeringMessageId(ctx: unknown): number | undefined {
+  let branch: unknown;
+  try { branch = (ctx as any)?.sessionManager?.getBranch?.(); } catch { return undefined; }
+  if (!Array.isArray(branch)) return undefined;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const m = branch[i]?.type === "message" ? branch[i].message : undefined;
+    if (m?.role !== "user") continue;
+    const text: string = typeof m.content === "string" ? m.content
+      : Array.isArray(m.content) ? m.content.find((c: any) => c?.type === "text" && typeof c.text === "string")?.text ?? "" : "";
+    if (text.startsWith(CARL_CHECK)) continue;
+    const id = Number(text.match(GROUP_HEADER)?.[1]);
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+  }
+  return undefined;
 }
 
 export function runWorkCommand(argv: string[], req: WorkRequest | Record<string, unknown>, timeoutMs = 120_000): Promise<string> {
@@ -168,14 +206,21 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
       parameters: Type.Object({
         title: Type.String({ description: "short job title, e.g. 'Example: feedback'" }),
         request: Type.String({ description: "the requests to act on, faithful to what was said, grouped by site or topic" }),
-        message_ids: Type.Array(Type.Number(), { description: "the group message ids these requests come from" }),
+        message_ids: Type.Array(Type.Number(), { description: "the group message ids these requests come from (a group message shows its id as #<id> in its [from …] line)" }),
         requested_by: Type.String({ description: "who asked for the work to be queued" }),
         chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group to work for" })),
       }),
       async execute(_id, p, _signal, _update, ctx) {
         const { chat, project, inGroup } = groupFor(ctx, p.chat, "queued");
         if (!p.title.trim() || !p.request.trim()) throw new Error("title and request are required");
-        const ids = p.message_ids.filter((n) => Number.isSafeInteger(n));
+        let ids = [...new Set(p.message_ids.filter((n) => Number.isSafeInteger(n) && n > 0))];
+        // The group header names the triggering message, but the model can still call work_queue with an empty list.
+        // In a group turn, that turn's own triggering message stands in; never one a recorded job already cites, and
+        // never from the operator's direct chat, whose messages are not group messages.
+        if (!ids.length && inGroup) {
+          const trigger = triggeringMessageId(ctx);
+          if (trigger !== undefined && !ledger.jobs(chat).some((j) => Array.isArray(j.ids) && j.ids.includes(trigger))) ids = [trigger];
+        }
         const req: WorkRequest = { chat, project, title: p.title.trim(), request: p.request.trim(), messageIds: ids, requestedBy: p.requested_by.trim() || "unknown", files: filesForMessages(cfg.home, chat, ids) };
         let out: string;
         try {
@@ -190,7 +235,7 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
           };
         }
         const job = out.match(/\bJ-\d+\b/)?.[0] ?? "";
-        if (ids.length) ledger.markQueued(chat, ids, job || out.slice(0, 80));
+        ledger.markQueued(chat, ids, job || out.slice(0, 80));
         return ok(job ? `Queued ${job}. ${out}` : out);
       },
     }),

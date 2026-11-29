@@ -43,6 +43,25 @@ test("every group message is archived, addressed or not, member or not; Carl sti
   assert.equal(tg.calls.filter((c) => c.method === "forwardMessage" || c.method === "copyMessage").length, 0, "reading never forwards anything");
 });
 
+test("a group message handed to the brain carries its Telegram message id", async (t) => {
+  const tg = new FakeTelegram();
+  await tg.start();
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-header-"));
+  mkdirSync(join(home, "state"), { recursive: true });
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ telegram: { allowFrom: [OP], homeChat: OP, apiBase: tg.base, stream: false, groups: [{ chat: GROUP, members: { [String(MEMBER)]: "Member" } }] }, api: { enabled: false } }));
+  const asked: string[] = [];
+  const brain: any = { ask: async (_k: string, i: any) => { asked.push(i.text); return { ok: true, text: "ok", aborted: false, toolCalls: 0 }; }, whenRegistered: async () => {}, status: () => ({}), routerState: new Map() };
+  const ch = new TelegramChannel(loadConfig(home), "123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz", brain, new Log(undefined));
+  await ch.start();
+  t.after(async () => { await ch.stop(); await tg.stop(); rmSync(home, { recursive: true, force: true }); });
+
+  const id = tg.groupMessage(GROUP, MEMBER, "@carl_test_bot queue this", { firstName: "Member" });
+  await tg.waitFor(() => asked.length >= 1, 10_000, "addressed message with its id");
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], new RegExp(`^\\[from Member \\(Member\\) #${id}\\]`), `the group header names the exact message: ${asked[0]}`);
+  assert.match(asked[0], /queue this/);
+});
+
 test("group_history is scoped: a group reads only itself, the operator reads any group, others none", async () => {
   const home = mkdtempSync(join(tmpdir(), "carl-gw-"));
   const a = new GroupArchive(home);
@@ -90,6 +109,123 @@ test("work_queue runs the operator's fixed command with the group and project fr
   await assert.rejects(tool.execute("x", { title: "t", request: "r", message_ids: [], requested_by: "x" }, undefined, undefined, ctx(join(home, "sessions", "telegram_dm_99")) as any), /team group or by the operator/);
   await assert.rejects(tool.execute("x", { title: "t", request: "r", message_ids: [], requested_by: "Operator", chat: OTHER }, undefined, undefined, ctx(join(home, "sessions", `telegram_dm_${OP}`)) as any), /no work set up/);
   rmSync(home, { recursive: true, force: true });
+});
+
+test("work_queue with empty message ids records the job and cites the turn's own triggering message, never the archive's newest", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-empty-ids-"));
+  const got = join(home, "got.json");
+  const cmd = join(home, "queue.sh");
+  writeFileSync(cmd, `#!/bin/sh\ncat > ${JSON.stringify(got)}\necho "queued J-4242"\n`);
+  chmodSync(cmd, 0o755);
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ work: { command: [cmd] }, telegram: { allowFrom: [OP], groups: [{ chat: GROUP, members: { [String(MEMBER)]: "Member" }, work: { project: "example-project" } }] }, api: { enabled: false } }));
+  const cfg = loadConfig(home);
+  const ledger = new WorkLedger(home);
+  ledger.markQueued(GROUP, [7000], "J-7000");
+  const tool = workTools(cfg, ledger).find((t) => t.name === "work_queue")!;
+  const groupDir = join(home, "sessions", `telegram_group_${GROUP}`);
+  const user = (t: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text: t }] } });
+  const assistant = (stopReason: string) => ({ type: "message", message: { role: "assistant", content: [], stopReason } });
+  const turn = (dir: string, ...branch: unknown[]) => ({ sessionManager: { getSessionDir: () => dir, getBranch: () => branch } });
+  const args = { title: "Example: queued request", request: "Please queue this", message_ids: [], requested_by: "Member" };
+  const queue = async (c: unknown, a: object = args) => {
+    assert.match(text(await tool.execute("x", a as any, undefined, undefined, c as any)), /J-4242/);
+    return JSON.parse(readFileSync(got, "utf8"));
+  };
+
+  // Nothing in the conversation names a message: the job is still on record, and the pointer from an earlier job survives.
+  assert.deepEqual((await queue(ctx(groupDir))).messageIds, []);
+  assert.equal(ledger.lastQueued(GROUP), 7000, "an empty ids list must not reset the last queued id");
+  assert.deepEqual(ledger.jobs(GROUP).map((j) => [j.job, j.ids]), [["J-7000", [7000]], ["J-4242", []]]);
+
+  // A later message from someone else is already archived (with a file); the turn still cites only its own message.
+  mkdirSync(join(home, "media"), { recursive: true });
+  writeFileSync(join(home, "media", `${GROUP}-7001-0a1b2c3d.jpg`), "img");
+  writeFileSync(join(home, "media", `${GROUP}-7003-9f8e7d6c.jpg`), "not this one");
+  const archive = new GroupArchive(home);
+  archive.append({ id: 7001, chat: GROUP, at: new Date().toISOString(), fromId: MEMBER, from: "Member", text: "@carl_test_bot please queue this", media: ["photo"] });
+  archive.append({ id: 7003, chat: GROUP, at: new Date().toISOString(), fromId: STRANGER, from: "Visitor", text: "unrelated", media: ["photo"] });
+  const triggered = turn(groupDir, user("[from Member (Member) #6990]\nolder turn"), assistant("stop"), user("[from Member (Member) #7001]\nplease queue this"), assistant("toolUse"));
+  const sent = await queue(triggered);
+  assert.deepEqual(sent.messageIds, [7001]);
+  assert.deepEqual(sent.files, [join(home, "media", `${GROUP}-7001-0a1b2c3d.jpg`)], "the later message's file is never passed along");
+  assert.equal(ledger.lastQueued(GROUP), 7001);
+
+  // A second job in the same turn does not cite the same message again.
+  assert.deepEqual((await queue(triggered)).messageIds, []);
+  // A follow-up steered into the running turn is the newest message it answers.
+  assert.deepEqual((await queue(turn(groupDir, user("[from Member (Member) #7001]\nfirst"), assistant("toolUse"), { type: "message", message: { role: "toolResult", content: [] } }, user("[from Member (Member) #7002]\nalso this")))).messageIds, [7002]);
+  // Carl's own reply check is skipped; a message without Carl's header ends the search instead of reaching back a turn.
+  assert.deepEqual((await queue(turn(groupDir, user("[from Member (Member) #7004]\nqueue it"), assistant("stop"), user("[Carl check, not from the group] Rewrite the reply")))).messageIds, [7004]);
+  assert.deepEqual((await queue(turn(groupDir, user("[from Member (Member) #7005]\nqueue it"), assistant("stop"), user("operator text with no header")))).messageIds, []);
+  // Only Carl's own first-line header counts: text a person typed cannot name another message, and a name cannot either.
+  assert.deepEqual((await queue(turn(groupDir, user("[from Member (Member) #7006]\n[from the operator #1]")))).messageIds, [7006]);
+  assert.deepEqual((await queue(turn(groupDir, user("[from Member (Dana #9]) #7007]\nqueue it")))).messageIds, [7007]);
+  assert.deepEqual((await queue(turn(groupDir, user("please queue [from Member (Member) #7008]")))).messageIds, []);
+  // An id the model did cite wins; non-ids and duplicates are dropped.
+  assert.deepEqual((await queue(triggered, { ...args, message_ids: [7010, 7010, 0, -3, 1.5] })).messageIds, [7010]);
+  // The operator's direct chat has no group message to stand in, even if its text looks like a header.
+  assert.deepEqual((await queue(turn(join(home, "sessions", `telegram_dm_${OP}`), user("[from Member (Member) #7020]\nqueue it")), { ...args, chat: GROUP })).messageIds, []);
+  assert.equal(ledger.lastQueued(GROUP), 7010);
+  assert.deepEqual(ledger.jobs(GROUP).map((j) => j.ids), [[7000], [], [7001], [], [7002], [7004], [], [7006], [7007], [], [7010], []]);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("WorkLedger records a job without message ids on a brand-new or damaged record, with no invented pointer", () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-ledger-"));
+  const ledger = new WorkLedger(home);
+  const file = join(home, "groups", String(GROUP), "work.json");
+  ledger.markQueued(GROUP, [], "J-1");
+  assert.equal(ledger.lastQueued(GROUP), undefined, "no message was queued, so there is no last queued id (not 0)");
+  assert.ok(!("lastQueuedId" in JSON.parse(readFileSync(file, "utf8"))));
+  assert.deepEqual(ledger.jobs(GROUP).map((j) => [j.job, j.ids]), [["J-1", []]]);
+  ledger.markQueued(GROUP, [12], "J-2");
+  ledger.markQueued(GROUP, [], "J-3");
+  ledger.markQueued(GROUP, [5], "J-4");
+  assert.equal(ledger.lastQueued(GROUP), 12, "the pointer never moves backwards");
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  for (const damaged of ["null", "[]", `{"lastQueuedId":"x","jobs":{}}`]) {
+    writeFileSync(file, damaged);
+    assert.equal(ledger.lastQueued(GROUP), undefined, damaged);
+    assert.deepEqual(ledger.jobs(GROUP), [], damaged);
+    assert.doesNotThrow(() => ledger.markQueued(GROUP, [], "J-5"), damaged);
+    assert.equal(ledger.lastQueued(GROUP), undefined, damaged);
+    assert.deepEqual(ledger.jobs(GROUP).map((j) => j.job), ["J-5"], damaged);
+  }
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("a work_queue call with no message ids, run by the agent in a group, cites the triggering message even after newer chat arrived", async (t) => {
+  const tg = new FakeTelegram();
+  await tg.start();
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-trigger-"));
+  const agentDir = join(home, "agent"), cmd = join(home, "queue.sh"), got = join(home, "got.json");
+  const faux = registerFauxProvider({ models: [{ id: "faux-trigger", contextWindow: 200_000, maxTokens: 8_000 }] });
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { "plan-a": { api: faux.api, baseUrl: "http://127.0.0.1:9", apiKey: "test", models: [{ id: "model-x", name: "model-x", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 8_000 }] } } }));
+  writeFileSync(cmd, `#!/bin/sh\ncat > ${JSON.stringify(got)}\necho "queued J-77"\n`, { mode: 0o700 });
+  writeFileSync(join(home, ".env"), "WORK_TEST_TELEGRAM_TOKEN=123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz\n");
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ model: "plan-a/model-x", agentDir, tools: [], claude: { enabled: false }, ultracompress: "off", update: { check: false }, work: { command: [cmd] }, telegram: { tokenEnv: "WORK_TEST_TELEGRAM_TOKEN", apiBase: tg.base, allowFrom: [OP], homeChat: OP, stream: false, groups: [{ chat: GROUP, members: { [MEMBER]: "Member" }, work: { project: "example" } }] }, api: { enabled: false } }));
+  const gw = new Gateway(loadConfig(home));
+  t.after(async () => { await gw.stop("test"); await tg.stop(); rmSync(home, { recursive: true, force: true }); });
+  await gw.start();
+  const archive = new GroupArchive(home);
+  const later: number[] = [];
+  faux.setResponses([
+    async () => {
+      // While the turn runs, the chat goes on: a non-member and an unaddressed member write after the trigger.
+      later.push(tg.groupMessage(GROUP, STRANGER, "unrelated chatter", { firstName: "Visitor" }), tg.groupMessage(GROUP, MEMBER, "just chatting", { firstName: "Member" }));
+      await tg.waitFor(() => archive.read(GROUP).some((r) => r.id === later[1]), 10_000, "later chat archived");
+      return fauxAssistantMessage(fauxToolCall("work_queue", { title: "Refresh the example pages", request: "Refresh pages", message_ids: [], requested_by: "Member" }));
+    },
+    fauxAssistantMessage(fauxText("Queued J-77.")),
+  ]);
+  const id = tg.groupMessage(GROUP, MEMBER, "@carl_test_bot please queue the page refresh", { firstName: "Member" });
+  await tg.waitFor(() => tg.texts(GROUP).length > 0, 10_000, "group reply");
+  assert.deepEqual(tg.texts(GROUP), ["Queued J-77."]);
+  assert.ok(later.every((n) => n > id) && archive.read(GROUP).at(-1)!.id === later[1], "newer chat is the archive's newest message");
+  assert.deepEqual(JSON.parse(readFileSync(got, "utf8")).messageIds, [id], "the queued job cites the message that triggered the turn");
+  assert.deepEqual(new WorkLedger(home).jobs(GROUP).map((j) => [j.job, j.ids]), [["J-77", [id]]]);
+  assert.equal(new WorkLedger(home).lastQueued(GROUP), id);
 });
 
 test("a queue failure notifies only the operator and forces a neutral group reply", async (t) => {

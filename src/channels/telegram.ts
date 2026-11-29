@@ -362,8 +362,9 @@ export class TelegramChannel {
       notes.push(`[attachment could not be fetched: ${(e as Error).message}]`);
     }
     if (m.reply_to_message?.text) notes.unshift(`[replying to: "${m.reply_to_message.text.slice(0, 400)}"]`);
-    // In a group, every message names its sender: several people share one conversation.
-    if (m.chat.type !== "private") notes.unshift(`[from ${who.member ?? "the operator"}${m.from?.first_name ? ` (${[m.from.first_name, m.from.last_name].filter(Boolean).join(" ")})` : ""}]`);
+    // In a group, every message names its sender and its own id: several people share one conversation, and a
+    // work_queue call must be able to cite the message that triggered the turn without a separate history lookup.
+    if (m.chat.type !== "private") notes.unshift(`[from ${who.member ?? "the operator"}${m.from?.first_name ? ` (${[m.from.first_name, m.from.last_name].filter(Boolean).join(" ")})` : ""} #${m.message_id}]`);
     const body = [...notes, text].filter(Boolean).join("\n");
     if (!body && !images.length) return handed();
     await this.converse(m, key, { text: body || "(image)", images: images.length ? images : undefined, source: "telegram", member: who.member }, handed);
