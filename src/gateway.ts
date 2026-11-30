@@ -125,7 +125,7 @@ export class Gateway {
     const groupTools = (): ToolDefinition[] => {
       if (!cfg.telegram.enabled || !cfg.telegram.groups.length) return [];
       const ledger = new WorkLedger(cfg.home);
-      return [groupHistoryTool(new GroupArchive(cfg.home), cfg.telegram.allowFrom, (chat) => ledger.lastQueued(chat)), ...workTools(cfg, ledger, (request, cause) => this.tellWorkQueueFailure(request, cause))];
+      return [groupHistoryTool(new GroupArchive(cfg.home), cfg.telegram.allowFrom, (chat) => ledger.lastQueued(chat)), ...workTools(cfg, ledger, (request, cause) => this.tellWorkQueueFailure(request, cause), (dir) => this.brain.workSenderFor(dir))];
     };
     this.brain = new Brain(cfg, this.psyche, this.log, () => [...carlTools(this.psyche, this.scheduler, outbox, Object.keys(cfg.post.accounts).length ? this.post : undefined, this.brain.shellSandbox), ...moduleAskTools(cfg, asks), ...groupTools()], { shared: true });
     this.brain.replyCheck = workStatusCheck(cfg);

@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.20.0 (2026-11-30)
+
+- **Per-group work permissions.** A Telegram group's `work` can now list `allowFrom`, the numeric Telegram user ids of the members who may queue or stop that group's work. The operator (`telegram.allowFrom`) always may; `[]` means the operator only; without `allowFrom` every member may, exactly as before. The ids are validated at load (positive whole numbers only, duplicates dropped) with an error that names `telegram.groups[i].work.allowFrom`.
+- **Checked against the verified sender, for the whole turn.** The Telegram channel passes each message's own sender id to the brain, which records every sender of a running turn, including anyone whose message is steered into it. In a group with `allowFrom`, `work_queue` and `work_stop` refuse unless every one of those senders is the operator or listed, so an unlisted member cannot borrow a listed member's or the operator's turn, and a name the model writes in `requested_by` never counts. A refusal happens before the queue or stop command runs, records nothing in the work ledger, and is not reported to the operator as a queue failure; with no known sender the tools refuse. The operator's direct chat, the CLI, the API and schedules act as before.
+- **The group knows its own policy.** A group conversation whose work has `allowFrom` gets one line in its system prompt naming who may queue or stop work there: the operator and that group's own listed members, never another group's.
+
 ## 0.19.5 (2026-11-30)
 
 - **Hardened multi-login Claude failover and model fallback.** `streamClaude` now recognizes text-only rate-limit, usage-limit, quota, billing, and auth-expired refusals (status-gated so HTTP 400/500 errors do not falsely switch logins), skips warm-spare cold retries on account refusals, normalizes trailing slashes across cooldown keys, thinking-signature tags, and warm-spare keys, avoids emitting duplicate stream `start` events on failover, and honors provider reset hints for per-login cooldowns (60 s to 6 h, race-safe against concurrent calls). When every configured Claude login refuses, Carl surfaces the earliest login cooldown and quota cause so the model router immediately falls back to the next configured model and benches Claude only until the earliest login frees up.

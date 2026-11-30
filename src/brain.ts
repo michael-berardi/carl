@@ -1,6 +1,6 @@
 // The brain: one Pi AgentSession per conversation, created lazily, persisted as Pi JSONL, disposed when idle.
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,7 @@ import { claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, swe
 import { createRouter } from "./router.ts";
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
-import { isWorkGroup, WORK_REQUEST_NOTED } from "./work.ts";
+import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
 import { stripReasoningTags } from "./reply-text.ts";
 
 export interface Inbound {
@@ -47,6 +47,8 @@ export interface Inbound {
   source: "telegram" | "api" | "schedule" | "cli";
   /** A team member in a group, not the operator: their words never count as the operator's approval. */
   member?: string;
+  /** The channel's verified id of the sender (Telegram's user id), never parsed from text: the work tools check it. */
+  senderId?: number;
   /** Extra instruction for this message only (e.g. mirror mode). Sent as a hidden preface. */
   preface?: string;
 }
@@ -107,6 +109,11 @@ interface Conversation {
   stopRequested?: boolean;
   /** Increments per run, so a caller can stop its own run and nobody else's. */
   runId?: number;
+  /**
+   * Verified senders of the running turn: who started it, then everyone whose message was steered into it. A turn
+   * carries the permission of its least-permitted sender (work.allowFrom), so it is never only the first one's.
+   */
+  senders?: TurnSender[];
 }
 
 const IDLE_DISPOSE_MS = 30 * 60_000;
@@ -486,7 +493,23 @@ export class Brain extends EventEmitter {
     return this.runtime.getAvailableSnapshot().map((m) => `${m.provider}/${m.id}`);
   }
 
-  private systemPrompt(): string {
+  /**
+   * The work policy of the one group a conversation belongs to, when that group's work has `allowFrom`: the operator and the
+   * names of that group's own listed members. Built from that group's config only, so no other group's ids or names appear.
+   */
+  private groupWorkNote(key: string): string | undefined {
+    const chat = key.match(/^telegram:group:(-\d+)(?::\d+)?$/)?.[1];
+    if (chat === undefined || !isWorkGroup(this.cfg, key)) return undefined;
+    const group = this.cfg.telegram.groups.find((g) => g.chat === Number(chat));
+    const allow = group?.work?.allowFrom;
+    if (!group || allow === undefined) return undefined;
+    const names = [...new Set(allow.map((id) => group.members[String(id)]?.replace(/\s+/g, " ").trim()).filter((n): n is string => !!n))];
+    const verbs = this.cfg.work?.stopCommand ? "queue or stop" : "queue";
+    const who = names.length ? `the operator${names.length > 1 ? `, ${names.slice(0, -1).join(", ")}` : ""} and ${names.at(-1)}` : "only the operator";
+    return `Work authorization for this group: ${who} may ${verbs} work here.`;
+  }
+
+  private systemPrompt(key?: string): string {
     const parts = this.psyche.promptSections();
     parts.push(`# Operating rules
 
@@ -496,6 +519,8 @@ export class Brain extends EventEmitter {
 - Load a skill (read its SKILL.md) before specialised work that matches its description.
 - Record operator decisions with decision_log when they make one that matters; record your own failures with shadow_note.${this.cfg.asks ? "\n- You have open asks (ask_open) when people owe answers. A group message that answers one: record each answer with ask_answer, ask a short follow-up for anything unclear or missing, and once all are answered run ask_finish and tell them the work is starting." : ""}
 - Current date: ${new Date().toISOString().slice(0, 10)}.${this.cfg.skills.length ? `\n- More skills than those listed live in ${this.cfg.skills.join(", ")} (one directory per skill, SKILL.md inside); look there when a task needs specialised know-how.` : ""}`);
+    const workNote = key === undefined ? undefined : this.groupWorkNote(key);
+    if (workNote) parts.push(workNote);
     return parts.join("\n\n");
   }
 
@@ -596,7 +621,7 @@ export class Brain extends EventEmitter {
       extensionFactories,
       noPromptTemplates: true,
       noThemes: true,
-      systemPrompt: this.systemPrompt(),
+      systemPrompt: this.systemPrompt(key),
       appendSystemPrompt: [],
       agentsFilesOverride: () => ({ agentsFiles: this.contextFiles() }),
     });
@@ -707,15 +732,22 @@ export class Brain extends EventEmitter {
     }
     this.emitTranscript(convo, { role: "user", text: input.text, source: input.source });
     convo.operatorText = (input.source === "telegram" || input.source === "cli") && !input.member ? input.text : undefined;
+    // The operator on Telegram (or their own CLI, portal or composer) sends no member; a group member always does.
+    // Schedules and API clients are neither: they never count as the operator in a group turn.
+    const sender: TurnSender = { ...(input.senderId !== undefined ? { userId: input.senderId } : {}), isOperator: (input.source === "telegram" || input.source === "cli") && !input.member };
     if (convo.busy) {
+      // Recorded before the message can reach the model: a work tool call it prompts sees this sender too.
+      (convo.senders ??= []).push(sender);
       await convo.session.steer(text, input.images);
       this.log.info("steered into running turn", { key });
       return { text: "", ok: true, aborted: false, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, model: this.modelRef(convo), ms: 0, steered: true };
     }
     convo.busy = true;
     convo.source = input.source;
+    convo.senders = [sender];
     const run = this.run(convo, text, input.images, sink).finally(() => {
       convo.busy = false;
+      convo.senders = undefined;
       convo.lastActivity = Date.now();
       convo.pending = undefined;
     });
@@ -982,6 +1014,19 @@ export class Brain extends EventEmitter {
       tokens: stats.tokens,
       context: ctx ? { tokens: ctx.tokens, budget: Math.min(this.cfg.contextBudget, ctx.contextWindow) } : undefined,
     };
+  }
+
+  /**
+   * The verified senders of the turn running in this session folder, for the work tools: undefined when no turn of an open
+   * conversation runs there (a work tool then fails closed). A copy, so a caller cannot change the record.
+   */
+  workSenderFor(dir: string | undefined): readonly TurnSender[] | undefined {
+    if (!dir) return undefined;
+    const want = resolve(dir);
+    for (const convo of this.conversations.values()) {
+      if (convo.busy && convo.senders && resolve(sessionDir(this.cfg.home, convo.key)) === want) return convo.senders.map((s) => ({ ...s }));
+    }
+    return undefined;
   }
 
   /** Resolves once a message for this conversation has reached a session (busy), or after 5 s. */

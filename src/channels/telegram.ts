@@ -392,7 +392,8 @@ export class TelegramChannel {
     if (m.chat.type !== "private") notes.unshift(`[from ${who.member ?? "the operator"}${m.from?.first_name ? ` (${[m.from.first_name, m.from.last_name].filter(Boolean).join(" ")})` : ""} #${m.message_id}]`);
     const body = [...notes, text].filter(Boolean).join("\n");
     if (!body && !images.length) return handed();
-    await this.converse(m, key, { text: body || "(image)", images: images.length ? images : undefined, source: "telegram", member: who.member }, handed);
+    // The sender is Telegram's own user id for this message, never a name parsed from its text.
+    await this.converse(m, key, { text: body || "(image)", images: images.length ? images : undefined, source: "telegram", member: who.member, senderId: m.from?.id }, handed);
   }
 
   private async converse(m: TgMessage, key: string, input: Parameters<Brain["ask"]>[1], handed: () => void = () => {}): Promise<void> {
@@ -733,7 +734,7 @@ export class TelegramChannel {
           await reply("Tell me the decision or dilemma: /mirror <text>");
           return true;
         }
-        await this.converse(m, key, { text: args, preface: MIRROR_INSTRUCTION, source: "telegram" });
+        await this.converse(m, key, { text: args, preface: MIRROR_INSTRUCTION, source: "telegram", senderId: m.from?.id });
         return true;
     }
     const extra = this.commands.get(name);

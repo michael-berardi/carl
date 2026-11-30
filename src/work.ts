@@ -141,7 +141,29 @@ const ok = (text: string) => ({ content: [{ type: "text" as const, text }], deta
 export const WORK_REQUEST_NOTED = "I’ve noted your request.";
 type QueueFailureNotice = (request: WorkRequest, cause: string) => Promise<void>;
 
-export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), notifyQueueFailure?: QueueFailureNotice): ToolDefinition[] {
+/** A verified sender of a turn: taken from the channel (Telegram's own user id), never from text the model or a person wrote. */
+export interface TurnSender {
+  /** The Telegram user id of the message, when it came from Telegram. */
+  userId?: number;
+  /** The operator: an operator on Telegram, or the operator's own CLI, portal or composer; never a group member. */
+  isOperator: boolean;
+}
+
+/** The verified senders of the turn running in this session folder: who started it, then everyone whose message was steered into it. */
+export type TurnSenders = (sessionDir: string | undefined) => readonly TurnSender[] | undefined;
+
+/**
+ * Whether a group turn may queue or stop that group's work. Without `allowFrom` every member may, as before. With it, every
+ * sender who entered the turn must be the operator or listed (a top-level operator id counts too): one unlisted message steered
+ * into a listed person's turn is enough to refuse, so nobody borrows another person's permission. No known sender: refused.
+ */
+export function mayDirectWork(operators: readonly number[], allowFrom: readonly number[] | undefined, senders: readonly TurnSender[] | undefined): boolean {
+  if (allowFrom === undefined) return true;
+  if (!senders?.length) return false;
+  return senders.every((s) => s.isOperator === true || (s.userId !== undefined && (operators.includes(s.userId) || allowFrom.includes(s.userId))));
+}
+
+export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), notifyQueueFailure?: QueueFailureNotice, senderFor?: TurnSenders): ToolDefinition[] {
   if (!cfg.work) return [];
   const command = cfg.work.command;
   const groups = cfg.telegram.groups.filter((g) => g.work);
@@ -149,14 +171,24 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
   const stop = cfg.work.stopCommand;
   /** The group a work tool acts for: the conversation's own group, or the one the operator names from their direct chat. */
   const groupFor = (ctx: unknown, asked: number | undefined, verb: string) => {
-    const scope = readableScope((ctx as any)?.sessionManager?.getSessionDir?.(), cfg.telegram.allowFrom);
+    const sessionDir: string | undefined = (ctx as any)?.sessionManager?.getSessionDir?.();
+    const scope = readableScope(sessionDir, cfg.telegram.allowFrom);
     if (scope.none) throw new Error(`work can be ${verb} only from a team group or by the operator`);
     const chat = scope.only ?? asked;
     if (chat === undefined) throw new Error("name the group chat id");
     if (scope.only !== undefined && asked !== undefined && asked !== scope.only) throw new Error(`from a group you can ${verb === "queued" ? "queue" : verb === "stopped" ? "stop" : "look up"} work only for that group`);
     const group = groups.find((g) => g.chat === chat);
     if (!group?.work) throw new Error(`group ${chat} has no work set up (telegram.groups[].work)`);
-    return { chat, project: group.work.project, inGroup: scope.only !== undefined };
+    return { chat, project: group.work.project, inGroup: scope.only !== undefined, allowFrom: group.work.allowFrom, sessionDir };
+  };
+  /**
+   * In a group whose work has `allowFrom`, only a turn whose every verified sender is the operator or listed may queue or
+   * stop work. Checked before any command runs or anything is recorded; `requested_by` is the model's words and never counts.
+   * The operator's direct chat, the CLI, the API and schedules are not group turns and act as before.
+   */
+  const authorize = (target: ReturnType<typeof groupFor>, verb: "queue" | "stop") => {
+    if (!target.inGroup || mayDirectWork(cfg.telegram.allowFrom, target.allowFrom, senderFor?.(target.sessionDir))) return;
+    throw new Error(`only the operator or members listed in work.allowFrom may ${verb} work for this group. The sender of each message in this turn is checked, not requested_by. Tell the asker plainly that one of them has to ask; nothing was ${verb === "queue" ? "queued" : "stopped"}.`);
   };
   const stopTool = !stop ? [] : [
     defineTool({
@@ -172,7 +204,9 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
         chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group whose work to stop" })),
       }),
       async execute(_id, p, _signal, _update, ctx) {
-        const { chat, project } = groupFor(ctx, p.chat, "stopped");
+        const target = groupFor(ctx, p.chat, "stopped");
+        authorize(target, "stop");
+        const { chat, project } = target;
         const job = p.job?.trim();
         if (job !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(job)) throw new Error("job must be a job id such as J-1234");
         const out = await runStopCommand(stop, { chat, project, ...(job ? { job } : {}), all: p.all === true, reason: p.reason.trim().slice(0, 500), requestedBy: p.requested_by.trim() || "unknown" });
@@ -212,7 +246,10 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
         chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group to work for" })),
       }),
       async execute(_id, p, _signal, _update, ctx) {
-        const { chat, project, inGroup } = groupFor(ctx, p.chat, "queued");
+        const target = groupFor(ctx, p.chat, "queued");
+        // Before the command runs: a refusal is the agent's tool error, never a queue failure reported to the operator.
+        authorize(target, "queue");
+        const { chat, project, inGroup } = target;
         if (!p.title.trim() || !p.request.trim()) throw new Error("title and request are required");
         let ids = [...new Set(p.message_ids.filter((n) => Number.isSafeInteger(n) && n > 0))];
         // The group header names the triggering message, but the model can still call work_queue with an empty list.

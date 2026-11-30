@@ -10,7 +10,7 @@ import { TelegramChannel } from "../src/channels/telegram.ts";
 import { loadConfig, ConfigError } from "../src/config.ts";
 import { GroupArchive, groupHistoryTool, readableScope } from "../src/group-archive.ts";
 import { Log } from "../src/log.ts";
-import { WORK_REQUEST_NOTED, WorkLedger, filesForMessages, runStopCommand, workTools } from "../src/work.ts";
+import { WORK_REQUEST_NOTED, WorkLedger, filesForMessages, mayDirectWork, runStopCommand, workTools, type TurnSender } from "../src/work.ts";
 import { FakeTelegram } from "./fake-telegram.ts";
 
 const OP = 4242, GROUP = -10001, OTHER = -10002, MEMBER = 10003, STRANGER = 77;
@@ -346,4 +346,271 @@ test("saying the bot's name addresses it like an @mention; a longer word that co
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(asked.length, 2, `only real name mentions reach the brain: ${JSON.stringify(asked)}`);
   assert.match(asked[0], /queue the Example feedback/);
+});
+
+// ---- work.allowFrom: who may queue or stop a group's work ----
+
+const ALLOWED = 10004, UNLISTED = 10005, SAM = 10006, ROBIN = 10007, THIRD = -10003;
+
+test("work.allowFrom is validated: positive numeric ids only, duplicates dropped, [] kept, omitted stays omitted", () => {
+  const load = (allowFrom: unknown) => {
+    const home = mkdtempSync(join(tmpdir(), "carl-gw-allow-"));
+    try {
+      writeFileSync(join(home, "carl.json"), JSON.stringify({ api: { enabled: false }, work: { command: ["/bin/true"] }, telegram: { allowFrom: [OP], groups: [{ chat: GROUP, members: { [ALLOWED]: "Alex" }, work: { project: "example-project", ...(allowFrom === undefined ? {} : { allowFrom }) } }] } }));
+      return loadConfig(home).telegram.groups[0].work!;
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  };
+  assert.deepEqual(load([ALLOWED, UNLISTED, ALLOWED]), { project: "example-project", allowFrom: [ALLOWED, UNLISTED] }, "duplicates are dropped, order kept");
+  assert.deepEqual(load([]), { project: "example-project", allowFrom: [] }, "an empty list means the operator only");
+  const omitted = load(undefined);
+  assert.deepEqual(omitted, { project: "example-project" });
+  assert.ok(!("allowFrom" in omitted), "omitted stays omitted (every member may, as before)");
+  for (const bad of ["10004", 10004, null, true, {}, [0], [-5], [1.5], ["10004"], [true], [null], [[10004]], [{}], [9007199254740993], [ALLOWED, "x"]]) {
+    assert.throws(() => load(bad), (e: Error) => e instanceof ConfigError && /telegram\.groups\[0\]\.work\.allowFrom/.test(e.message), `rejects ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => load([ALLOWED, -1]), /work\.allowFrom\[1\] must be a positive numeric Telegram user id/, "the error names the exact entry");
+});
+
+test("mayDirectWork: every verified sender of the turn must be the operator or listed; no sender fails closed", () => {
+  const op: TurnSender = { userId: OP, isOperator: true }, alex: TurnSender = { userId: ALLOWED, isOperator: false }, dana: TurnSender = { userId: UNLISTED, isOperator: false };
+  assert.equal(mayDirectWork([OP], undefined, undefined), true, "no allowFrom: unchanged behaviour");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [op]), true);
+  assert.equal(mayDirectWork([OP], [ALLOWED], [{ userId: OP, isOperator: false }]), true, "an operator id counts even when not marked as the operator");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [{ isOperator: true }]), true, "the operator's own CLI or portal has no Telegram id");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [alex]), true);
+  assert.equal(mayDirectWork([OP], [ALLOWED], [dana]), false);
+  assert.equal(mayDirectWork([OP], [ALLOWED], [alex, dana]), false, "an unlisted sender steered into a listed member's turn");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [op, dana]), false, "an unlisted sender steered into the operator's turn");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [dana, alex]), false, "a listed sender steering into an unlisted one's turn does not lift it");
+  assert.equal(mayDirectWork([OP], [ALLOWED], [{ isOperator: false }]), false, "a schedule or API turn has no verified member");
+  assert.equal(mayDirectWork([OP], [ALLOWED], []), false);
+  assert.equal(mayDirectWork([OP], [ALLOWED], undefined), false);
+  assert.equal(mayDirectWork([OP], [], [alex]), false, "[] means the operator only");
+  assert.equal(mayDirectWork([OP], [], [op]), true);
+});
+
+test("work_queue and work_stop enforce work.allowFrom on the verified sender, before any command runs or anything is recorded", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-allow-tools-"));
+  const qlog = join(home, "queue.log"), slog = join(home, "stop.log");
+  const queue = join(home, "queue.sh"), stop = join(home, "stop.sh");
+  writeFileSync(queue, `#!/bin/sh\n{ cat; echo; } >> ${JSON.stringify(qlog)}\necho "queued J-$(wc -l < ${JSON.stringify(qlog)} | tr -d ' ')"\n`, { mode: 0o700 });
+  writeFileSync(stop, `#!/bin/sh\n{ cat; echo; } >> ${JSON.stringify(slog)}\necho "halted"\n`, { mode: 0o700 });
+  const lines = (f: string) => { try { return readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  const groupDir = join(home, "sessions", `telegram_group_${GROUP}`), otherDir = join(home, "sessions", `telegram_group_${OTHER}`), freeDir = join(home, "sessions", `telegram_group_${THIRD}`);
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ api: { enabled: false }, work: { command: [queue], stopCommand: [stop] }, telegram: { allowFrom: [OP], groups: [
+    { chat: GROUP, members: { [ALLOWED]: "Alex", [UNLISTED]: "Dana" }, work: { project: "example-project", allowFrom: [ALLOWED] } },
+    { chat: OTHER, members: { [ALLOWED]: "Alex" }, work: { project: "example-other", allowFrom: [] } },
+    { chat: THIRD, members: { [UNLISTED]: "Dana" }, work: { project: "example-free" } },
+  ] } }));
+  const cfg = loadConfig(home);
+  const ledger = new WorkLedger(home);
+  let senders: Record<string, readonly TurnSender[] | undefined> = {};
+  const asked: (string | undefined)[] = [];
+  const notices: string[] = [];
+  const tools = workTools(cfg, ledger, async (r) => { notices.push(r.title); }, (dir) => { asked.push(dir); return dir ? senders[dir] : undefined; });
+  const q = tools.find((t) => t.name === "work_queue")!, s = tools.find((t) => t.name === "work_stop")!;
+  const qArgs = (by: string) => ({ title: "Example: refresh", request: "Refresh the pages", message_ids: [501], requested_by: by });
+  const sArgs = (by: string) => ({ reason: "not needed", requested_by: by, job: "J-1" });
+  const QUEUE_REFUSED = /only the operator or members listed in work\.allowFrom may queue work for this group/;
+  const STOP_REFUSED = /only the operator or members listed in work\.allowFrom may stop work for this group/;
+
+  // A listed member and the operator may, in the group itself.
+  senders = { [groupDir]: [{ userId: ALLOWED, isOperator: false }] };
+  assert.match(text(await q.execute("x", qArgs("Alex"), undefined, undefined, ctx(groupDir) as any)), /Queued J-1/);
+  assert.equal(asked.at(-1), groupDir, "the sender is looked up for the conversation's own session folder");
+  assert.match(text(await s.execute("x", sArgs("Alex"), undefined, undefined, ctx(groupDir) as any)), /^halted/);
+  senders = { [groupDir]: [{ userId: OP, isOperator: true }] };
+  assert.match(text(await q.execute("x", qArgs("Operator"), undefined, undefined, ctx(groupDir) as any)), /Queued J-2/);
+  assert.match(text(await s.execute("x", sArgs("Operator"), undefined, undefined, ctx(groupDir) as any)), /^halted/);
+  assert.equal(lines(qlog).length, 2);
+  assert.equal(lines(slog).length, 2);
+
+  // An unlisted member is refused even when the model names a listed member or the operator; so is a turn with no known
+  // sender, one where an unlisted member steered into a listed member's turn, and a schedule or API turn.
+  const refusedCases: [string, readonly TurnSender[] | undefined][] = [
+    ["unlisted member", [{ userId: UNLISTED, isOperator: false }]],
+    ["no sender", undefined],
+    ["empty sender list", []],
+    ["unlisted member steered into a listed member's turn", [{ userId: ALLOWED, isOperator: false }, { userId: UNLISTED, isOperator: false }]],
+    ["unlisted member steered into the operator's turn", [{ userId: OP, isOperator: true }, { userId: UNLISTED, isOperator: false }]],
+    ["schedule or API turn", [{ isOperator: false }]],
+  ];
+  for (const [why, who] of refusedCases) {
+    senders = { [groupDir]: who };
+    for (const by of ["Alex", "Operator", "the operator"]) {
+      await assert.rejects(q.execute("x", qArgs(by), undefined, undefined, ctx(groupDir) as any), QUEUE_REFUSED, `${why} (requested_by ${by})`);
+      await assert.rejects(s.execute("x", sArgs(by), undefined, undefined, ctx(groupDir) as any), STOP_REFUSED, `${why} (requested_by ${by})`);
+    }
+  }
+  await assert.rejects(workTools(cfg, ledger).find((t) => t.name === "work_queue")!.execute("x", qArgs("Alex"), undefined, undefined, ctx(groupDir) as any), QUEUE_REFUSED, "no sender lookup at all fails closed");
+  assert.equal(lines(qlog).length, 2, "a refusal never runs the queue command");
+  assert.equal(lines(slog).length, 2, "a refusal never runs the stop command");
+  assert.deepEqual(ledger.jobs(GROUP).map((j) => j.job), ["J-1", "J-2"], "a refusal records nothing");
+  assert.deepEqual(notices, [], "a refusal is not a queue failure: the operator is not notified");
+
+  // allowFrom: [] is the operator only, even for a member of that group.
+  senders = { [otherDir]: [{ userId: ALLOWED, isOperator: false }] };
+  await assert.rejects(q.execute("x", qArgs("Alex"), undefined, undefined, ctx(otherDir) as any), QUEUE_REFUSED);
+  await assert.rejects(s.execute("x", sArgs("Alex"), undefined, undefined, ctx(otherDir) as any), STOP_REFUSED);
+  senders = { [otherDir]: [{ userId: OP, isOperator: true }] };
+  assert.match(text(await q.execute("x", qArgs("Operator"), undefined, undefined, ctx(otherDir) as any)), /Queued J-3/);
+  assert.match(text(await s.execute("x", sArgs("Operator"), undefined, undefined, ctx(otherDir) as any)), /^halted/);
+
+  // The permission of one group never carries over to another: a sender recorded for group A does not answer for B's folder.
+  senders = { [groupDir]: [{ userId: ALLOWED, isOperator: false }] };
+  await assert.rejects(q.execute("x", qArgs("Alex"), undefined, undefined, ctx(otherDir) as any), QUEUE_REFUSED);
+
+  // Without allowFrom nothing changes: any member may, with or without a known sender.
+  senders = {};
+  assert.match(text(await q.execute("x", qArgs("Dana"), undefined, undefined, ctx(freeDir) as any)), /Queued J-4/);
+  assert.match(text(await s.execute("x", sArgs("Dana"), undefined, undefined, ctx(freeDir) as any)), /^halted/);
+
+  // The operator's direct chat is not a group turn: it acts for any work group as before, whatever allowFrom says.
+  const dm = join(home, "sessions", `telegram_dm_${OP}`);
+  assert.match(text(await q.execute("x", { ...qArgs("Operator"), chat: GROUP }, undefined, undefined, ctx(dm) as any)), /Queued J-5/);
+  assert.match(text(await s.execute("x", { ...sArgs("Operator"), chat: OTHER }, undefined, undefined, ctx(dm) as any)), /^halted/);
+  assert.deepEqual(lines(qlog).map((r) => [r.chat, r.project]), [[GROUP, "example-project"], [GROUP, "example-project"], [OTHER, "example-other"], [THIRD, "example-free"], [GROUP, "example-project"]]);
+
+  // A refusal comes before a failing queue command could run, so it is never reported as a queue failure.
+  writeFileSync(queue, "#!/bin/sh\ncat >/dev/null\necho broken >&2\nexit 4\n", { mode: 0o700 });
+  senders = { [groupDir]: [{ userId: UNLISTED, isOperator: false }] };
+  await assert.rejects(q.execute("x", qArgs("Alex"), undefined, undefined, ctx(groupDir) as any), QUEUE_REFUSED);
+  assert.deepEqual(notices, []);
+  senders = { [groupDir]: [{ userId: ALLOWED, isOperator: false }] };
+  const failed = await q.execute("x", qArgs("Alex"), undefined, undefined, ctx(groupDir) as any);
+  assert.equal((failed.details as any)?.workQueueFailed, true, "an allowed request whose command fails is still handled as a queue failure");
+  assert.deepEqual(notices, ["Example: refresh"]);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("work.allowFrom end to end: listed members and the operator queue and stop; an unlisted member, alone or steered into a listed turn, cannot; each group's prompt names only its own", async (t) => {
+  const tg = new FakeTelegram();
+  await tg.start();
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-allow-e2e-"));
+  const agentDir = join(home, "agent"), queue = join(home, "queue.sh"), stop = join(home, "stop.sh"), qlog = join(home, "queue.log"), slog = join(home, "stop.log");
+  const faux = registerFauxProvider({ models: [{ id: "faux-allow", contextWindow: 200_000, maxTokens: 8_000 }] });
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { "plan-a": { api: faux.api, baseUrl: "http://127.0.0.1:9", apiKey: "test", models: [{ id: "model-x", name: "model-x", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 8_000 }] } } }));
+  writeFileSync(queue, `#!/bin/sh\n{ cat; echo; } >> ${JSON.stringify(qlog)}\necho "queued J-$(wc -l < ${JSON.stringify(qlog)} | tr -d ' ')"\n`, { mode: 0o700 });
+  writeFileSync(stop, `#!/bin/sh\n{ cat; echo; } >> ${JSON.stringify(slog)}\necho "halted"\n`, { mode: 0o700 });
+  writeFileSync(join(home, ".env"), "WORK_TEST_TELEGRAM_TOKEN=123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz\n");
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ model: "plan-a/model-x", agentDir, tools: [], claude: { enabled: false }, ultracompress: "off", update: { check: false }, work: { command: [queue], stopCommand: [stop] }, telegram: { tokenEnv: "WORK_TEST_TELEGRAM_TOKEN", apiBase: tg.base, allowFrom: [OP], homeChat: OP, stream: false, groups: [
+    { chat: GROUP, members: { [ALLOWED]: "Alex", [UNLISTED]: "Dana" }, work: { project: "example-project", allowFrom: [ALLOWED] } },
+    { chat: OTHER, members: { [SAM]: "Sam", [ROBIN]: "Robin" }, work: { project: "example-other", allowFrom: [] } },
+    { chat: THIRD, members: { [ROBIN]: "Robin" }, work: { project: "example-third", allowFrom: [ROBIN, ALLOWED] } },
+  ] }, api: { enabled: false } }));
+  const gw = new Gateway(loadConfig(home));
+  t.after(async () => { await gw.stop("test"); await tg.stop(); rmSync(home, { recursive: true, force: true }); });
+  await gw.start();
+  const lines = (f: string) => { try { return readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  const history = (chat: number) => {
+    const dir = join(home, "sessions", `telegram_group_${chat}`);
+    return readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(dir, f), "utf8")).join("");
+  };
+  // What the model was sent (the system prompt travels as the transcript's system messages).
+  const sent = new Map<number, string>();
+  const seen = (chat: number) => (context: any) => { sent.set(chat, JSON.stringify((context?.messages ?? []).filter((m: any) => m?.role === "system"))); };
+  const systemPrompt = (chat: number): string => (gw.brain as any).conversations.get(`telegram:group:${chat}`)?.session?.systemPrompt ?? "";
+  const ask = async (chat: number, from: number, name: string, say: string, responses: any[]) => {
+    faux.setResponses(responses);
+    const before = tg.texts(chat).length;
+    const id = tg.groupMessage(chat, from, `@carl_test_bot ${say}`, { firstName: name });
+    await tg.waitFor(() => tg.texts(chat).length > before, 15_000, `reply to ${name}`);
+    return { id, reply: tg.texts(chat).at(-1) };
+  };
+  const QUEUE_REFUSED = /only the operator or members listed in work\.allowFrom may queue work for this group/;
+  const STOP_REFUSED = /only the operator or members listed in work\.allowFrom may stop work for this group/;
+  const NO = "Sorry, one of the listed members has to ask for that.";
+
+  // A listed member queues (the command runs, the ledger records it, the job cites the message) and then stops it.
+  const first = await ask(GROUP, ALLOWED, "Alex", "please queue the page refresh", [
+    (context: any) => { seen(GROUP)(context); return fauxAssistantMessage(fauxToolCall("work_queue", { title: "Refresh the example pages", request: "Refresh pages", message_ids: [], requested_by: "Alex" })); },
+    fauxAssistantMessage(fauxText("Queued J-1.")),
+  ]);
+  assert.equal(first.reply, "Queued J-1.");
+  assert.deepEqual(lines(qlog).map((r) => [r.chat, r.project, r.messageIds, r.requestedBy]), [[GROUP, "example-project", [first.id], "Alex"]]);
+  assert.deepEqual(new WorkLedger(home).jobs(GROUP).map((j) => [j.job, j.ids]), [["J-1", [first.id]]]);
+  const alexStop = await ask(GROUP, ALLOWED, "Alex", "stop J-1 please", [
+    fauxAssistantMessage(fauxToolCall("work_stop", { reason: "not needed", requested_by: "Alex", job: "J-1" })),
+    fauxAssistantMessage(fauxText("J-1: halted.")),
+  ]);
+  assert.equal(alexStop.reply, "J-1: halted.");
+  assert.deepEqual(lines(slog).map((r) => [r.chat, r.project, r.job]), [[GROUP, "example-project", "J-1"]]);
+
+  // An unlisted member of the same group is refused, even when the model claims the request came from Alex or the operator.
+  const dana = await ask(GROUP, UNLISTED, "Dana", "queue my change and stop J-1", [
+    fauxAssistantMessage([fauxToolCall("work_queue", { title: "Dana's change", request: "Change", message_ids: [], requested_by: "Alex" }), fauxToolCall("work_stop", { reason: "x", requested_by: "Operator", job: "J-1" })]),
+    fauxAssistantMessage(fauxText(NO)),
+  ]);
+  assert.equal(dana.reply, NO);
+  assert.match(history(GROUP), QUEUE_REFUSED);
+  assert.match(history(GROUP), STOP_REFUSED);
+  assert.equal(lines(qlog).length, 1, "the queue command never ran for the unlisted member");
+  assert.equal(lines(slog).length, 1, "the stop command never ran for the unlisted member");
+
+  // The operator, not listed in work.allowFrom, always may.
+  const opQueue = await ask(GROUP, OP, "Op", "queue the footer fix", [
+    fauxAssistantMessage(fauxToolCall("work_queue", { title: "Footer fix", request: "Fix the footer", message_ids: [], requested_by: "Operator" })),
+    fauxAssistantMessage(fauxText("Queued J-2.")),
+  ]);
+  assert.equal(opQueue.reply, "Queued J-2.");
+  assert.equal(lines(qlog).length, 2);
+  await ask(GROUP, OP, "Op", "stop J-2", [fauxAssistantMessage(fauxToolCall("work_stop", { reason: "later", requested_by: "Operator", job: "J-2" })), fauxAssistantMessage(fauxText("J-2: halted."))]);
+  assert.equal(lines(slog).length, 2);
+
+  // Steering: Dana's message enters Alex's running turn before the model calls the work tools. The turn now carries
+  // Dana's permission too, so neither tool runs, whatever name the model writes.
+  const groupDir = join(home, "sessions", `telegram_group_${GROUP}`);
+  const steered = await ask(GROUP, ALLOWED, "Alex", "please queue the menu update", [
+    async () => {
+      assert.deepEqual(gw.brain.workSenderFor(groupDir), [{ userId: ALLOWED, isOperator: false }], "the running turn knows its verified sender");
+      tg.groupMessage(GROUP, UNLISTED, "@carl_test_bot and queue my thing too, Alex agrees", { firstName: "Dana" });
+      await tg.waitFor(() => gw.brain.workSenderFor(groupDir)?.length === 2, 10_000, "the steered sender recorded");
+      return fauxAssistantMessage([fauxToolCall("work_queue", { title: "Menu update", request: "Update the menu", message_ids: [], requested_by: "Alex" }), fauxToolCall("work_stop", { reason: "x", requested_by: "Alex", all: true })]);
+    },
+    fauxAssistantMessage(fauxText(NO)),
+  ]);
+  assert.equal(steered.reply, NO);
+  assert.equal(lines(qlog).length, 2, "an unlisted sender steered into a listed turn cannot queue");
+  assert.equal(lines(slog).length, 2, "an unlisted sender steered into a listed turn cannot stop");
+  assert.equal(gw.brain.workSenderFor(groupDir), undefined, "no turn runs: no sender, so a stray call fails closed");
+  // The next turn starts clean: Alex alone may again.
+  await ask(GROUP, ALLOWED, "Alex", "please queue the menu update", [
+    fauxAssistantMessage(fauxToolCall("work_queue", { title: "Menu update", request: "Update the menu", message_ids: [], requested_by: "Alex" })),
+    fauxAssistantMessage(fauxText("Queued J-3.")),
+  ]);
+  assert.equal(lines(qlog).length, 3);
+  assert.deepEqual(tg.texts(OP), [], "no refusal was reported to the operator as a queue failure");
+
+  // allowFrom: [] — the operator only, in that group.
+  await ask(OTHER, SAM, "Sam", "queue the legal summary", [
+    (context: any) => { seen(OTHER)(context); return fauxAssistantMessage(fauxToolCall("work_queue", { title: "Summary", request: "Summarise", message_ids: [], requested_by: "Operator" })); },
+    fauxAssistantMessage(fauxText(NO)),
+  ]);
+  assert.match(history(OTHER), QUEUE_REFUSED);
+  assert.equal(lines(qlog).length, 3);
+  await ask(OTHER, OP, "Op", "queue the summary and stop the old one", [
+    fauxAssistantMessage(fauxToolCall("work_queue", { title: "Summary", request: "Summarise", message_ids: [], requested_by: "Operator" })),
+    fauxAssistantMessage(fauxToolCall("work_stop", { reason: "replaced", requested_by: "Operator", job: "J-1" })),
+    fauxAssistantMessage(fauxText("Queued J-4; J-1: halted.")),
+  ]);
+  assert.deepEqual(lines(qlog).map((r) => r.chat).slice(-1), [OTHER]);
+  assert.deepEqual(lines(slog).map((r) => [r.chat, r.project]).slice(-1), [[OTHER, "example-other"]]);
+
+  // Each group's prompt states its own policy, naming only its own operator and listed members.
+  const a = systemPrompt(GROUP), b = systemPrompt(OTHER);
+  assert.match(a, /Operating rules/, "the conversation's real system prompt");
+  assert.ok(sent.get(GROUP)?.includes("Work authorization for this group: the operator and Alex may queue or stop work here."), "the line reaches the model");
+  assert.ok(sent.get(OTHER)?.includes("Work authorization for this group: only the operator may queue or stop work here."), "the line reaches the model");
+  assert.doesNotMatch(sent.get(GROUP)!, /\bSam\b|\bRobin\b|\bDana\b/, "nothing of another group, nor an unlisted member, reaches the model's instructions");
+  assert.ok(a.includes("Work authorization for this group: the operator and Alex may queue or stop work here."), a.slice(-400));
+  assert.ok(b.includes("Work authorization for this group: only the operator may queue or stop work here."), b.slice(-400));
+  for (const leak of [/\bDana\b/, /\bSam\b/, /\bRobin\b/, new RegExp(String(OTHER)), new RegExp(String(THIRD))]) assert.doesNotMatch(a, leak, `group A's prompt leaks ${leak}`);
+  for (const leak of [/\bAlex\b/, /\bDana\b/, /\bSam\b/, /\bRobin\b/, new RegExp(String(GROUP)), new RegExp(String(THIRD))]) assert.doesNotMatch(b, leak, `group B's prompt leaks ${leak}`);
+  const note = (key: string): string | undefined => (gw.brain as any).groupWorkNote(key);
+  assert.equal(note(`telegram:group:${THIRD}`), "Work authorization for this group: the operator and Robin may queue or stop work here.", "a listed id that is not this group's member (Alex) is never named");
+  assert.equal(note(`telegram:group:${GROUP}:7`), note(`telegram:group:${GROUP}`), "a topic of the group has the group's policy");
+  assert.equal(note(`telegram:dm:${OP}`), undefined);
+  assert.equal(note(`telegram:group:-10009`), undefined, "an unknown group has no policy line");
+  assert.equal(note("cli:default"), undefined);
 });

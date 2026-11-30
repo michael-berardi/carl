@@ -31,8 +31,12 @@ export interface TelegramGroup {
   members: Record<string, string>;
   /** Also answer messages that are not addressed to the bot (default false: mentions, replies and commands only). */
   listenAll: boolean;
-  /** Work module: requests in this group can be queued as work for this project (needs top-level `work`). */
-  work?: { project: string };
+  /**
+   * Work module: requests in this group can be queued as work for this project (needs top-level `work`).
+   * `allowFrom`: the members (Telegram user ids) who may queue or stop this group's work besides the operator;
+   * omitted, every member may; empty, only the operator may.
+   */
+  work?: { project: string; allowFrom?: number[] };
 }
 
 export interface ApiConfig {
@@ -339,11 +343,23 @@ function groupsOf(raw: unknown): TelegramGroup[] {
       if (typeof name !== "string" || !name.trim()) throw new ConfigError(`telegram.groups[${i}].members.${id} must be a name`);
       members[id] = name.trim();
     }
-    let work: { project: string } | undefined;
+    let work: { project: string; allowFrom?: number[] } | undefined;
     if (g?.work !== undefined) {
       const project = g.work?.project;
       if (typeof project !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(project)) throw new ConfigError(`telegram.groups[${i}].work.project must be a lowercase project name`);
-      work = { project };
+      // Who besides the operator may queue or stop this group's work. Omitted: every member may (as before 0.20);
+      // [] means the operator only. Ids are numbers as Telegram sends them; strings and other types are refused, not coerced.
+      let allowFrom: number[] | undefined;
+      const rawAllow: unknown = g.work.allowFrom;
+      if (rawAllow !== undefined) {
+        if (!Array.isArray(rawAllow)) throw new ConfigError(`telegram.groups[${i}].work.allowFrom must be a list of numeric Telegram user ids`);
+        allowFrom = [];
+        for (const [j, id] of rawAllow.entries()) {
+          if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) throw new ConfigError(`telegram.groups[${i}].work.allowFrom[${j}] must be a positive numeric Telegram user id`);
+          if (!allowFrom.includes(id)) allowFrom.push(id);
+        }
+      }
+      work = { project, ...(allowFrom !== undefined ? { allowFrom } : {}) };
     }
     return { chat, members, listenAll: g?.listenAll === undefined ? false : bool(g.listenAll, `telegram.groups[${i}].listenAll`), ...(work ? { work } : {}) };
   });
