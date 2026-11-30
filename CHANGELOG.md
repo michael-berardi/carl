@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.20.1 (2026-11-30)
+
+- Point UltraVox settings path at `com.paretocybernetics.ultravox`.
+
 ## 0.20.0 (2026-11-30)
 
 - **Per-group work permissions.** A Telegram group's `work` can now list `allowFrom`, the numeric Telegram user ids of the members who may queue or stop that group's work. The operator (`telegram.allowFrom`) always may; `[]` means the operator only; without `allowFrom` every member may, exactly as before. The ids are validated at load (positive whole numbers only, duplicates dropped) with an error that names `telegram.groups[i].work.allowFrom`.

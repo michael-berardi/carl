@@ -10,7 +10,7 @@ import { cleanEnv, sandboxArgv } from "./sandbox.ts";
 /** First UltraVox release whose control program has `transcribe`. */
 export const MIN_VERSION = "0.13.0";
 const TIMEOUT_MS = 120_000;
-const SETTINGS = join("Library", "Application Support", "com.imploselabs.ultravox", "settings.toml");
+const SETTINGS = join("Library", "Application Support", "com.paretocybernetics.ultravox", "settings.toml");
 
 export interface UltravoxConfig { app?: string; model?: "v2" | "v3"; dictionary?: string }
 
