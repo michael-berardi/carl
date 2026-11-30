@@ -24,8 +24,8 @@ Only when a release is installed (by you, or automatically if you turned that on
 
 ## Local files
 
-- `CARL_HOME` (`~/.carl` by default) holds settings (`carl.json`), `.env` secrets, transcripts, group archives, logs, schedules and state, written with owner-only permissions (0600 files in 0700 directories). The gateway log rotates at 10 MB, keeping one previous file; old rotated session transcripts are pruned.
-- With UltraTerm configured, Telegram delivery receipts are also kept in `~/.ultraterm/logs/ultrabot-messages`.
+- `CARL_HOME` (`~/.carl` by default) holds settings (`carl.json`), `.env` secrets, transcripts, group archives, logs, schedules and state, written with owner-only permissions (0600 files in 0700 directories). The gateway log rotates at 10 MB, keeping one previous file. An hourly sweep bounds local storage: tool-result spills (7 days / 50 MB), agent scratch temp (`spill/tmp`, 24 h) and cache (`spill/cache`, 7 days / 100 MB), inbound attachments in `media/` (30 days), and rotated session transcripts (30 days; 1 hour for schedules, always keeping the newest per folder). Finished webhook deliveries in `state/hooks.db` are pruned after 7 days.
+- With UltraTerm configured, Telegram delivery receipts are also kept in `~/.ultraterm/logs/ultrabot-messages`, and transcripts, tool output and gateway status are mirrored to `~/.hermes/state.db` and `~/.hermes/gateway_state.json`.
 - The web app keeps its API key in the browser's local storage.
 - `CARL_HOME/state/update.json` (mode 600): the gateway's next check time, the last home-chat notice, a skipped version, whether you declined automatic installs, and the last install (for the "updated" message and rollback cleanup).
 - `CARL_HOME/logs/auto-update.log`: background installs, one file kept under 256 KB.
@@ -35,4 +35,4 @@ Downloads unpack into a temporary folder beside the release, removed on success 
 
 ## Removing everything
 
-Stop Carl, then run `carl update --auto off`, which removes the check cache, the only update file outside `CARL_HOME`. Delete the app folder and `CARL_HOME`, delete `~/.ultraterm/logs/ultrabot-messages` if you used UltraTerm, and clear the web app's site data in your browser. Accounts and credentials you configured outside `CARL_HOME` (provider logins, chat bots) are not removed.
+Stop Carl, then run `carl update --auto off`, which removes the check cache, the only update file outside `CARL_HOME`. Delete the app folder and `CARL_HOME`, delete `~/.ultraterm/logs/ultrabot-messages`, `~/.hermes/state.db` and `~/.hermes/gateway_state.json` if you used UltraTerm, and clear the web app's site data in your browser. Accounts and credentials you configured outside `CARL_HOME` (provider logins, chat bots) are not removed.

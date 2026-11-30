@@ -306,6 +306,7 @@ export function loadConfig(home = carlHome()): CarlConfig {
       configDirs: strList(raw.claude?.configDirs, "claude.configDirs").map((p) => abs(p, home)),
     },
   };
+  if (cfg.api.port > 65535) throw new ConfigError("api.port must be <= 65535");
   if (cfg.ultravox && cfg.stt) throw new ConfigError("ultravox and stt are both set: remove one (ultravox.enabled false, or delete stt)");
   if (cfg.feedback && !cfg.work) throw new ConfigError("feedback needs work.command");
   if (cfg.feedback && !cfg.work?.sandboxed) throw new ConfigError("feedback needs work.sandboxed: true");

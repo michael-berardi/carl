@@ -25,6 +25,7 @@ export function sandboxAvailable(): boolean {
 /** Seatbelt matches real paths (/var is /private/var on macOS): resolve the deepest existing ancestor. */
 export function canonical(p: string): string {
   let head = resolve(p);
+  try { return realpathSync(head); } catch {}
   const tail: string[] = [];
   while (head !== "/" && !existsSync(head)) {
     tail.unshift(basename(head));

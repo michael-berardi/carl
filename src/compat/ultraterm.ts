@@ -210,6 +210,10 @@ export class UltraTermCompat implements GatewayPlugin {
     if (cols.has("cwd")) values.cwd = this.gw.cfg.workspace;
     const keys = Object.keys(values);
     this.db.prepare(`INSERT OR IGNORE INTO sessions (${keys.join(",")}) VALUES (${keys.map(() => "?").join(",")})`).run(...(Object.values(values) as any[]));
+    if (this.sessions.size >= 500) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest !== undefined) this.sessions.delete(oldest);
+    }
     this.sessions.set(e.sessionId, row);
     return row;
   }
@@ -245,7 +249,8 @@ export class UltraTermCompat implements GatewayPlugin {
     }
     if (e.model && cols.has("model")) {
       const [provider, ...rest] = e.model.split("/");
-      this.db.prepare("UPDATE sessions SET model = ?, billing_provider = ? WHERE id = ?").run(rest.join("/"), provider, s.id);
+      add("model = ?", rest.join("/"));
+      if (cols.has("billing_provider")) add("billing_provider = ?", provider);
     }
     this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...args, s.id);
     if (e.role === "assistant" && e.usage && e.model && this.hasModelUsageTable) {
@@ -436,6 +441,7 @@ export class UltraTermCompat implements GatewayPlugin {
     persistModel(this.gw.cfg.home, ref, (r) => this.gw.brain.model(r));
     // The router reads the primary per request; with no router, sessions pick it up at their next start.
     this.gw.cfg.model = ref;
+    this.gw.brain.primaryUnavailable = undefined;
     if (!this.gw.cfg.fallbackModels.length) {
       const conversation = this.conversationFor(sessionId);
       if (conversation) await this.gw.brain.setModel(conversation, ref).catch(() => {});
@@ -569,12 +575,20 @@ function run(bin: string, args: string[], timeoutMs: number): Promise<{ code: nu
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: process.env });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (b) => (stdout += b));
-    child.stderr.on("data", (b) => (stderr += b));
-    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
-    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr, error: e.message }); });
+    const MAX_OUT = 256 * 1024;
+    child.stdout.on("data", (b) => { if (stdout.length < MAX_OUT) stdout += String(b).slice(0, MAX_OUT - stdout.length); });
+    child.stderr.on("data", (b) => { if (stderr.length < MAX_OUT) stderr += String(b).slice(0, MAX_OUT - stderr.length); });
+    let killTimer: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 5_000);
+      killTimer.unref();
+    }, timeoutMs);
+    timer.unref();
+    const clearTimers = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
+    child.on("error", (e) => { clearTimers(); resolve({ code: -1, stdout, stderr, error: e.message }); });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
+      clearTimers();
       resolve({ code: code ?? -1, stdout, stderr, error: signal ? `timed out after ${timeoutMs / 1000}s` : undefined });
     });
   });

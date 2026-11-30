@@ -42,14 +42,18 @@ export class HookJournal {
         status TEXT NOT NULL, error TEXT, received_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS deliveries_dedupe ON deliveries(hook, dedupe) WHERE dedupe IS NOT NULL;`);
   }
+  private lastPrune = 0;
   /** Record a delivery; returns the existing id when the sender already delivered this one. */
   accept(hook: string, dedupe: string | undefined, payload: string): { id: string; duplicate: boolean } {
+    const now = Date.now();
+    if (now - this.lastPrune > 3_600_000) {
+      this.prune(now);
+    }
     if (dedupe) {
       const seen = this.db.prepare("SELECT id FROM deliveries WHERE hook=? AND dedupe=?").get(hook, dedupe) as { id: string } | undefined;
       if (seen) return { id: seen.id, duplicate: true };
     }
-    const id = `hook-${hook}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-    const now = Date.now();
+    const id = `hook-${hook}-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
     this.db.prepare("INSERT INTO deliveries (id, hook, dedupe, payload, status, received_at, updated_at) VALUES (?, ?, ?, ?, 'accepted', ?, ?)")
       .run(id, hook, dedupe ?? null, payload, now, now);
     return { id, duplicate: false };
@@ -63,8 +67,9 @@ export class HookJournal {
       .all() as any[];
   }
   /** Finished deliveries are kept a week (for duplicate detection and inspection). */
-  prune(): void {
-    this.db.prepare("DELETE FROM deliveries WHERE status IN ('done','failed','interrupted') AND updated_at < ?").run(Date.now() - 7 * 86_400_000);
+  prune(now = Date.now()): void {
+    this.lastPrune = now;
+    this.db.prepare("DELETE FROM deliveries WHERE status IN ('done','failed','interrupted') AND updated_at < ?").run(now - 7 * 86_400_000);
   }
   private closed = false;
   close(): void { this.closed = true; this.db.close(); }
@@ -106,6 +111,7 @@ export function mountHooks(api: ApiServer, gw: Gateway, hooks: Record<string, Ho
       }
     });
     chains.set(name, next);
+    void next.finally(() => { if (chains.get(name) === next) chains.delete(name); });
   };
 
   // After a restart (called once the channels are up): deliveries that never started run now; ones cut short are

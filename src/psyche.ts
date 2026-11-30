@@ -171,7 +171,7 @@ export class Psyche {
   }
 
   recordDecision(d: Omit<Decision, "at" | "id">): Decision {
-    const full: Decision = { at: new Date().toISOString(), id: `d-${Date.now().toString(36)}`, ...d };
+    const full: Decision = { at: new Date().toISOString(), id: newId("d"), ...d };
     appendFileSync(this.path("decisions.jsonl"), JSON.stringify(full) + "\n", { mode: 0o600 });
     return full;
   }
@@ -257,7 +257,7 @@ export function parseProposals(text: string): { kind: "phrasing" | "verify" | "o
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => /^[-•*]\s+\S/.test(l))
-    .map((l) => l.replace(/^[-•*]\s+/, "").replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/g, ""))
+    .map((l) => l.replace(/^[-•*]\s+/, "").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ""))
     .map((l) => {
       const m = l.match(/^\[(phrasing|verify|other)\]\s*/i);
       return { kind: (m ? m[1].toLowerCase() : "other") as "phrasing" | "verify" | "other", text: l.slice(m ? m[0].length : 0).trim().slice(0, 300) };

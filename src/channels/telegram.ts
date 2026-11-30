@@ -146,8 +146,22 @@ export class TelegramChannel {
 
   async stop(): Promise<void> {
     this.abort.abort();
+    // Unblock waiting approvals without recording a fake operator denial (waiting post cards stay on disk for next start).
+    for (const resolve of [...this.approvals.values()]) resolve("cancelled");
+    this.approvals.clear();
+    this.approvalMsgs.clear();
     // Give handlers a moment to deliver replies already produced; the in-flight journal covers the rest.
-    if (this.handlers.size) await Promise.race([Promise.allSettled([...this.handlers]), new Promise((r) => setTimeout(r, 2_500))]);
+    if (this.handlers.size) {
+      let grace: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.handlers]),
+          new Promise<void>((r) => { grace = setTimeout(r, 2_500); grace.unref(); }),
+        ]);
+      } finally {
+        clearTimeout(grace);
+      }
+    }
     this.graceOver = true; // handlers that finish from here on were cut short by the shutdown
     if (this.outboxTimer) clearTimeout(this.outboxTimer);
     await this.loop?.catch(() => {});
@@ -193,7 +207,13 @@ export class TelegramChannel {
         }
         const wait = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
         this.log.warn("telegram poll failed; retrying", { error: err.message, waitMs: wait });
-        await new Promise((r) => setTimeout(r, wait));
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(t); this.abort.signal.removeEventListener("abort", done); resolve(); };
+          const t = setTimeout(done, wait);
+          t.unref();
+          if (this.abort.signal.aborted) done();
+          else this.abort.signal.addEventListener("abort", done, { once: true });
+        });
       }
     }
   }
@@ -261,7 +281,12 @@ export class TelegramChannel {
       });
       // The next message of this chat waits until this one reached the brain (or 5 s), not until it finished,
       // so a follow-up can still steer the running turn.
-      await Promise.race([handed, new Promise((r) => setTimeout(r, 5_000))]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([handed, new Promise<void>((r) => { timer = setTimeout(r, 5_000); timer.unref(); })]);
+      } finally {
+        clearTimeout(timer);
+      }
     });
     this.chains.set(key, next);
     void next.finally(() => { if (this.chains.get(key) === next) this.chains.delete(key); });
@@ -380,6 +405,7 @@ export class TelegramChannel {
     const chatId = m.chat.id;
     const threadId = m.message_thread_id;
     const typing = setInterval(() => void this.api.sendChatAction(chatId, "typing", threadId).catch(() => {}), TYPING_INTERVAL_MS);
+    typing.unref();
     void this.api.sendChatAction(chatId, "typing", threadId).catch(() => {});
     const draft = new Draft(this.api, chatId, m.message_id, threadId, this.cfg.telegram.stream);
     let result: RunResult;
@@ -392,12 +418,14 @@ export class TelegramChannel {
       result = await running;
     } catch (e) {
       clearInterval(typing);
+      handed();
       const cause = (e as Error).message;
       await draft.finish(this.ownerChat(m) ? `Carl could not run that: ${cause}` : SHARED_FAILURE);
       if (!this.ownerChat(m)) await this.tellOperator(m, cause);
       return;
+    } finally {
+      clearInterval(typing);
     }
-    clearInterval(typing);
     if (result.aborted && this.abort.signal.aborted) return; // shutting down: the restart notice covers it
     if (result.steered) {
       await this.api.call("setMessageReaction", { chat_id: chatId, message_id: m.message_id, reaction: [{ type: "emoji", emoji: "👀" }] }, { retries: 0 }).catch(() => {});
@@ -753,12 +781,21 @@ export class TelegramChannel {
       const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], env });
       let out = "";
       let err = "";
-      child.stdout.on("data", (b) => (out += b));
-      child.stderr.on("data", (b) => (err += b));
-      const timer = setTimeout(() => child.kill("SIGTERM"), 120_000);
-      child.on("error", (e) => { clearTimeout(timer); this.log.error("speech-to-text failed to start", { error: e.message }); resolve(""); });
+      const MAX_OUT = 512 * 1024;
+      const MAX_ERR = 64 * 1024;
+      child.stdout.on("data", (b) => { if (out.length < MAX_OUT) out += String(b).slice(0, MAX_OUT - out.length); });
+      child.stderr.on("data", (b) => { if (err.length < MAX_ERR) err += String(b).slice(0, MAX_ERR - err.length); });
+      let killTimer: NodeJS.Timeout | undefined;
+      const timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 5_000);
+        killTimer.unref();
+      }, 120_000);
+      timer.unref();
+      const clearTimers = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
+      child.on("error", (e) => { clearTimers(); this.log.error("speech-to-text failed to start", { error: e.message }); resolve(""); });
       child.on("close", (code) => {
-        clearTimeout(timer);
+        clearTimers();
         if (code !== 0) this.log.error("speech-to-text failed", { code, stderr: err.slice(-300) });
         if (code !== 0) return resolve("");
         if (usesOutput) {
@@ -769,7 +806,7 @@ export class TelegramChannel {
     });
   }
 
-  private readonly approvals = new Map<string, (answer: "approved" | "denied", by?: string) => void>();
+  private readonly approvals = new Map<string, (answer: "approved" | "denied" | "cancelled", by?: string) => void>();
   /** The message each post card's buttons are on: a press must come from that message. */
   private readonly approvalMsgs = new Map<string, number>();
 
@@ -781,17 +818,19 @@ export class TelegramChannel {
     // a command too long to read in chat is not approvable in chat.
     const visible = visibleControls(command);
     // One plain sentence first; the exact call follows in a collapsed quote, still complete and never truncated.
-    const html = `<b>Approve?</b> ${escapeHtml(approvalSummary(command, reason))}\n<blockquote expandable><pre>${escapeHtml(visible)}</pre></blockquote>`;
+    const html = `<b>Approve?</b> ${escapeHtml(approvalSummary(command, reason, this.cfg.name))}\n<blockquote expandable><pre>${escapeHtml(visible)}</pre></blockquote>`;
     if (html.length > 4_000) {
       await this.api.sendMessage(chatId, `Refused without asking: a ${reason} request of ${command.length} characters is too long to review here.`).catch(() => {});
       return "denied";
     }
     const msg = await this.api.sendMessage(chatId, html, { parseMode: "HTML", buttons: [[{ text: "Run once", callback_data: `ca:${id}:yes` }, { text: "Deny", callback_data: `ca:${id}:no` }]] });
     this.approvalMsgs.set(id, msg.message_id);
-    const answer = await new Promise<"approved" | "denied" | "timeout">((resolve) => {
+    const answer = await new Promise<"approved" | "denied" | "timeout" | "cancelled">((resolve) => {
       const timer = setTimeout(() => { this.approvals.delete(id); this.approvalMsgs.delete(id); resolve("timeout"); }, 300_000);
+      timer.unref();
       this.approvals.set(id, (a) => { clearTimeout(timer); this.approvals.delete(id); this.approvalMsgs.delete(id); resolve(a); });
     });
+    if (answer === "cancelled") return "denied"; // shutdown: fail closed without posting a fake operator denial
     const mark = answer === "approved" ? "✅ approved" : answer === "denied" ? "⛔ denied" : "⌛ expired (not run)";
     await this.api.call("editMessageReplyMarkup", { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } }, { retries: 0 }).catch(() => {});
     await this.api.sendMessage(chatId, mark, { replyTo: msg.message_id, silent: true }).catch(() => {});
@@ -805,7 +844,7 @@ export class TelegramChannel {
    */
   private cardSends: Promise<void> = Promise.resolve();
 
-  async requestCard(chatId: number, text: string, yes: string): Promise<{ answer: "approved" | "denied" | "timeout"; by?: string }> {
+  async requestCard(chatId: number, text: string, yes: string): Promise<{ answer: "approved" | "denied" | "timeout" | "cancelled"; by?: string }> {
     const id = randomBytes(6).toString("hex");
     if (!this.callbacks.has("ca")) await this.requestApprovalSetup();
     // Never collapsed and never dropped: the whole card is shown, in as many messages as it takes, buttons on the last.
@@ -823,10 +862,12 @@ export class TelegramChannel {
     this.cardSends = turn.then(() => undefined, () => undefined);
     const buttonMsg = await turn;
     this.approvalMsgs.set(id, buttonMsg.message_id);
-    const result = await new Promise<{ answer: "approved" | "denied" | "timeout"; by?: string }>((resolve) => {
+    const result = await new Promise<{ answer: "approved" | "denied" | "timeout" | "cancelled"; by?: string }>((resolve) => {
       const timer = setTimeout(() => { this.approvals.delete(id); this.approvalMsgs.delete(id); resolve({ answer: "timeout" }); }, 6 * 3600_000);
+      timer.unref();
       this.approvals.set(id, (a, by) => { clearTimeout(timer); this.approvals.delete(id); this.approvalMsgs.delete(id); resolve({ answer: a, by }); });
     });
+    if (result.answer === "cancelled") return result; // shutdown: leave card untouched so the next start shows it again
     const mark = result.answer === "approved" ? "✅ allowed" : result.answer === "denied" ? "⛔ denied" : "⌛ expired (nothing done)";
     await this.api.call("editMessageReplyMarkup", { chat_id: chatId, message_id: buttonMsg.message_id, reply_markup: { inline_keyboard: [] } }, { retries: 0 }).catch(() => {});
     await this.api.sendMessage(chatId, mark, { replyTo: buttonMsg.message_id, silent: true }).catch(() => {});

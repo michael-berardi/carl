@@ -1,4 +1,17 @@
-import { POST_HELP, POST_OPTIONS } from "./post/cli.ts";
+export const POST_HELP = `carl post <command>
+
+  dry-run <draft> [--offline]     render, validate and prove the platform takes the exact text, then discard it (no approval needed; run by the gateway)
+  now <draft> [--skip-dry-run]    ask to post it now: a card appears on your operator channel and the gateway posts only when you press it there (needs a live dry run of the text)
+  schedule <draft> --at <ISO> [--late post] [--skip-dry-run]
+                                  post it at that time (needs a current approval, which lasts 24 h and ends when the gateway restarts); a slot missed by more than the window is skipped unless --late post
+  approve <draft>                 ask for your approval: a card with the exact text appears on your operator channel (Telegram); the approval is recorded only when you answer it there
+  clear-pending <draft>           same, for: a click was started on a part and never recorded, and that part is NOT live
+  record-live <draft> <url>       same, for: the part after the recorded ones is already live at <url> (this account's status)
+  status                          drafts, scheduled posts, cards waiting for you, and any session-command problem
+
+<draft> is a name in the drafts folder (post.draftsDir) or a path. Every command except help talks to the running gateway.`;
+
+export const POST_OPTIONS = { offline: { type: "boolean" }, at: { type: "string" }, late: { type: "string" }, "skip-dry-run": { type: "boolean" } } as const;
 export const GATEWAY_OPTIONS = { verbose: { type: "boolean", short: "v" } } as const;
 export const ASK_OPTIONS = { conversation: { type: "string", short: "c" } } as const;
 export const SEND_OPTIONS = { to: { type: "string", short: "t" }, json: { type: "boolean" } } as const;

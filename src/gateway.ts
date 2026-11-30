@@ -102,7 +102,7 @@ export class Gateway {
     this.psyche = new Psyche(cfg.home, cfg.learning);
     this.psyche.seed();
     this.pidFile = join(cfg.home, "state", "gateway.pid");
-    const outbox: Outbox = { send: (target, text) => this.send(target, text) };
+    const outbox: Outbox = { send: (target, text, file) => this.send(target, text, file) };
     const feedback = new Feedback(cfg, this.log, (target, text) => this.send(target, text));
     this.scheduler = new Scheduler(cfg.home, this.log, {
       prompt: (job) => this.runPromptJob(job),
@@ -195,8 +195,8 @@ export class Gateway {
         this.hooks = mountHooks(this.api, this, this.cfg.hooks);
       }
     }
-    if (Object.keys(this.cfg.post.accounts).length) {
-      this.startPostDesk();
+    const hasPostAccounts = Object.keys(this.cfg.post.accounts).length > 0;
+    if (hasPostAccounts) {
       // `carl post` is a client of this route; the approval key exists only in this process (post/key.ts).
       if (this.api) {
         const { handlePost } = await import("./post/api.ts");
@@ -209,6 +209,7 @@ export class Gateway {
     if (this.telegram) await this.telegram.start();
     if (this.slack) await this.slack.start();
     if (this.discord) await this.discord.start();
+    if (hasPostAccounts) this.startPostDesk();
     if (this.brain.primaryUnavailable) {
       const u = this.brain.primaryUnavailable;
       // One alert per start, to the home chat; a failed send is logged by name and never stops the gateway.

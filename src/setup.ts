@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
@@ -9,7 +9,7 @@ import { findControl } from "./ultravox.ts";
 import { configuredProviders, login, providerModels } from "./login.ts";
 
 type Options = {
-  init: () => number;
+  init: () => number | Promise<number>;
   doctor: () => Promise<number>;
   ask?: (prompt: string, hidden?: boolean) => Promise<string>;
   telegramBase?: string;
@@ -38,7 +38,7 @@ export async function discordMe(base: string, token: string): Promise<void> {
 
 /** Guided setup; every optional prompt accepts an empty answer to skip. */
 export async function setup(opts: Options): Promise<number> {
-  if (opts.init()) return 1;
+  if (await opts.init()) return 1;
   const home = carlHome(), file = join(home, "carl.json"), envFile = join(home, ".env");
   chmodSync(home, 0o700);
   const raw = JSON.parse(readFileSync(file, "utf8"));
@@ -52,11 +52,16 @@ export async function setup(opts: Options): Promise<number> {
     try { return (await rl!.question(hidden ? "" : prompt + " ")).trim(); }
     finally { muted = false; if (hidden) process.stdout.write("\n"); }
   });
-  const save = () => writeFileSync(file, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+  const save = () => {
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, file);
+  };
   const putSecret = (key: string, value: string) => {
     if (/[\r\n]/.test(value)) throw new Error(`${key} contains a newline`);
     let text = existsSync(envFile) ? readFileSync(envFile, "utf8") : "";
-    const pattern = new RegExp(`^(?:export\\s+)?${key}\\s*=.*$`, "m");
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`^(?:export\\s+)?${escapedKey}\\s*=.*$`, "m");
     if (pattern.test(text)) text = text.replace(pattern, () => `${key}=${value}`);
     else text += `${text && !text.endsWith("\n") ? "\n" : ""}${key}=${value}\n`;
     writeFileSync(envFile, text, { mode: 0o600 });

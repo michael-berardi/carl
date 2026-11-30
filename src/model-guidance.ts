@@ -43,11 +43,18 @@ export function applyGuidance(event: any, text: string): { systemPrompt: string 
 type ModelRef = { provider?: string; id?: string } | undefined;
 
 export function modelGuidance(rules: readonly ModelGuidanceRule[], resolve: (model: ModelRef) => ModelRef = (m) => m): InlineExtension {
+  const compiled = rules.map((r) => ({ re: new RegExp(r.match, "i"), text: r.text }));
   return {
     name: "carl-model-guidance",
     factory: (pi: ExtensionAPI) => {
-      if (!rules.length) return;
-      pi.on("before_agent_start", (event: any, ctx: any) => applyGuidance(event, guidanceFor(resolve(ctx?.model), rules)));
+      if (!compiled.length) return;
+      pi.on("before_agent_start", (event: any, ctx: any) => {
+        const model = resolve(ctx?.model);
+        if (!model?.id) return applyGuidance(event, "");
+        const ref = `${model.provider ?? ""}/${model.id}`;
+        const text = compiled.filter((r) => r.re.test(ref)).map((r) => r.text).join("\n");
+        return applyGuidance(event, text);
+      });
     },
   } as InlineExtension;
 }

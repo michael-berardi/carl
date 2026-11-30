@@ -1,26 +1,12 @@
 // carl <command>: gateway | setup | update | init | status | doctor | ask | send | reflect | schedules
-import { refuseUnconfiguredChat } from "./send-target.ts";
 import "./privacy.ts"; // first: private defaults before any SDK module loads
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { Brain } from "./brain.ts";
-import { TelegramApi } from "./channels/telegram-api.ts";
-import { chunkMarkdown, markdownToTelegramHtml } from "./channels/format.ts";
-import { carlHome, ConfigError, ensureHome, loadConfig, mcpFile, secret } from "./config.ts";
-import { Gateway } from "./gateway.ts";
-import { Log } from "./log.ts";
-import { recordDeliveries, sendLogOrigin } from "./message-log.ts";
-import { Psyche } from "./psyche.ts";
-import { Scheduler } from "./scheduler.ts";
-import { carlTools } from "./tools.ts";
-import { moduleAskTools } from "./asks.ts";
-import { COMMIT, VERSION } from "./version.ts";
-import { loadPlugins } from "./plugins.ts";
-import { resolveClaude } from "./providers/claude-code.ts";
-import { login, logout, probeProvider } from "./login.ts";
-import { checkLocalModel, LOCAL_PROVIDER } from "./local-check.ts";
 import { spawnSync } from "node:child_process";
+import { carlHome, ConfigError, ensureHome, loadConfig, mcpFile, secret } from "./config.ts";
+import { Log } from "./log.ts";
+import { COMMIT, VERSION } from "./version.ts";
 import { GATEWAY_OPTIONS, ASK_OPTIONS, SEND_OPTIONS, USAGE, distance } from "./cli-help.ts";
 
 const HELP = `carl ${VERSION}: the minimal bot gateway
@@ -92,9 +78,9 @@ async function main(argv: string[]): Promise<number> {
     case "app":
       return app(rest);
     case "login":
-      return login(loadConfig(), rest);
+      return (await import("./login.ts")).login(loadConfig(), rest);
     case "logout":
-      return logout(loadConfig(), rest);
+      return (await import("./login.ts")).logout(loadConfig(), rest);
   }
   const closest = Object.keys(USAGE).map((name) => ({ name, d: distance(cmd!, name) })).sort((a, b) => a.d - b.d).slice(0, 3).map((x) => x.name);
   console.error(`carl: unknown command "${cmd}". Did you mean ${closest.join(", ")}?\n\n${HELP}`);
@@ -103,10 +89,12 @@ async function main(argv: string[]): Promise<number> {
 
 async function gateway(args: string[]): Promise<number> {
   const { values } = parseArgs({ args, options: GATEWAY_OPTIONS });
+  const [{ Gateway }, { loadPlugins }] = await Promise.all([import("./gateway.ts"), import("./plugins.ts")]);
   const cfg = loadConfig();
   const gw = new Gateway(cfg, { verbose: values.verbose });
   for (const plugin of await loadPlugins(cfg)) gw.use(plugin);
   let exiting = false;
+  let restarting = false;
   const shutdown = async (signal: string) => {
     if (exiting) return;
     exiting = true;
@@ -119,7 +107,8 @@ async function gateway(args: string[]): Promise<number> {
   // SIGUSR2 (sent by `carl update` and /update): restart on the installed code once nothing is running. The process
   // re-executes its launcher in place, so the pid a supervisor watches stays the same; failing that, it exits 75 to be restarted.
   process.on("SIGUSR2", () => {
-    if (exiting) return;
+    if (exiting || restarting) return;
+    restarting = true;
     gw.log.info("restart for an update requested; waiting until nothing is running");
     const wait = setInterval(async () => {
       if (exiting || gw.brain.busyCount() || gw.scheduler.runningCount()) return;
@@ -156,13 +145,14 @@ async function gateway(args: string[]): Promise<number> {
   return 0;
 }
 
-function init(): number {
+async function init(): Promise<number> {
   const home = carlHome();
   const file = join(home, "carl.json");
   if (existsSync(file)) {
     console.log(`${file} already exists; nothing changed.`);
     return 0;
   }
+  const { Psyche } = await import("./psyche.ts");
   const cfg = loadConfig(home);
   ensureHome(cfg);
   new Psyche(home).seed();
@@ -252,6 +242,14 @@ async function doctor(): Promise<number> {
   });
   if (!cfg) return 1;
   const c = cfg;
+  const [{ Brain }, { Psyche }, { TelegramApi }, { resolveClaude }, { probeProvider }, { checkLocalModel, LOCAL_PROVIDER }] = await Promise.all([
+    import("./brain.ts"),
+    import("./psyche.ts"),
+    import("./channels/telegram-api.ts"),
+    import("./providers/claude-code.ts"),
+    import("./login.ts"),
+    import("./local-check.ts"),
+  ]);
   const log = new Log(undefined);
   const brain = new Brain(c, new Psyche(c.home, c.learning), log, () => []);
   await check("model", async () => {
@@ -370,6 +368,13 @@ async function ask(args: string[]): Promise<number> {
     console.error("carl ask: give the message as arguments");
     return 64;
   }
+  const [{ Brain }, { Psyche }, { Scheduler }, { carlTools }, { moduleAskTools }] = await Promise.all([
+    import("./brain.ts"),
+    import("./psyche.ts"),
+    import("./scheduler.ts"),
+    import("./tools.ts"),
+    import("./asks.ts"),
+  ]);
   const cfg = loadConfig();
   ensureHome(cfg);
   const log = new Log(join(cfg.home, "logs", "carl.log"));
@@ -412,6 +417,12 @@ async function send(args: string[]): Promise<number> {
   const text = positionals.join(" ") || (!process.stdin.isTTY ? readFileSync(0, "utf8") : "");
   if (!text.trim()) return out({ success: false, error: "no message text" }, 64);
   try {
+    const [{ refuseUnconfiguredChat }, { TelegramApi }, { chunkMarkdown, markdownToTelegramHtml }, { recordDeliveries, sendLogOrigin }] = await Promise.all([
+      import("./send-target.ts"),
+      import("./channels/telegram-api.ts"),
+      import("./channels/format.ts"),
+      import("./message-log.ts"),
+    ]);
     const cfg = loadConfig();
     // Refused before any token is read or request is made: `carl send` is not a way around the gateway's chat checks.
     const refusal = refuseUnconfiguredChat(cfg, Number(m[1]));
@@ -440,7 +451,12 @@ async function askPost(args: string[]): Promise<number> {
   try {
     const cfg = loadConfig();
     if (!cfg.asks) throw new Error(`the asks module is off: set "asks": true in ${join(cfg.home, "carl.json")} and restart the gateway`);
-    const { Asks } = await import("./asks.ts");
+    const [{ Asks }, { TelegramApi }, { chunkMarkdown, markdownToTelegramHtml }, { recordDeliveries }] = await Promise.all([
+      import("./asks.ts"),
+      import("./channels/telegram-api.ts"),
+      import("./channels/format.ts"),
+      import("./message-log.ts"),
+    ]);
     const asks = new Asks(cfg.home);
     const a = asks.load(id);
     if (a.status === "done") throw new Error(`ask ${id} is already done`);
@@ -465,6 +481,7 @@ async function askPost(args: string[]): Promise<number> {
 }
 
 async function reflect(args: string[] = []): Promise<number> {
+  const { Gateway } = await import("./gateway.ts");
   const cfg = loadConfig();
   const gw = new Gateway({ ...cfg, telegram: { ...cfg.telegram, enabled: false }, api: { ...cfg.api, enabled: false } });
   if (args[0] === "--revert" || args[0] === "--pending") {
@@ -481,6 +498,13 @@ async function reflect(args: string[] = []): Promise<number> {
 }
 
 async function prompt(args: string[]): Promise<number> {
+  const [{ Brain }, { Psyche }, { Scheduler }, { carlTools }, { moduleAskTools }] = await Promise.all([
+    import("./brain.ts"),
+    import("./psyche.ts"),
+    import("./scheduler.ts"),
+    import("./tools.ts"),
+    import("./asks.ts"),
+  ]);
   const cfg = loadConfig();
   ensureHome(cfg);
   const psyche = new Psyche(cfg.home, cfg.learning);
@@ -546,7 +570,8 @@ async function app(args: string[]): Promise<number> {
   return r.status ?? 1;
 }
 
-function schedules(): number {
+async function schedules(): Promise<number> {
+  const { Scheduler } = await import("./scheduler.ts");
   const cfg = loadConfig();
   const s = new Scheduler(cfg.home, new Log(undefined), { prompt: async () => "", builtin: {}, deliver: async () => {} });
   console.log(s.describe());

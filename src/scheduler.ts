@@ -159,10 +159,11 @@ export class Scheduler {
     if (this.passive) this.jobs = this.jobs.map((j) => (this.owned.has(j.id) ? j : (inFile.get(j.id) ?? j)));
   }
 
+  private static readonly lockWaitBuf = new Int32Array(new SharedArrayBuffer(4));
+
   /** Hold schedules.json's lock around a read-merge-write (the CLI and the gateway both write it). */
   private withFileLock<T>(fn: () => T): T {
     const lock = `${this.file}.lock`;
-    const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     for (let waited = 0; ; waited += 20) {
       try { writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); break; } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
@@ -170,7 +171,7 @@ export class Scheduler {
         try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; }
         if (age > 15_000) { rmSync(lock, { force: true }); continue; }
         if (waited > 10_000) throw new Error(`${this.file} is locked by another process (${lock})`);
-        pause(20);
+        Atomics.wait(Scheduler.lockWaitBuf, 0, 0, 20);
       }
     }
     try { return fn(); } finally { rmSync(lock, { force: true }); }
@@ -426,7 +427,7 @@ export class Scheduler {
       } catch {
         job.nextRunAt = undefined;
       }
-      if (job.when.startsWith("once") && job.nextRunAt === undefined && job.lastStatus !== "interrupted") job.enabled = false;
+      if (/^once\s/i.test(job.when) && job.nextRunAt === undefined && job.lastStatus !== "interrupted") job.enabled = false;
       if (job.post && job.lastStatus === "error" && job.nextRunAt !== undefined) output += ` It will retry in ${Scheduler.POST_RETRY_MS / 60_000} min, resuming from the profile check; a part already live is not posted again.`;
       try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); }
     }
@@ -461,13 +462,18 @@ export function runCommand(command: string, timeoutMs: number, groups?: Set<numb
     const cap = (b: Buffer) => { if (out.length < 200_000) out += b.toString(); };
     child.stdout.on("data", cap);
     child.stderr.on("data", cap);
+    let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       try { process.kill(-child.pid!, "SIGTERM"); } catch {}
+      killTimer = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} }, 5_000);
+      killTimer.unref();
       reject(new Error(`command timed out after ${timeoutMs / 1000}s`));
     }, timeoutMs);
-    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    timer.unref();
+    const clearTimers = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
+    child.on("error", (e) => { clearTimers(); reject(e); });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
+      clearTimers();
       if (code === 0) resolve(out.trim());
       else reject(new Error(`${code === null ? `killed by signal ${signal ?? "unknown"}` : `exit ${code}`}${out.trim() ? `: ${out.trim().slice(-400)}` : ""}`));
     });

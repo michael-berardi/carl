@@ -148,7 +148,7 @@ export function segments(command: string): { verb: string; args: string; text: s
 }
 
 const HOME = homedir();
-const ROOTS = new Set(["/", "/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*", "${HOME}", "${HOME}/", "${HOME}/*", "/Users", "/Users/", "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/var", "/opt", "/private", HOME, HOME + "/", HOME + "/*"]);
+const ROOTS = new Set(["/", "/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*", "/Users", "/Users/", "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/var", "/opt", "/private", HOME, HOME + "/", HOME + "/*"]);
 const isRoot = (t: string) => ROOTS.has(t) || ROOTS.has(t.replace(/\/+$/, "")) || /^\/Users\/[^/]+\/?\*?$/.test(t);
 
 function gitSub(args: string): { sub: string; rest: string } {
@@ -255,6 +255,7 @@ export function classifyCommand(command: string, extra: GuardRules = {}): Verdic
 /** Absolute, symlink-resolved path (the deepest existing ancestor is resolved; the rest is appended). */
 function real(p: string, cwd?: string): string {
   const abs = p === "~" ? HOME : p.startsWith("~/") ? resolve(HOME, p.slice(2)) : resolve(cwd ?? process.cwd(), p);
+  try { return realpathSync(abs); } catch {}
   let head = abs;
   const tail: string[] = [];
   while (head !== "/" && !existsSync(head)) {
@@ -359,6 +360,7 @@ export function shellGuard(approve: Approver, onBlock: (command: string, why: st
 export const DEFAULT_TRUSTED_READONLY: [string, string][] = [
   ["^[^/]+/(list_notes|search_notes|read_note|query_records|recall_context|get_links|get_schema|get_stats|get_board|memory_context|memory_recall|memory_review)$", "Retex reads"],
 ];
+const DEFAULT_TRUSTED_READONLY_RE = DEFAULT_TRUSTED_READONLY.map(([src]) => new RegExp(src));
 
 /** Pi names MCP tools mcp__<server>__<tool> with everything but [A-Za-z0-9_] turned into "_". */
 const mcpPrefix = (server: string) => `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__`;
@@ -376,10 +378,12 @@ export function mcpVerdict(toolName: string, rules: GuardRules, input?: Record<s
   const server = (rules.trustedMcp ?? []).find((s) => toolName.startsWith(mcpPrefix(s)));
   if (!server) return { level: "ok" }; // an untrusted server runs inside the sandbox, like the shell
   const tool = toolName.slice(mcpPrefix(server).length);
-  if (rules.isReadOnly?.(`${server}/${tool}`)) return { level: "ok" };
-  for (const [src] of [...DEFAULT_TRUSTED_READONLY, ...(rules.allowTools ?? [])]) if (new RegExp(src).test(`${server}/${tool}`)) return { level: "ok" };
+  const full = `${server}/${tool}`;
+  if (rules.isReadOnly?.(full)) return { level: "ok" };
+  for (const re of DEFAULT_TRUSTED_READONLY_RE) if (re.test(full)) return { level: "ok" };
+  for (const [src] of rules.allowTools ?? []) if (new RegExp(src).test(full)) return { level: "ok" };
   for (const [src] of rules.operatorTools ?? []) {
-    if (!new RegExp(src).test(`${server}/${tool}`)) continue;
+    if (!new RegExp(src).test(full)) continue;
     if (operatorWordsMatch(input?.evidence, rules.operatorText?.())) return { level: "ok" };
     return { level: "dangerous", reason: `${server} ${tool} runs on your own words only, quoted from your message in this chat` };
   }
@@ -398,6 +402,7 @@ function sandboxed(profile: string, argv: string[], input?: string): Promise<Buf
     // A device or endless file (/dev/zero) must not exhaust Carl's memory: bounded in size and time.
     const fail = (why: string) => { child.kill("SIGKILL"); reject(new Error(why)); };
     const timer = setTimeout(() => fail(`${basename(argv[0])} on ${argv[argv.length - 1]} took over 60 s`), 60_000);
+    timer.unref();
     child.on("close", () => clearTimeout(timer));
     child.stdout.on("data", (b: Buffer) => {
       size += b.length;
@@ -405,7 +410,7 @@ function sandboxed(profile: string, argv: string[], input?: string): Promise<Buf
       out.push(b);
     });
     child.stderr.on("data", (b: Buffer) => { if (err.length < 2_000) err += b; });
-    child.on("error", reject);
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
     child.on("close", (code) => {
       if (code === 0) return resolve(Buffer.concat(out));
       const path = argv[argv.length - 1];

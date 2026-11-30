@@ -26,11 +26,13 @@ function inline(text: string): string {
 }
 
 function spans(raw: string): string {
-  // Pull links out before escaping so their URLs survive intact.
+  // Pull links out before escaping so their URLs survive intact; pick a delimiter absent from `raw` so literal NULs never collide.
+  let tok = "\u0000";
+  while (raw.includes(tok)) tok += "\u0001";
   const links: string[] = [];
   let text = raw.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, label: string, url: string) => {
     links.push(`<a href="${escapeAttr(url)}">${escapeHtml(label)}</a>`);
-    return `\u0000${links.length - 1}\u0000`;
+    return `${tok}${links.length - 1}${tok}`;
   });
   text = escapeHtml(text)
     .replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, "<b>$1</b>")
@@ -38,7 +40,9 @@ function spans(raw: string): string {
     .replace(/(^|[^\w*])\*(?=\S)([^*\n]+?)\*(?!\w)/g, "$1<i>$2</i>")
     .replace(/(^|[^\w])_(?=\S)([^_\n]+?)_(?!\w)/g, "$1<i>$2</i>")
     .replace(/~~(?=\S)([^~\n]+?)~~/g, "<s>$1</s>");
-  return text.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => links[Number(i)]);
+  if (!links.length) return text;
+  const restore = new RegExp(`${tok}(\\d+)${tok}`, "g");
+  return text.replace(restore, (m, i: string) => links[Number(i)] ?? m);
 }
 
 /** Convert common Markdown to Telegram HTML. Unknown syntax degrades to escaped text, never to broken tags. */
@@ -86,7 +90,7 @@ export function chunkMarkdown(md: string, limit = TELEGRAM_LIMIT - 96): string[]
   let rest = md;
   while (rest.length > 0) {
     if (fits(rest)) { chunks.push(rest); break; }
-    let cut = largestFittingPrefix(rest, fits);
+    let cut = largestFittingPrefix(rest, fits, limit);
     let head = rest.slice(0, cut);
     let tail = rest.slice(cut).replace(/^\n+/, "");
     const openFence = openFenceLang(head);
@@ -101,9 +105,11 @@ export function chunkMarkdown(md: string, limit = TELEGRAM_LIMIT - 96): string[]
   return chunks.filter((c) => c.trim().length > 0);
 }
 
-function largestFittingPrefix(text: string, fits: (s: string) => boolean): number {
+function largestFittingPrefix(text: string, fits: (s: string) => boolean, limit: number): number {
   // Binary search the longest raw prefix that fits, then back off to a natural boundary.
-  let lo = 1, hi = text.length;
+  // Telegram HTML is at least as long as raw text except when syntax tokens (**, ```) shrink it slightly, so cap hi.
+  let lo = 1, hi = Math.min(text.length, limit * 2);
+  while (hi < text.length && fits(text.slice(0, hi) + "\n```")) hi = Math.min(text.length, hi * 2);
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     if (fits(text.slice(0, mid) + "\n```")) lo = mid; else hi = mid - 1;

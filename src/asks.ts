@@ -76,7 +76,7 @@ export class Asks {
     const lines = [`**${a.title}**`, ""];
     if (a.intro) lines.push(a.intro, "");
     for (const q of a.questions) lines.push(`${q.n}. ${q.text}`);
-    lines.push("", `${a.askee}, reply to this message with the numbers and your answers, in English or Spanish. One message or several is fine.`);
+    lines.push("", `${a.askee}, reply to this message with the numbers and your answers. One message or several is fine.`);
     return lines.join("\n");
   }
 

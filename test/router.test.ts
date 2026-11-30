@@ -130,6 +130,35 @@ test("router: a content-filter refusal before output moves the turn to the next 
   assert.equal(r.route({ reason: "user", thinkingLevel: "low" }).model.id, "p", "the primary is not benched by an input refusal");
 });
 
+test("router: model deprecated/inclusion refusals bench and fall back before output", () => {
+  const dep = 'HTTP 410: {"type":"ModelDeprecated","message":"Model X has been deprecated and is no longer supported."}';
+  assert.ok(isExhaustion(err(dep)));
+  assert.ok(!isOutage(err(dep)));
+  assert.equal(cooldownMs(dep), 6 * 3_600_000);
+  const inc = "HTTP 400: {\"type\":\"server_error\",\"message\":\"Model X isn't included in your current subscription.\"}";
+  assert.ok(isExhaustion(err(inc)));
+  assert.ok(!isOutage(err(inc)));
+  assert.equal(cooldownMs(inc), 6 * 3_600_000);
+  assert.ok(!isExhaustion(err("The model gpt-9 does not exist")));
+  const models: Record<string, any> = { "a/p": { provider: "a", id: "p" }, "b/f": { provider: "b", id: "f" } };
+  const fell: string[] = [];
+  const r = createRouter({ primary: "a/p", fallbacks: ["b/f"], resolve: (x) => models[x], events: { onFallback: (from, to) => fell.push(`${from}->${to}`) } });
+  assert.equal(r.route({ reason: "retry", thinkingLevel: "low", failed: { model: models["a/p"], message: err(dep) } }).model.id, "f");
+  assert.deepEqual(fell, ["a/p->b/f"]);
+});
+
+test("router: deprecated/inclusion refusal after partial output does not switch mid-turn but benches", () => {
+  const models: Record<string, any> = { "a/p": { provider: "a", id: "p" }, "b/f": { provider: "b", id: "f" } };
+  const fell: string[] = [];
+  const r = createRouter({ primary: "a/p", fallbacks: ["b/f"], resolve: (x) => models[x], events: { onFallback: (from, to) => fell.push(`${from}->${to}`) } });
+  const dep = 'HTTP 410: {"type":"ModelDeprecated","message":"Model X has been deprecated."}';
+  const partial = { ...err(dep), content: [{ type: "text", text: "half" }] };
+  assert.equal(r.route({ reason: "retry", thinkingLevel: "low", failed: { model: models["a/p"], message: partial } }).model.id, "p");
+  assert.deepEqual(fell, []);
+  assert.ok((r.exhaustedUntil.get("a/p") ?? 0) > Date.now());
+  assert.equal(r.route({ reason: "user", thinkingLevel: "low" }).model.id, "f");
+});
+
 test("router: a content-filter refusal after output never switches models mid-turn", () => {
   const models: Record<string, any> = { "a/p": { provider: "a", id: "p" }, "b/f": { provider: "b", id: "f" } };
   const fell: string[] = [];

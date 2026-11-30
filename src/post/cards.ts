@@ -62,9 +62,10 @@ export class CardStore {
       const denied = this.deniedAt(card);
       if (denied !== undefined && this.clock() - denied < DENY_COOLDOWN_MS) throw Object.assign(new Error(`the operator denied this request ${Math.ceil((this.clock() - denied) / 60_000)} minute(s) ago; it is not asked again for ${DENY_COOLDOWN_MS / 3600_000} hours. Say what you need on the operator channel instead`), { final: true });
     }
-    const existing = this.list().find((c) => c.kind === card.kind && c.draft === card.draft && c.url === card.url);
+    const current = this.list();
+    const existing = current.find((c) => c.kind === card.kind && c.draft === card.draft && c.url === card.url);
     if (existing) return { card: existing, fresh: false };
-    if (this.list().length >= MAX_PENDING) throw Object.assign(new Error(`${MAX_PENDING} cards already wait for the operator; answer them first`), { final: true });
+    if (current.length >= MAX_PENDING) throw Object.assign(new Error(`${MAX_PENDING} cards already wait for the operator; answer them first`), { final: true });
     const made = { ...card, id: randomBytes(6).toString("hex") };
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const path = join(this.dir, `${made.id}.json`);
@@ -90,7 +91,7 @@ export class CardStore {
   }
 }
 
-export type Decision = { answer: "approved" | "denied" | "timeout"; by?: string };
+export type Decision = { answer: "approved" | "denied" | "timeout" | "cancelled"; by?: string };
 /** Shows `text` to the operator on their channel and waits for their answer; undefined = no operator channel is available (the card stays). */
 export type Decide = (text: string, card: CardRequest) => Promise<Decision> | undefined;
 
@@ -126,6 +127,7 @@ export class CardDesk {
       if (!asked) continue; // no operator channel yet: it stays and is shown when there is
       this.shown.add(card.id);
       work.push(asked.then(async (d) => {
+        if (d.answer === "cancelled") { this.shown.delete(card.id); return; } // shutdown: leave card on disk for the next start
         this.store.remove(card.id);
         if (d.answer === "denied") this.store.deny(card);
         if (d.answer !== "approved") return;

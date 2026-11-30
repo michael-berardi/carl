@@ -7,7 +7,7 @@ conversation for each chat or thread.
 
 Choose your own model provider and credentials. There is no built-in model or
 fallback preference. Carl runs TypeScript directly on Node 22.19+ without a build
-step, with one direct runtime dependency: the Pi SDK.
+step, with two direct runtime dependencies: the Pi SDK and TypeBox.
 
 On macOS, agent tools run under a kernel sandbox. Linux and Windows do not have
 that kernel boundary; see [Safety](#safety) before giving an agent access to files
@@ -63,8 +63,8 @@ Carl is private, free and neutral.
 No telemetry, analytics or install ID.
 Messages go only to the model providers, chat platforms, tools and integrations you configure.
 Once a day Carl asks GitHub anonymously for the latest release; `CARL_NO_UPDATE_CHECK=1` turns that off.
-Settings, secrets, transcripts, logs and schedules stay in `~/.carl` (`CARL_HOME`), readable only by you.
-Stop Carl and delete that folder to remove them. Every file and request: [PRIVACY.md](PRIVACY.md).
+Settings, secrets, transcripts, logs and schedules stay in `~/.carl` (`CARL_HOME`) by default, readable only by you.
+Stop Carl and delete that folder to remove them; optional integrations, caches and every request: [PRIVACY.md](PRIVACY.md).
 
 ## Updates
 
@@ -82,7 +82,7 @@ Downloads are checked against the release's SHA-256 sums and tested before Carl 
   - Answers, not progress: the chat gets one final reply, with no draft frame and no tool line. Set `telegram.stream` to `true` to watch replies being written instead (Telegram only).
   - Telegram message attempts (delivered, refused or unknown) are recorded in UltraTerm's UltraBot message log when `ultraterm` is configured; secrets are masked before persistence. See [Telegram delivery and audit safety](docs/TELEGRAM-DELIVERY.md).
   - A message sent while Carl is working joins the current turn instead of waiting in a queue.
-  - `/stop`, `/new`, `/status`, `/model`, `/compact` and `/mirror` work at any time.
+  - `/stop`, `/new`, `/status`, `/outbox`, `/model`, `/compact` and `/mirror` work at any time.
   - **Team groups:** list a group under `telegram.groups` with its members (`{"chat": -100…, "members": {"<user id>": "Alex (editor)"}}`) and Carl serves that team too. In a group it answers only when addressed (an @mention, its name as a word (`name` in carl.json, e.g. "Carl, ..."), a reply to one of its messages, or a command; set `listenAll` to answer everything), and every message names its sender. Members are never the operator: their words cannot approve operator-only tools, approval cards still go to the operator, and they can use only `/help`.
   - Voice notes go through any speech-to-text command you configure; photos and files go to the model, on Telegram, Slack and Discord alike.
   - Carl can send files and images back (a chart, a report, a screenshot) into the same chat or thread, or to your home chat. It can only send files its sandbox lets it read, so its own secrets never leave.
@@ -96,7 +96,7 @@ Downloads are checked against the release's SHA-256 sums and tested before Carl 
   - No framework and no build step.
 - **Group archive and history:** Carl keeps every message of every group it is in (addressed or not, from members or not) in `CARL_HOME/groups/<chat>/messages.jsonl` (private, edits applied), and the agent reads it with `group_history`. In a group conversation it reads only that group; in the operator's own chat it reads any. Nothing is forwarded or sent to read history.
 - **Work (module, off by default):** set `"work": {"command": ["/abs/queue-script", ...]}` and give a group `"work": {"project": "<name>"}`. When someone in that group asks Carl to queue the work (for example "@bot queue the feedback"), the agent reads the group, keeps the real requests, and calls `work_queue`: Carl runs your command with `{chat, project, title, request, messageIds, requestedBy, files}` as JSON on stdin and returns its answer (for example a job id). `files` lists the absolute paths of files Carl saved from those messages (photos, documents), empty when there are none. The chat and project come from the conversation and config, never from the model. `group_history` with `unqueued_only` then skips messages already turned into work. Add `"stopCommand": ["/abs/stop-script", ...]` to `work` and the agent also gets `work_stop`: when someone in the group asks to stop, halt or cancel that work, Carl runs your stop command with `{chat, project, job?, all, reason, requestedBy}` on stdin and tells the group its answer. Exit 0 means halted; any other exit means not halted, and what the command printed is the reason the group is told. Decide in your script which jobs a group may stop. Without `stopCommand` the agent has no tool to stop work and says so. The agent also gets `work_status`, which lists the jobs Carl queued for the group (job id, time, message ids). In a work group, a reply that states work is queued, held or stopped must cite a job id or rest on a work tool run in that turn; otherwise Carl asks the agent once to check and reply again, and a reply that still fails is withheld and recorded in the shadow. If the queue command fails, Carl sends the cause and request details only to the Telegram home chat and acknowledges the request without claiming it was queued. Work groups never receive unchecked drafts: replies that disclose internal failures or promise a named person will follow up get one chance to be rewritten.
-- **Asks (module, off by default):** with `"asks": true`, Carl can put questions to someone in a chat and act on the answers. Write `~/.carl/asks/<id>.json` (`chat`, `askee`, `title`, `questions` as `[{n, text}]`, an absolute `answersFile`, and optionally `onComplete`, an argv run when every answer is in), then `carl ask-post <id>`. While an ask is open, the askee's messages in that chat reach Carl without an @mention (their configured member name must start with the ask's `askee`). When they reply, the agent records each answer, asks a follow-up if one is unclear, and finishes the ask: the answers are written to `answersFile` and `onComplete` runs. The agent can only record and finish; it cannot create an ask or change what finishing runs. Point `onComplete` at your job system (for example `ut-overseer job-report` on a gate job that the follow-up work depends on) and the work starts without you.
+- **Asks (module, off by default):** with `"asks": true`, Carl can put questions to someone in a chat and act on the answers. Write `~/.carl/asks/<id>.json` (`chat`, `askee`, `title`, `questions` as `[{n, text}]`, an absolute `answersFile`, and optionally `onComplete`, an argv run when every answer is in), then `carl ask-post <id>`. While an ask is open, the askee's messages in that chat reach Carl without an @mention (their configured member name must start with the ask's `askee`). When they reply, the agent records each answer, asks a follow-up if one is unclear, and finishes the ask: the answers are written to `answersFile` and `onComplete` runs. The agent can only record and finish; it cannot create an ask or change what finishing runs. Point `onComplete` at your job system (for example a job-report command on a gate job that the follow-up work depends on) and the work starts without you.
 - **Webhooks:** `POST /v1/hooks/<name>` turns an event from GitHub, Stripe, a form or another bot into an agent run, with the result delivered where you choose. Requests need the API key or a valid HMAC signature (GitHub's `X-Hub-Signature-256` format). Each delivery is recorded before Carl answers: after a restart, one that had not started runs, and one cut short is reported rather than rerun. A repeated delivery id (`X-GitHub-Delivery` or `Idempotency-Key`) runs once.
 - **API:**
   - An OpenAI-compatible `/v1/chat/completions` that streams and keeps conversation state.
@@ -129,6 +129,7 @@ Carl is not affiliated with Anthropic. Use of Claude through your subscription i
 `model` is the primary. `fallbackModels` are used, in order, only when the provider itself says the primary cannot answer:
 
 - out of quota or credits: a plan, usage or session limit, an HTTP 402 or 429 (OpenRouter's "insufficient credits" included);
+- a deprecated, unconfigured or plan-ineligible model (HTTP 410, "model is deprecated", "isn't included in your plan", or an unconfigured provider);
 - a 5xx outage, or an OpenRouter route with no endpoints (404 "No endpoints available").
 - a provider's content-filter refusal: an HTTP 400 whose error code names content inspection or moderation (`data_inspection_failed`, `content_policy_violation`). It judges the input, not the model, so the next model answers and the model is not benched.
 
@@ -188,7 +189,7 @@ Carl runs tools with your own permissions, because it does real work. Two layers
 
 **A kernel sandbox for everything the agent can influence (macOS).** Shell commands, MCP servers (except the ones you name in `trustedMcp`), the read, edit and write tools, speech-to-text and command schedules all run under one Seatbelt profile that:
 
-- lets the agent write only its working areas (`workspace`, `memory`, `media`, `spill`), the temp and cache folders tools expect, the npm cache and any folders you list in `agentWritable`. Everything else, including Carl's own files, programs on `PATH`, shell startup files, skills and your other projects, is read-only to it;
+- lets the agent write only its working areas (`workspace`, `memory`, `media`, `spill` — including its own temp and cache folders under `spill/`) and any folders you list in `agentWritable`. Everything else, including Carl's own files, programs on `PATH`, shell startup files, skills and your other projects, is read-only to it;
 - keeps Carl's own code, extensions and any `.pi` extension folder unwritable even inside those areas, and keeps the working areas themselves from being moved or swapped for a link;
 - closes UltraTerm's bot folder (`~/.hermes`: the old gateway's config, secrets and backups) except its `scripts`;
 - denies reads of credential files: Carl's (`.env`, configured env files, the model logins in `auth.json`, plus any files you list in `ultraterm.secretFiles`, such as a control server's local token) and the usual stores of your other tools (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.npmrc`, `~/.kube`, the GitHub CLI's and gcloud's config, Docker's config, Codex's and Claude Code's credential files, the Keychain files), and moving, renaming or hardlinking Carl's;
@@ -217,7 +218,7 @@ Carl publishes a social post from a draft file, now or on a schedule, and never 
 ```
 carl post dry-run <draft>      render, validate and prove the exact text fits the composer; posts nothing
 carl post approve <draft>      asks: a card with the exact text appears in your Telegram home chat; the approval is recorded only when you press Allow there (editing the draft clears it)
-carl post now <draft>          asks: a POST NOW card appears in your Telegram home chat and the gateway posts only when you press Allow there (needs approval and a live dry run); a failure after the click stops for you to check, it never re-clicks
+carl post now <draft>          asks: a POST NOW card appears in your Telegram home chat and the gateway posts only when you press Allow there (needs a live dry run of the text); a failure after the click stops for you to check, it never re-clicks
 carl post schedule <draft> --at <ISO> [--late post]
 carl post clear-pending <draft>  (a card) after you checked the profile and a pending part is not live
 carl post record-live <draft> <url>  (a card) a pending part is live at that URL
@@ -273,10 +274,10 @@ carl init               create ~/.carl with a starter carl.json
 carl login [provider]   list model providers, or sign in to one
 carl logout <provider>  remove a provider's stored credentials
 carl doctor             check config, model logins, channels and files
-carl status             the running gateway's status
+carl status [--json]    the running gateway's status
 carl ask [-c key] text  one turn from the terminal
-carl prompt             the exact system prompt and tools, with token counts
-carl send -t telegram:<chat> text
+carl prompt [--full]    the exact system prompt and tools, with token counts
+carl send -t telegram:<chat> [--json] text
 carl ask-post <id>      post an ask's questions (asks module)
 carl reflect            run the individuation pass now
 carl reflect --pending  list adopted procedures and proposals waiting for you
@@ -284,6 +285,7 @@ carl reflect --revert <id>  undo a procedure the pass adopted
 carl schedules          list schedules
 carl post <command>     draft posts: dry-run, approve, now, schedule, status
 carl app [--install]    open the web app in its own window; --install adds Carl.app (macOS)
+carl version            show the version
 ```
 
 When `model` is unset, `carl doctor` skips its primary login check and asks you to set a model before signing in. Configured fallback logins are still checked separately.

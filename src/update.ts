@@ -431,9 +431,12 @@ export function autoLog(home: string, level: string, msg: string, data: Record<s
     const line = Buffer.from(JSON.stringify({ at: new Date().toISOString(), level, msg, ...data }, cap) + "\n");
     const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
     if (size + line.length <= AUTO_LOG_MAX) return appendFileSync(file, line, { mode: 0o600 });
-    const old = readFileSync(file);
-    const tail = old.subarray(old.length - (AUTO_LOG_MAX - line.length));
-    writeFileSync(`${file}.tmp`, Buffer.concat([tail.subarray(tail.indexOf(10) + 1), line]), { mode: 0o600 });
+    const keep = Math.max(0, AUTO_LOG_MAX - line.length);
+    const old = keep > 0 ? readFileSync(file) : Buffer.alloc(0);
+    const tail = keep > 0 && old.length > keep ? old.subarray(old.length - keep) : old;
+    const nl = tail.length ? tail.indexOf(10) : -1;
+    const kept = nl === -1 ? Buffer.alloc(0) : tail.subarray(nl + 1);
+    writeFileSync(`${file}.tmp`, Buffer.concat([kept, line]), { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
   } catch {} // a full or read-only disk must never stop the gateway
 }
@@ -598,6 +601,7 @@ export interface UpdateControls {
 export class UpdatePlugin implements GatewayPlugin {
   readonly name = "update";
   private timer?: NodeJS.Timeout;
+  private noticeTimer?: NodeJS.Timeout;
   private gw?: Gateway;
   private installing = false;
   private latest?: Release;
@@ -625,7 +629,8 @@ export class UpdatePlugin implements GatewayPlugin {
     if (s.installed && s.installed.to === VERSION) {
       writeState(home, { installed: undefined });
       autoLog(home, "info", "update running", { version: VERSION });
-      setTimeout(() => this.tell(`Carl updated: ${s.installed!.from} → ${VERSION}.`), 5_000).unref();
+      this.noticeTimer = setTimeout(() => { this.noticeTimer = undefined; this.tell(`Carl updated: ${s.installed!.from} → ${VERSION}.`); }, 5_000);
+      this.noticeTimer.unref();
     }
     if (!checksEnabled(gw.cfg)) {
       if (gw.cfg.update.auto) gw.log.info("auto-update skipped", { reason: "checks disabled" });
@@ -634,11 +639,17 @@ export class UpdatePlugin implements GatewayPlugin {
     this.schedule(Math.max(60_000, (s.nextGatewayCheckAt ?? 0) - this.clock.now()));
   }
 
-  stop(): void { if (this.timer) clearTimeout(this.timer); this.timer = undefined; }
+  stop(): void {
+    if (this.timer) clearTimeout(this.timer);
+    if (this.noticeTimer) clearTimeout(this.noticeTimer);
+    this.timer = undefined;
+    this.noticeTimer = undefined;
+  }
 
   /** Persist the gateway's own next-check deadline before arming the timer, so a restart resumes it. */
   private schedule(ms: number): void {
     const gw = this.gw!;
+    if (this.timer) clearTimeout(this.timer);
     writeState(gw.cfg.home, { nextGatewayCheckAt: this.clock.now() + ms });
     this.timer = this.clock.after(() => void this.tick(), ms);
     this.timer.unref();

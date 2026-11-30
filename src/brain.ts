@@ -198,6 +198,7 @@ export class Brain extends EventEmitter {
   readonly psyche: Psyche;
   readonly log: Log;
   private readonly tools: () => ToolDefinition[];
+  private trustedMcpList?: { server: string; prefix: string }[];
   /**
    * `shared`: this is the gateway, which owns CARL_HOME/state/bin and state/sandbox.sb. Other commands (ask, doctor,
    * prompt) keep theirs in state/run/<pid>, removed at shutdown, so they never rewrite a running gateway's.
@@ -430,7 +431,7 @@ export class Brain extends EventEmitter {
     }
     if (this.fallbackRefs.length) {
       const router = createRouter({
-        primary: () => primaryError ? this.fallbackRefs[0] : this.cfg.model, // read per request: a model switch (portal, UltraTerm picker) takes effect at once
+        primary: () => this.effectivePrimary(), // read per request: a model switch (portal, UltraTerm picker) takes effect at once
         fallbacks: () => this.fallbackRefs,
         resolve: (ref) => this.model(ref),
         usable: (ref) => this.usableModel(ref),
@@ -443,7 +444,7 @@ export class Brain extends EventEmitter {
       this.routerState = router.exhaustedUntil;
       this.routerCurrent = () => router.current();
       this.routerReady = true;
-      const primary = this.model(primaryError ? this.fallbackRefs[0]! : this.cfg.model);
+      const primary = this.model(this.effectivePrimary());
       this.runtime.registerVirtualModel({
         provider: "carl",
         id: "auto",
@@ -623,12 +624,15 @@ export class Brain extends EventEmitter {
 
   /** The live readOnlyHint of this "server/tool" in any open conversation: true if any listing says true and none says false, false if a live listing says false (it overrides a cached true), undefined if it is not listed now. */
   private hintedReadOnly(name: string): boolean | undefined {
+    const trusted = (this.trustedMcpList ??= (this.cfg.trustedMcp ?? []).map((server) => ({ server, prefix: `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__` })));
+    if (!trusted.length) return undefined;
     let seen: boolean | undefined;
     for (const convo of this.conversations.values()) {
       try {
         for (const t of (convo.session as any).getAllTools?.() ?? []) {
-          const server = this.cfg.trustedMcp.find((s) => String(t.name).startsWith(`mcp__${s.replace(/[^A-Za-z0-9_]/g, "_")}__`));
-          if (!server || `${server}/${String(t.name).slice(`mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__`.length)}` !== name) continue;
+          const toolName = String(t.name);
+          const entry = trusted.find((s) => toolName.startsWith(s.prefix));
+          if (!entry || `${entry.server}/${toolName.slice(entry.prefix.length)}` !== name) continue;
           if (t.annotations?.readOnlyHint !== true) return false;
           seen = true;
         }
@@ -639,13 +643,15 @@ export class Brain extends EventEmitter {
 
   /** Remember which trusted-server tools publish readOnlyHint: true; kept in state/mcp-readonly.json (post/safety.ts) for the guard. */
   private cacheMcpAnnotations(session: any): void {
-    if (!this.cfg.trustedMcp.length) return;
+    const trusted = (this.trustedMcpList ??= (this.cfg.trustedMcp ?? []).map((server) => ({ server, prefix: `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__` })));
+    if (!trusted.length) return;
     try {
       const listed: Record<string, boolean> = {};
       for (const t of session.getAllTools?.() ?? []) {
-        const server = this.cfg.trustedMcp.find((s) => String(t.name).startsWith(`mcp__${s.replace(/[^A-Za-z0-9_]/g, "_")}__`));
-        if (!server) continue;
-        listed[`${server}/${String(t.name).slice(`mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__`.length)}`] = t.annotations?.readOnlyHint === true;
+        const toolName = String(t.name);
+        const entry = trusted.find((s) => toolName.startsWith(s.prefix));
+        if (!entry) continue;
+        listed[`${entry.server}/${toolName.slice(entry.prefix.length)}`] = t.annotations?.readOnlyHint === true;
       }
       if (Object.keys(listed).length) writeReadOnlyCache(this.cfg.home, listed);
     } catch (e) { this.log.warn("could not cache MCP tool annotations", { error: (e as Error).message }); }
@@ -663,17 +669,21 @@ export class Brain extends EventEmitter {
     }
     let pending = this.creating.get(key);
     if (!pending) {
-      pending = this.createConversation(key, source, false).finally(() => this.creating.delete(key));
+      pending = this.createConversation(key, source, false).finally(() => {
+        if (this.creating.get(key) === pending) this.creating.delete(key);
+      });
       this.creating.set(key, pending);
     }
     const convo = await pending;
-    this.conversations.set(key, convo);
-    return convo;
+    if (!this.conversations.has(key) && (!this.creating.has(key) || this.creating.get(key) === pending)) {
+      this.conversations.set(key, convo);
+    }
+    return this.conversations.get(key) ?? convo;
   }
 
   /** Send a message. While a run is going it is steered into that run; the steered call resolves immediately. */
   async ask(key: string, input: Inbound, sink: ReplySink = {}): Promise<RunResult> {
-    const convo = await this.get(key, input.source);
+    let convo = await this.get(key, input.source);
     convo.lastActivity = Date.now();
     const text = input.preface ? `${input.preface}\n\n---\n\n${input.text}` : input.text;
     if (looksLikeCorrection(input.text)) {
@@ -681,7 +691,13 @@ export class Brain extends EventEmitter {
       this.psyche.recordShadow({ kind: "correction", conversation: key, summary: input.text.replace(/\s+/g, " ").slice(0, 300), evidence: prev.slice(-1_000) });
     }
     // API clients expect an answer to each request: wait for the running turn, then run. Chat steers.
-    while (convo.busy && convo.pending && (input.source !== "telegram" || convo.compacting)) await convo.pending.catch(() => {});
+    while (convo.busy && convo.pending && (input.source !== "telegram" || convo.compacting)) {
+      await convo.pending.catch(() => {});
+      if (this.conversations.get(key) !== convo) {
+        convo = await this.get(key, input.source);
+        convo.lastActivity = Date.now();
+      }
+    }
     this.emitTranscript(convo, { role: "user", text: input.text, source: input.source });
     convo.operatorText = (input.source === "telegram" || input.source === "cli") && !input.member ? input.text : undefined;
     if (convo.busy) {
@@ -905,9 +921,14 @@ export class Brain extends EventEmitter {
         await this.closeSession(convo.session);
       }
       return this.createConversation(key, convo?.source ?? "cli", true, opts?.inMemory === true);
-    })().finally(() => this.creating.delete(key));
+    })().finally(() => {
+      if (this.creating.get(key) === pending) this.creating.delete(key);
+    });
     this.creating.set(key, pending);
-    this.conversations.set(key, await pending);
+    const fresh = await pending;
+    if (!this.creating.has(key) || this.creating.get(key) === pending) {
+      this.conversations.set(key, fresh);
+    }
   }
 
   async compact(key: string): Promise<string> {
@@ -916,17 +937,20 @@ export class Brain extends EventEmitter {
     const before = convo.session.getContextUsage()?.tokens;
     convo.busy = true;
     convo.compacting = true;
-    const job = convo.session.compact().then(() => undefined, (e: Error) => e);
-    // Other callers wait on `pending` exactly as they would for a run.
-    convo.pending = job.then(() => ({ text: "", ok: true, aborted: false, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, model: this.modelRef(convo), ms: 0 }));
-    const failure = await job;
-    convo.compacting = false;
-    convo.busy = false;
-    convo.pending = undefined;
-    convo.stopRequested = false;
-    if (failure) return `Not compacted: ${failure.message}`;
-    const after = convo.session.getContextUsage()?.tokens;
-    return `Compacted${before ? ` from ~${before} tokens` : ""}${after ? ` to ~${after}` : ""}.`;
+    try {
+      const job = Promise.resolve().then(() => convo.session.compact()).then(() => undefined, (e: Error) => e);
+      // Other callers wait on `pending` exactly as they would for a run.
+      convo.pending = job.then(() => ({ text: "", ok: true, aborted: false, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, model: this.modelRef(convo), ms: 0 }));
+      const failure = await job;
+      if (failure) return `Not compacted: ${failure.message}`;
+      const after = convo.session.getContextUsage()?.tokens;
+      return `Compacted${before ? ` from ~${before} tokens` : ""}${after ? ` to ~${after}` : ""}.`;
+    } finally {
+      convo.compacting = false;
+      convo.busy = false;
+      convo.pending = undefined;
+      convo.stopRequested = false;
+    }
   }
 
   async setModel(key: string, ref: string): Promise<string> {
@@ -1006,8 +1030,8 @@ export class Brain extends EventEmitter {
 
   private storageSweeper?: ReturnType<typeof setInterval>;
 
-  /** Sweep expired spill files and aged rotated session transcripts (always keeping each folder's newest transcript). */
-  sweepStorage(now = Date.now(), sessionMaxAgeMs = 30 * 24 * 60 * 60 * 1000): { spillRemoved: number; sessionsRemoved: number } {
+  /** Sweep expired spill files, aged inbound media and aged rotated session transcripts (always keeping each folder's newest transcript). */
+  sweepStorage(now = Date.now(), sessionMaxAgeMs = 30 * 24 * 60 * 60 * 1000): { spillRemoved: number; sessionsRemoved: number; mediaRemoved: number } {
     const spill = sweepSpillDir(join(this.cfg.home, "spill"), { now });
     const activeFiles = new Set<string>();
     for (const convo of this.conversations.values()) {
@@ -1015,10 +1039,11 @@ export class Brain extends EventEmitter {
       if (typeof f === "string" && f) activeFiles.add(f);
     }
     const sessionsRemoved = sweepSessionsDir(join(this.cfg.home, "sessions"), { activeFiles, now, sessionMaxAgeMs });
-    if (spill.removed || sessionsRemoved) {
-      this.log.info("storage sweep completed", { spillRemoved: spill.removed, spillFreedBytes: spill.freedBytes, sessionsRemoved });
+    const mediaRemoved = sweepMediaDir(join(this.cfg.home, "media"), { now });
+    if (spill.removed || sessionsRemoved || mediaRemoved) {
+      this.log.info("storage sweep completed", { spillRemoved: spill.removed, spillFreedBytes: spill.freedBytes, sessionsRemoved, mediaRemoved });
     }
-    return { spillRemoved: spill.removed, sessionsRemoved };
+    return { spillRemoved: spill.removed, sessionsRemoved, mediaRemoved };
   }
 
   async shutdown(timeoutMs = 5_000): Promise<void> {
@@ -1028,11 +1053,29 @@ export class Brain extends EventEmitter {
     const running = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);
     if (running.length) {
       this.log.info("waiting for running turns before exit", { count: running.length });
-      await Promise.race([Promise.allSettled(running), new Promise((r) => setTimeout(r, timeoutMs))]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(running),
+          new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); timer.unref(); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     // All at once: each close is bounded at 5 s, so shutdown stays inside UltraTerm's grace period.
     await Promise.allSettled([...this.conversations.values()].map(async (convo) => {
-      if (convo.busy) await Promise.race([convo.session.abort().catch(() => {}), new Promise((r) => setTimeout(r, 3_000).unref())]);
+      if (convo.busy) {
+        let abortTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            convo.session.abort().catch(() => {}),
+            new Promise<void>((r) => { abortTimer = setTimeout(r, 3_000); abortTimer.unref(); }),
+          ]);
+        } finally {
+          clearTimeout(abortTimer);
+        }
+      }
       await this.closeSession(convo.session);
     }));
     this.conversations.clear();
@@ -1229,6 +1272,47 @@ export function sweepSessionsDir(
             removed++;
           } catch {}
         }
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+/** Inbound attachment filenames saved by Telegram (`<chat>-<msg>-<hex>...`) and Slack/Discord (`<ms>-<hex>-...`). */
+const INBOUND_MEDIA_NAME = /^(?:-?\d+-\d+-[0-9a-f]{8}|\d{13}-[0-9a-f]{8}-)/;
+
+/**
+ * Remove inbound media attachments in `CARL_HOME/media` older than `maxAgeMs` (default 30 days).
+ * Only touches top-level regular files matching Carl's inbound attachment naming patterns, leaving
+ * symlinks and agent-created files/subdirectories untouched.
+ */
+export function sweepMediaDir(
+  mediaRoot: string,
+  opts?: { now?: number; maxAgeMs?: number },
+): number {
+  const now = opts?.now ?? Date.now();
+  const maxAgeMs = opts?.maxAgeMs ?? 30 * 24 * 60 * 60 * 1000;
+  let names: string[];
+  let realRoot: string;
+  try {
+    const st = lstatSync(mediaRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) return 0;
+    realRoot = realpathSync(mediaRoot);
+    names = readdirSync(mediaRoot);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!INBOUND_MEDIA_NAME.test(name)) continue;
+    const full = join(mediaRoot, name);
+    try {
+      if (realpathSync(dirname(full)) !== realRoot) continue;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (now - st.mtimeMs > maxAgeMs) {
+        unlinkSync(full);
+        removed++;
       }
     } catch {}
   }

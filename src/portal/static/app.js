@@ -123,6 +123,7 @@ $("#composer").addEventListener("submit", async (e) => {
     const res = await fetch(`/carl/conversations/${encodeURIComponent(store.conversation)}/messages`, {
       method: "POST", headers: { authorization: `Bearer ${store.key}`, "content-type": "application/json" }, body: JSON.stringify({ text }),
     });
+    if (res.status === 401) { showLogin("The key was not accepted."); throw new ApiError("unauthorized"); }
     if (!res.ok) throw new ApiError((await res.json().catch(() => ({})))?.error?.message || `HTTP ${res.status}`);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -136,14 +137,16 @@ $("#composer").addEventListener("submit", async (e) => {
         const frame = buf.slice(0, cut);
         buf = buf.slice(cut + 2);
         const event = frame.match(/^event: (.*)$/m)?.[1];
-        const data = JSON.parse(frame.match(/^data: (.*)$/m)?.[1] ?? "{}");
+        let data;
+        try { data = JSON.parse(frame.match(/^data: (.*)$/m)?.[1] ?? "{}"); } catch { continue; }
         if (event === "text") reply.textContent = data.text;
         else if (event === "tool") reply.before(el("li", { class: "tool" }, `⚙ ${data.name} ${data.detail}`));
         else if (event === "done") {
           if (data.steered) reply.textContent = "(added to the running reply)";
           else if (!data.ok) reply.replaceChildren(rich(`${data.text ? data.text + "\n\n" : ""}${data.aborted ? "Stopped." : `Run failed: ${data.error}`}`));
           else reply.replaceChildren(rich(data.text || "Done."));
-          reply.append(el("span", { class: "meta" }, `${data.model.split("/").pop()} · ${(data.ms / 1000).toFixed(1)} s`));
+          const modelLabel = data.model ? data.model.split("/").pop() : "unknown";
+          reply.append(el("span", { class: "meta" }, `${modelLabel} · ${((data.ms || 0) / 1000).toFixed(1)} s`));
         }
         scrollDown();
       }
@@ -163,14 +166,14 @@ $("#thread-reset").addEventListener("click", async () => {
   $("#messages").replaceChildren();
 });
 $("#new-conversation").addEventListener("click", () => {
-  const key = `web:${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")}`;
+  const key = `web:${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}`;
   openConversation(key).then(loadChat).catch(report);
 });
 
 // ---- schedules ----------------------------------------------------------------------------------------------
 async function loadSchedules() {
   const { data } = await api("/carl/schedules");
-  const act = (id, action) => api(`/carl/schedules/${id}/${action}`, { method: "POST" }).then(loadSchedules).catch(report);
+  const act = (id, action) => api(`/carl/schedules/${encodeURIComponent(id)}/${action}`, { method: "POST" }).then(loadSchedules).catch(report);
   $("#schedule-rows").replaceChildren(...data.map((j) => el("tr", {},
     el("td", {}, j.name),
     el("td", {}, j.when),
@@ -286,11 +289,12 @@ async function refreshRail() {
   } catch {}
 }
 
+let railTimer = null;
 function start() {
   $("#app").hidden = false;
   show("chat");
   refreshRail();
-  setInterval(refreshRail, 15_000);
+  if (!railTimer) railTimer = setInterval(refreshRail, 15_000);
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

@@ -1,6 +1,6 @@
 // Portal API (/carl/*) and the static web app (/). The page is public; every API call needs the bearer key.
 import { availableUpdate, readCheckCache } from "../update.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assistantText, listSessionFiles, sessionDir, summarizeArgs, toolResultText } from "../brain.ts";
@@ -60,8 +60,41 @@ function transcript(file: string, limit: number): Line[] {
 function latestFile(home: string, key: string): string | undefined {
   const dir = sessionDir(home, key);
   if (!existsSync(dir)) return undefined;
-  const files = listSessionFiles(home).filter((f) => join(home, "sessions", f.dir) === dir);
-  return files[0]?.file;
+  let newest: { file: string; mtime: number } | undefined;
+  try {
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const file = join(dir, f);
+      try {
+        const mtime = statSync(file).mtimeMs;
+        if (!newest || mtime > newest.mtime) newest = { file, mtime };
+      } catch {}
+    }
+  } catch { return undefined; }
+  return newest?.file;
+}
+
+/** Read the last `limit` non-empty lines from a log file without loading multi-megabyte history into memory. */
+export function readTailLines(file: string, limit: number): string[] {
+  if (!existsSync(file) || limit <= 0) return [];
+  const fd = openSync(file, "r");
+  try {
+    const size = statSync(file).size;
+    if (size === 0) return [];
+    const window = Math.min(size, Math.max(limit * 1024, 512 * 1024));
+    const offset = size - window;
+    const buf = Buffer.allocUnsafe(window);
+    const bytes = readSync(fd, buf, 0, window, offset);
+    let text = buf.subarray(0, bytes).toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      text = nl === -1 ? "" : text.slice(nl + 1);
+    }
+    const trimmed = text.trimEnd();
+    return trimmed ? trimmed.split("\n").slice(-limit) : [];
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function mountPortal(api: ApiServer, gw: Gateway): void {
@@ -128,9 +161,18 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
     const text = typeof body?.text === "string" ? body.text.trim() : "";
     if (!text) return json(res, 400, { error: { message: "text is required" } });
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-    const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const send = (event: string, data: unknown) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    let myRun: number | undefined;
+    let closed = false;
+    res.on("close", () => {
+      closed = true;
+      if (!res.writableEnded && myRun !== undefined) void brain.stop(key, myRun);
+    });
     try {
       const result = await brain.ask(key, { text, source: key.startsWith("telegram:") ? "telegram" : "api" }, {
+        onRunStart: (id) => { myRun = id; if (closed) void brain.stop(key, id); },
         onText: (t) => send("text", { text: t }),
         onTool: (name, detail) => send("tool", { name, detail }),
       });
@@ -138,7 +180,7 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
     } catch (e) {
       send("done", { ok: false, error: (e as Error).message, text: "", model: "", ms: 0 });
     }
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   });
 
   api.route("POST", new RegExp(`^/carl/conversations/${KEY_RE}/(stop|new)$`), async (_q, res, url) => {
@@ -188,7 +230,7 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
   api.route("GET", /^\/carl\/logs$/, (_q, res, url) => {
     const file = join(cfg.home, "logs", "carl.log");
     const n = Math.min(Number(url.searchParams.get("lines") ?? 200) || 200, 2_000);
-    const lines = existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").slice(-n) : [];
+    const lines = readTailLines(file, n);
     json(res, 200, { data: lines.map((l) => { try { return JSON.parse(l); } catch { return { msg: l }; } }) });
   });
 }

@@ -75,6 +75,13 @@ function buttonsOf(body: Record<string, unknown>): string[] | null {
   return labels;
 }
 
+function fileNameOf(body: Record<string, unknown>): string | null {
+  const doc = typeof body.document === "object" && body.document ? body.document : undefined;
+  const photo = typeof body.photo === "object" && body.photo && !Array.isArray(body.photo) ? body.photo : undefined;
+  const fileObj = doc ?? photo;
+  return fileObj ? ((fileObj as { file_name?: string }).file_name ?? null) : null;
+}
+
 /** The row for one delivered call, or nothing when the call is not a message or has no usable identity. */
 export function deliveryRow(method: string, body: Record<string, unknown>, result: unknown, at: Date = new Date()): Record<string, unknown> | undefined {
   if (!MESSAGE_METHODS.has(method)) return undefined;
@@ -103,7 +110,7 @@ export function deliveryRow(method: string, body: Record<string, unknown>, resul
     messageId,
     text,
     buttons: buttonsOf(body),
-    file: typeof body.document === "object" && body.document ? ((body.document as { file_name?: string }).file_name ?? null) : null,
+    file: fileNameOf(body),
     ok: true,
     error: null,
     job: null,
@@ -207,7 +214,7 @@ function attemptRow(method: string, body: Record<string, unknown>, result: unkno
     chatId: numericChat(body.chat_id) ?? null,
     messageId: isEdit ? positiveId(body.message_id) ?? null : null,
     text: raw === null ? null : body.parse_mode === "HTML" ? htmlToPlain(raw) : raw,
-    buttons: buttonsOf(body), file: typeof body.document === "object" && body.document ? (body.document as { file_name?: string }).file_name ?? null : null,
+    buttons: buttonsOf(body), file: fileNameOf(body),
     job: null, alert: null, ...delivered,
     requestId: outcome?.requestId ?? randomUUID(), status,
     ok: status === "delivered" ? true : status === "unknown" ? null : false,

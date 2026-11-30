@@ -201,6 +201,7 @@ function stripNull(node: any): any {
   if (!node || typeof node !== "object") return node;
   const out: any = {};
   for (const [k, v] of Object.entries(node)) {
+    if (v === undefined || typeof v === "function") continue;
     if ((k === "anyOf" || k === "oneOf") && Array.isArray(v)) {
       const kept = v.filter((b: any) => !(b && typeof b === "object" && b.type === "null")).map(stripNull);
       if (kept.length === 1) Object.assign(out, kept[0]);
@@ -216,7 +217,7 @@ function stripNull(node: any): any {
 }
 
 export function normalizeSchema(schema: any): any {
-  const s = stripNull(schema && typeof schema === "object" ? JSON.parse(JSON.stringify(schema)) : { type: "object" });
+  const s = stripNull(schema && typeof schema === "object" ? schema : { type: "object" });
   for (const k of ["oneOf", "allOf", "anyOf"]) delete s[k];
   if (!s.type) s.type = "object";
   if (s.type === "object" && (typeof s.properties !== "object" || s.properties === null)) s.properties = {};
@@ -317,10 +318,10 @@ export class Capture {
   event(e: any): void {
     switch (e.type) {
       case "message_start":
-        this.message = structuredClone(e.message);
+        this.message = { ...e.message, content: [...(e.message?.content ?? [])], usage: { ...(e.message?.usage ?? {}) } };
         break;
       case "content_block_start":
-        this.message.content.push(structuredClone(e.content_block));
+        this.message.content.push({ ...e.content_block });
         break;
       case "content_block_delta": {
         const block = this.message.content[e.index];
@@ -399,7 +400,8 @@ export class Admission {
 
   errorText(): string {
     try {
-      return JSON.parse(this.errorBody).error.message ?? this.errorBody;
+      const parsed = JSON.parse(this.errorBody);
+      return parsed?.error?.message ?? parsed?.message ?? this.errorBody;
     } catch {
       return this.errorBody;
     }
@@ -719,7 +721,21 @@ async function launch(spec: LaunchSpec, signal?: AbortSignal): Promise<Launched>
         if (ended) return null;
         if (proc.signal?.aborted) throw new ClaudeCodeError("aborted");
         if (Date.now() > deadline) throw new ClaudeCodeError(`Claude Code sent nothing for ${spec.idleMs / 1000}s`);
-        await Promise.race([new Promise<void>((r) => { waiter = r; setTimeout(r, 250); }), spawnError]);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            new Promise<void>((r) => {
+              const done = () => { if (waiter === done) waiter = undefined; clearTimeout(timer); r(); };
+              waiter = done;
+              timer = setTimeout(done, 250);
+              timer.unref();
+            }),
+            spawnError,
+          ]);
+        } finally {
+          clearTimeout(timer);
+          waiter = undefined;
+        }
       }
       const e = queue.shift();
       if (e.type === "__invalid") throw new ClaudeCodeError(`Claude Code printed non-JSON output: ${JSON.stringify(e.line)}`);
@@ -769,6 +785,7 @@ export function streamClaude(model: Model<any>, context: TranscriptContext, opti
           opts.log?.("warn", "claude rejected replayed thinking signatures; retrying without them", { configDir: dirs[i] ?? "default" });
           await attempt(model, route, context, options, opts, dirs[i], partial, stream, true);
         }
+        loginCooldown.delete(dirs[i] ?? "default");
         return;
       } catch (e) {
         const err = e instanceof ClaudeCodeError ? e : new ClaudeCodeError((e as Error).message);
@@ -904,9 +921,8 @@ async function attemptOnce(
 
     // Replay history: every user frame but the last is recorded without a model call (a zero-turn result).
     for (let i = 0; i < frames.length; i++) {
-      const frame: any = structuredClone(frames[i]);
-      const replay = frame.type === "user" && i < frames.length - 1;
-      if (replay) frame.shouldQuery = false;
+      const replay = frames[i].type === "user" && i < frames.length - 1;
+      const frame = replay ? { ...frames[i], shouldQuery: false } : frames[i];
       child.stdin!.write(JSON.stringify(frame) + "\n");
       if (replay) {
         for (;;) {

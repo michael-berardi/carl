@@ -1,6 +1,7 @@
 // Slack channel over Socket Mode (no public URL needed): a WebSocket for events, the Web API for replies.
 // Needs an app-level token (xapp-, connections:write) and a bot token (xoxb-, chat:write, reactions:write,
 // plus the history scopes for the conversations it should hear). Only users in slack.allowFrom are answered.
+import { randomBytes } from "node:crypto";
 import type { Brain } from "../brain.ts";
 import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
@@ -45,8 +46,9 @@ export function toMrkdwn(md: string): string {
 export class SlackChannel {
   status: { state: "connecting" | "connected" | "retrying" | "stopped" | "fatal"; error?: string; updatedAt: string } = { state: "connecting", updatedAt: new Date().toISOString() };
   private ws?: WebSocket;
+  private abort = new AbortController();
   private stopping = false;
-  private readonly approvals = new Map<string, (a: "approved" | "denied") => void>();
+  private readonly approvals = new Map<string, (a: "approved" | "denied" | "cancelled") => void>();
   private readonly cfg: SlackConfig;
   private readonly appToken: string;
   private readonly botToken: string;
@@ -119,7 +121,16 @@ export class SlackChannel {
           return;
         }
       }
-      if (!this.stopping) await new Promise((r) => setTimeout(r, Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6))));
+      if (!this.stopping) {
+        const wait = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(t); this.abort.signal.removeEventListener("abort", done); resolve(); };
+          const t = setTimeout(done, wait);
+          t.unref();
+          if (this.abort.signal.aborted) done();
+          else this.abort.signal.addEventListener("abort", done, { once: true });
+        });
+      }
     }
   }
 
@@ -129,6 +140,9 @@ export class SlackChannel {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.abort.abort();
+    for (const resolve of [...this.approvals.values()]) resolve("cancelled");
+    this.approvals.clear();
     this.ws?.close();
     this.setStatus("stopped");
   }
@@ -193,6 +207,7 @@ export class SlackChannel {
     let shown = "";
     let last = 0;
     let timer: NodeJS.Timeout | undefined;
+    let draftChain: Promise<void> = Promise.resolve();
     const flush = async (t: string) => {
       const body = t.length > 3_500 ? "…" + t.slice(-3_500) : t;
       if (!body.trim() || body === shown) return;
@@ -206,10 +221,11 @@ export class SlackChannel {
       onText: (t) => {
         latest = t;
         if (timer) return;
-        timer = setTimeout(() => { timer = undefined; void flush(latest).catch(() => {}); }, Math.max(0, EDIT_INTERVAL_MS - (Date.now() - last)));
+        timer = setTimeout(() => { timer = undefined; draftChain = draftChain.then(() => flush(latest)).catch(() => {}); }, Math.max(0, EDIT_INTERVAL_MS - (Date.now() - last)));
       },
     });
     if (timer) clearTimeout(timer);
+    await draftChain;
     if (result.steered) return void (await this.api("reactions.add", { channel: ev.channel, timestamp: ev.ts, name: "eyes" }).catch(() => {}));
     const final = result.aborted ? `${result.text ? result.text + "\n\n" : ""}_(stopped)_` : !result.ok ? `${result.text ? result.text + "\n\n" : ""}Run failed: ${result.error}` : result.text || "Done.";
     const chunks = splitChunks(toMrkdwn(final));
@@ -244,7 +260,7 @@ export class SlackChannel {
     const up = await this.api<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", { filename: file.name, length: file.data.byteLength });
     const res = await fetch(up.upload_url, {
       method: "POST",
-      body: new Blob([new Uint8Array(file.data)]),
+      body: new Blob([file.data.buffer instanceof ArrayBuffer ? new Uint8Array(file.data.buffer, file.data.byteOffset, file.data.byteLength) : new Uint8Array(file.data)]),
       signal: AbortSignal.timeout(120_000),
     });
     if (!res.ok) throw new Error(`Slack file upload failed: HTTP ${res.status}`);
@@ -269,7 +285,7 @@ export class SlackChannel {
       await this.post(channel, `Refused without asking: a ${reason} command of ${command.length} characters is too long to review here.`, thread).catch(() => {});
       return "denied";
     }
-    const id = Math.random().toString(36).slice(2, 10);
+    const id = randomBytes(6).toString("hex");
     const code = visibleControls(command).replace(/```/g, "`\u200b``").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     reason = reason.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const { ts } = await this.api<{ ts: string }>("chat.postMessage", {
@@ -284,10 +300,12 @@ export class SlackChannel {
         ] },
       ],
     });
-    const answer = await new Promise<"approved" | "denied" | "timeout">((resolve) => {
+    const answer = await new Promise<"approved" | "denied" | "timeout" | "cancelled">((resolve) => {
       const timer = setTimeout(() => { this.approvals.delete(id); resolve("timeout"); }, 300_000);
+      timer.unref();
       this.approvals.set(id, (a) => { clearTimeout(timer); this.approvals.delete(id); resolve(a); });
     });
+    if (answer === "cancelled") return "denied";
     const mark = answer === "approved" ? "approved" : answer === "denied" ? "denied" : "expired (not run)";
     await this.api("chat.update", { channel, ts, text: `${reason}: ${mark}`, blocks: [{ type: "section", text: { type: "mrkdwn", text: `*${mark}* ${reason}\n\`\`\`${code}\`\`\`` } }] }).catch(() => {});
     return answer;

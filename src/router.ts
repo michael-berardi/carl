@@ -8,14 +8,16 @@
 // refused by its manager (see isLocalUnavailable) is an outage of that model: benched for 2 minutes, the next model answers.
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 
-const QUOTA = /\b(402|429)\b|rate.?limit|usage limit|session limit|weekly limit|limit reached|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (at|in)\b/i;
+// Status-anchored 402/429 avoids matching bare numbers inside ordinary errors ("processed 429 rows").
+const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|rate.?limit|usage limit|session limit|weekly limit|limit reached|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b/i;
 // 5xx only when the message names a status: "HTTP 503", "status 502", "code 500", "5xx". A bare number in a reset
 // hint ("resets in 500 seconds") is not an outage.
 const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|service unavailable|gateway time-?out|internal server error|overloaded/i;
 const NO_ENDPOINTS = /no endpoints? (?:available|found)|no available (?:endpoints?|providers?)|no provider (?:available|found)/i;
-// The signed-in account's plan cannot run this model at all (a lapsed paid login that fell back to a free plan, say). Like a
-// quota refusal it is the provider saying no before any output, so the next model in the chain answers instead of every run failing.
-const PLAN_REFUSED = /model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
+// The signed-in account's plan cannot run this model, or the provider retired/removed it (410 ModelDeprecated,
+// "Model X isn't included in ..."). Like a quota refusal it is the provider saying no before any output, so the next
+// model in the chain answers instead of every run failing.
+const PLAN_REFUSED = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\()\b410\b|\bModelDeprecated\b|model[^\n]{0,80}(?:has been|is)\s+deprecated|model[^\n]{0,80}(?:isn['’]t|is not)\s+included\s+in\b|provider is not configured\b|model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
 // A provider's input inspection refused the request before output: an HTTP 400 whose error code or type names content
 // inspection, moderation or safety filtering (data_inspection_failed, content_policy_violation, ...). Matched by that
 // shape only, never by provider name.
@@ -75,16 +77,24 @@ export function isOutage(message: Pick<AssistantMessage, "stopReason" | "errorMe
 export function cooldownMs(errorMessage: string, now = Date.now(), fallbackMs = 30 * 60_000): number {
   // An input refusal says nothing about the model: the next turn may be served by it, so nothing is benched.
   if (isContentFilter(errorMessage)) return 0;
-  const rel = errorMessage.match(/resets? in (\d+)\s*(m|min|minutes?|h|hours?)/i);
-  if (rel) return Number(rel[1]) * (rel[2][0].toLowerCase() === "h" ? 3_600_000 : 60_000);
+  const relHM = errorMessage.match(/resets? in (\d+)\s*(?:h|hours?)\s*(\d+)\s*(?:m|min|minutes?)/i);
+  if (relHM) return Number(relHM[1]) * 3_600_000 + Number(relHM[2]) * 60_000;
+  const rel = errorMessage.match(/resets? in (\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)/i);
+  if (rel) {
+    const unit = rel[2][0].toLowerCase();
+    return Number(rel[1]) * (unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : 1_000);
+  }
   const abs = errorMessage.match(/resets? at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
   if (abs) {
-    let h = Number(abs[1]) % 12 + (abs[3]?.toLowerCase() === "pm" ? 12 : 0);
-    if (!abs[3] && Number(abs[1]) >= 12) h = Number(abs[1]);
-    const at = new Date(now);
-    at.setHours(h, Number(abs[2] ?? 0), 0, 0);
-    if (at.getTime() <= now) at.setDate(at.getDate() + 1);
-    return at.getTime() - now;
+    const rawH = Number(abs[1]);
+    const min = Number(abs[2] ?? 0);
+    if (min <= 59 && (abs[3] ? rawH >= 1 && rawH <= 12 : rawH <= 23)) {
+      const h = abs[3] ? (rawH % 12) + (abs[3].toLowerCase() === "pm" ? 12 : 0) : rawH;
+      const at = new Date(now);
+      at.setHours(h, min, 0, 0);
+      if (at.getTime() <= now) at.setDate(at.getDate() + 1);
+      return at.getTime() - now;
+    }
   }
   if (PLAN_REFUSED.test(errorMessage)) return 6 * 3_600_000;  // a plan does not change by itself: re-test in a few hours
   if (NO_ENDPOINTS.test(errorMessage)) return 10 * 60_000;

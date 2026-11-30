@@ -63,7 +63,11 @@ export class ApiServer {
 
   stop(): Promise<void> {
     this.status = { state: "stopped", updatedAt: new Date().toISOString() };
-    return new Promise((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
+    return new Promise((resolve) => {
+      if (!this.server) return resolve();
+      this.server.close(() => resolve());
+      this.server.closeIdleConnections?.();
+    });
   }
 
   private authorized(req: IncomingMessage): boolean {
@@ -131,11 +135,12 @@ export class ApiServer {
       chunk({ role: "assistant" });
       // A client that hangs up stops its own run (never another caller's) instead of leaving tools running for nobody.
       let myRun: number | undefined;
-      res.on("close", () => { if (!res.writableEnded && myRun !== undefined) void this.brain.stop(key, myRun); });
+      let closed = false;
+      res.on("close", () => { closed = true; if (!res.writableEnded && myRun !== undefined) void this.brain.stop(key, myRun); });
       let messages = 0;
       try {
         const result = await this.brain.ask(key, { text, source: "api" }, {
-          onRunStart: (id) => { myRun = id; },
+          onRunStart: (id) => { myRun = id; if (closed) void this.brain.stop(key, id); },
           onMessageStart: () => {
             if (messages++ > 0 && sent > 0) chunk({ content: "\n\n" });
             sent = 0;
@@ -155,8 +160,9 @@ export class ApiServer {
       return;
     }
     let myRun: number | undefined;
-    res.on("close", () => { if (!res.writableEnded && myRun !== undefined) void this.brain.stop(key, myRun); });
-    const result = await this.brain.ask(key, { text, source: "api" }, { onRunStart: (id) => { myRun = id; } });
+    let closed = false;
+    res.on("close", () => { closed = true; if (!res.writableEnded && myRun !== undefined) void this.brain.stop(key, myRun); });
+    const result = await this.brain.ask(key, { text, source: "api" }, { onRunStart: (id) => { myRun = id; if (closed) void this.brain.stop(key, id); } });
     json(res, result.ok ? 200 : 502, {
       id,
       object: "chat.completion",

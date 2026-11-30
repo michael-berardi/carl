@@ -170,9 +170,9 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
           if (!p.name || !p.platform || !p.account) throw new Error("draft needs name, platform, account and text or thread");
           return ok(post.createDraft({ name: p.name, platform: p.platform, account: p.account, text: p.text, thread: p.thread, reply: p.reply }));
         case "dry_run":
-          return ok(await post.dryRun(need(p.name), { offline: p.offline ?? true, named: true }));
+          return ok(await post.dryRun(need(p.name, "name"), { offline: p.offline ?? true, named: true }));
         case "request_approval":
-          return ok(post.requestCard("approve", need(p.name), { named: true, by: "agent" }));
+          return ok(post.requestCard("approve", need(p.name, "name"), { named: true, by: "agent" }));
         case "schedule":
           if (!p.name || !p.at) throw new Error("schedule needs name and at");
           if ((p as { late?: unknown }).late !== undefined) throw new Error("you cannot choose late posting; the operator does");
@@ -187,7 +187,7 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
   return [decisionLog, shadowNote, sendMessage, schedule, ...(postDraft ? [postDraft] : [])] as ToolDefinition[];
 }
 
-function need(id: string | undefined): string {
-  if (!id) throw new Error("this action needs id");
-  return id;
+function need(value: string | undefined, field = "id"): string {
+  if (!value) throw new Error(`this action needs ${field}`);
+  return value;
 }

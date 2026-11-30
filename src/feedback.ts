@@ -35,7 +35,17 @@ export class Feedback {
     entry.failures++; entry.retryAt = Date.now() + backoff(entry.failures);
     if (entry.failures >= 5 && !entry.notified) {
       entry.notified = true; this.log.error("feedback failed five times", { source: s.name, error: message });
-      if (s.chat) await Promise.race([this.send(s.chat, `Feedback failed for ${s.name}: ${message}.`).catch(() => {}), new Promise<void>(resolve => { const t = setTimeout(resolve, 5_000); t.unref(); })]);
+      if (s.chat) {
+        let t: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            this.send(s.chat, `Feedback failed for ${s.name}: ${message}.`).catch(() => {}),
+            new Promise<void>((resolve) => { t = setTimeout(resolve, 5_000); t.unref(); }),
+          ]);
+        } finally {
+          clearTimeout(t);
+        }
+      }
     }
   }
   async tick(): Promise<string> {
@@ -74,6 +84,7 @@ export class Feedback {
     const file = this.file(s), state = this.read(file, { items: {} }) as State;
     if (!state || typeof state !== "object" || !state.items || typeof state.items !== "object" || Array.isArray(state.items) || (state.cursor !== undefined && typeof state.cursor !== "string") || Object.values(state.items).some(e => !e || !Number.isFinite(e.failures) || !Number.isFinite(e.retryAt) || (e.ref !== undefined && typeof e.ref !== "string"))) throw new Error("invalid feedback state");
     const signal = () => AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now())));
+    const sourceHost = new URL(s.url).host;
     const seen = new Set<string>();
     for (let pages = 0; pages < 1000; pages++) {
       if (Date.now() >= deadline) throw new Error("feedback page limit reached");
@@ -90,7 +101,7 @@ export class Feedback {
       let blocked = false;
       for (const item of page.items) {
         if (Date.now() >= deadline) { this.save(file, state); throw new Error("feedback page limit reached"); }
-        const valid = item && typeof item === "object" && typeof item.id === "string" && !!item.id && typeof item.site === "string" && ["bug", "idea"].includes(item.kind) && typeof item.message === "string" && typeof item.pageUrl === "string" && typeof item.createdAt === "string" && (() => { try { const u = new URL(item.pageUrl); return /^https?:$/.test(u.protocol) && u.host === new URL(s.url).host; } catch { return false; } })();
+        const valid = item && typeof item === "object" && typeof item.id === "string" && !!item.id && typeof item.site === "string" && ["bug", "idea"].includes(item.kind) && typeof item.message === "string" && typeof item.pageUrl === "string" && typeof item.createdAt === "string" && (() => { try { const u = new URL(item.pageUrl); return /^https?:$/.test(u.protocol) && u.host === sourceHost; } catch { return false; } })();
         const key = hash(valid ? item.id : JSON.stringify(item) ?? "null");
         const entry = state.items[key] ??= { failures: 0, retryAt: 0 };
         if (entry.acked) continue;

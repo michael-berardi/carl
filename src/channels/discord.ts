@@ -1,5 +1,6 @@
 // Discord channel over the Gateway (WebSocket) and REST API. Needs a bot token with the MESSAGE CONTENT intent
 // enabled in the developer portal. Only users in discord.allowFrom are answered.
+import { randomBytes } from "node:crypto";
 import type { Brain } from "../brain.ts";
 import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
@@ -25,6 +26,7 @@ const EDIT_INTERVAL_MS = 1_500;
 export class DiscordChannel {
   status: { state: "connecting" | "connected" | "retrying" | "stopped" | "fatal"; error?: string; updatedAt: string } = { state: "connecting", updatedAt: new Date().toISOString() };
   private ws?: WebSocket;
+  private abort = new AbortController();
   private seq: number | null = null;
   private heartbeat?: NodeJS.Timeout;
   private stopping = false;
@@ -33,7 +35,7 @@ export class DiscordChannel {
   readonly known = new Set<string>();
   readonly dms = new Set<string>();
   private ready = false;
-  private readonly approvals = new Map<string, (a: "approved" | "denied") => void>();
+  private readonly approvals = new Map<string, (a: "approved" | "denied" | "cancelled") => void>();
   private readonly cfg: DiscordConfig;
   private readonly token: string;
   private readonly brain: Brain;
@@ -104,7 +106,16 @@ export class DiscordChannel {
         this.setStatus("retrying", (e as Error).message);
         if (/\(401\)/.test((e as Error).message)) return void this.setStatus("fatal", "Discord rejected the bot token (401)");
       }
-      if (!this.stopping) await new Promise((r) => setTimeout(r, Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6))));
+      if (!this.stopping) {
+        const wait = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(t); this.abort.signal.removeEventListener("abort", done); resolve(); };
+          const t = setTimeout(done, wait);
+          t.unref();
+          if (this.abort.signal.aborted) done();
+          else this.abort.signal.addEventListener("abort", done, { once: true });
+        });
+      }
     }
   }
 
@@ -113,7 +124,7 @@ export class DiscordChannel {
   }
 
   private send(op: number, d: unknown): void {
-    this.ws?.send(JSON.stringify({ op, d }));
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ op, d }));
   }
 
   private async onFrame(f: { op: number; d: any; s?: number; t?: string }): Promise<void> {
@@ -121,6 +132,7 @@ export class DiscordChannel {
     if (f.op === 10) {
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = setInterval(() => this.send(1, this.seq), f.d.heartbeat_interval);
+      this.heartbeat.unref();
       this.send(2, { token: this.token, intents: INTENTS, properties: { os: process.platform, browser: "carl", device: "carl" } });
     } else if (f.op === 1) {
       this.send(1, this.seq);
@@ -181,6 +193,7 @@ export class DiscordChannel {
     let latest = "";
     let last = 0;
     let timer: NodeJS.Timeout | undefined;
+    let draftChain: Promise<void> = Promise.resolve();
     const flush = async () => {
       const body = latest.length > LIMIT ? "…" + latest.slice(-LIMIT) : latest;
       if (!body.trim() || body === shown) return;
@@ -193,10 +206,11 @@ export class DiscordChannel {
       onText: (t) => {
         latest = t;
         if (timer) return;
-        timer = setTimeout(() => { timer = undefined; void flush().catch(() => {}); }, Math.max(0, EDIT_INTERVAL_MS - (Date.now() - last)));
+        timer = setTimeout(() => { timer = undefined; draftChain = draftChain.then(() => flush()).catch(() => {}); }, Math.max(0, EDIT_INTERVAL_MS - (Date.now() - last)));
       },
     });
     if (timer) clearTimeout(timer);
+    await draftChain;
     if (result.steered) return void (await this.rest("PUT", `/channels/${d.channel_id}/messages/${d.id}/reactions/${encodeURIComponent("👀")}/@me`).catch(() => {}));
     const final = result.aborted ? `${result.text ? result.text + "\n\n" : ""}*(stopped)*` : !result.ok ? `${result.text ? result.text + "\n\n" : ""}Run failed: ${result.error}` : result.text || "Done.";
     const chunks = splitDiscord(final);
@@ -230,7 +244,7 @@ export class DiscordChannel {
     for (let attempt = 0; ; attempt++) {
       const form = new FormData();
       form.set("payload_json", JSON.stringify({ content, allowed_mentions: { parse: [] } }));
-      form.set("files[0]", new Blob([new Uint8Array(file.data)]), file.name);
+      form.set("files[0]", new Blob([file.data.buffer instanceof ArrayBuffer ? new Uint8Array(file.data.buffer, file.data.byteOffset, file.data.byteLength) : new Uint8Array(file.data)]), file.name);
       const res = await fetch(`${this.cfg.apiBase}/channels/${channel}/messages`, {
         method: "POST",
         headers: { authorization: `Bot ${this.token}` },
@@ -260,16 +274,18 @@ export class DiscordChannel {
       await this.post(channel, `Refused without asking: a ${reason} command of ${command.length} characters is too long to review here.`).catch(() => {});
       return "denied";
     }
-    const id = Math.random().toString(36).slice(2, 10);
+    const id = randomBytes(6).toString("hex");
     const fenced = "```\n" + visibleControls(command).replace(/```/g, "`\u200b``") + "\n```";
     const msg = await this.post(channel, `**Approve?** ${reason.replace(/[`*_~|<>@]/g, "")}\n${fenced}`, [{ type: 1, components: [
       { type: 2, style: 3, label: "Run once", custom_id: `ca:${id}:yes` },
       { type: 2, style: 4, label: "Deny", custom_id: `ca:${id}:no` },
     ] }]);
-    const answer = await new Promise<"approved" | "denied" | "timeout">((resolve) => {
+    const answer = await new Promise<"approved" | "denied" | "timeout" | "cancelled">((resolve) => {
       const timer = setTimeout(() => { this.approvals.delete(id); resolve("timeout"); }, 300_000);
+      timer.unref();
       this.approvals.set(id, (a) => { clearTimeout(timer); this.approvals.delete(id); resolve(a); });
     });
+    if (answer === "cancelled") return "denied";
     const mark = answer === "approved" ? "approved" : answer === "denied" ? "denied" : "expired (not run)";
     await this.rest("PATCH", `/channels/${channel}/messages/${msg}`, { content: `**${mark}** ${reason}\n${fenced}`, components: [] }).catch(() => {});
     return answer;
@@ -277,6 +293,9 @@ export class DiscordChannel {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.abort.abort();
+    for (const resolve of [...this.approvals.values()]) resolve("cancelled");
+    this.approvals.clear();
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.ws?.close();
     this.setStatus("stopped");

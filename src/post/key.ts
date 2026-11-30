@@ -63,7 +63,10 @@ export function sessionProblems(accounts: Record<string, { session: { command: s
     const c = expandHome(a.session.command);
     const path = c.includes("/") ? c : found[c];
     let ok = false;
-    try { ok = !!path && statSync(path).isFile() && (statSync(path).mode & 0o111) !== 0; } catch {}
+    try {
+      const st = path ? statSync(path) : undefined;
+      ok = !!st && st.isFile() && (st.mode & 0o111) !== 0;
+    } catch {}
     if (!ok) out.push(`account "${key}": session command "${a.session.command}" ${c.includes("/") ? "is not an executable file" : "was not found on the PATH Carl started with"}; nothing can be posted or dry-run from it. Set post.accounts.${key}.session.command to its absolute path in carl.json`);
   }
   return out;
@@ -72,6 +75,7 @@ export function sessionProblems(accounts: Record<string, { session: { command: s
 /** Absolute path with the deepest existing ancestor resolved through symlinks (macOS /var is /private/var). */
 export function canon(p: string): string {
   let head = resolve(p);
+  try { return realpathSync(head); } catch {}
   const tail: string[] = [];
   while (head !== "/" && !existsSync(head)) { tail.unshift(basename(head)); head = dirname(head); }
   try { head = realpathSync(head); } catch {}

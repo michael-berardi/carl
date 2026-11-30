@@ -10,7 +10,7 @@ const VERBS: Record<string, string> = {
 const SERVER_NAMES: Record<string, string> = { ultramemory: "UltraTerm memory", vault: "the vault" };
 const TITLE_KEYS = ["title", "name", "subject", "id", "summary"] as const;
 
-export function approvalSummary(command: string, reason: string): string {
+export function approvalSummary(command: string, reason: string, botName = "UltraBot"): string {
   const match = /^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)\s*([\s\S]*)$/.exec(command.trim());
   if (!match) return reason;
   const [, server, tool, rest] = match;
@@ -33,5 +33,5 @@ export function approvalSummary(command: string, reason: string): string {
   }
   const where = SERVER_NAMES[server] ?? server;
   const what = noun ? `${verb} ${/^[aeiou]/i.test(noun) ? "an" : "a"} ${noun}` : verb;
-  return `UltraBot wants to ${what} ${verb === "add" || verb === "propose" ? "to" : "in"} ${where}${title ? `: “${title}”` : ""}`;
+  return `${botName} wants to ${what} ${verb === "add" || verb === "propose" ? "to" : "in"} ${where}${title ? `: “${title}”` : ""}`;
 }

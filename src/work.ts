@@ -131,6 +131,7 @@ export function runStopCommand(argv: string[], req: Record<string, unknown>, tim
       if (typeof (err as any).code !== "number") return reject(new Error(`the stop command could not run (${cmd}): ${err.message.slice(0, 400)}`));
       resolve({ halted: false, text: text || `the stop command exited ${(err as any).code} without saying why (${cmd})` });
     });
+    child.stdin?.on("error", () => {}); // execFile reports the process failure even if stdin closes early
     child.stdin?.end(JSON.stringify(req));
   });
 }

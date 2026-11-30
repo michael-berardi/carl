@@ -1,7 +1,12 @@
 // Minimal Telegram Bot API client: fetch, bounded retries, 429 back-off. No dependencies.
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { downloadCapped, MAX_FILE_BYTES } from "./attachment.ts";
 import { htmlToPlain } from "./format.ts";
+
+function blobOf(data: Uint8Array): Blob {
+  return new Blob([data.buffer instanceof ArrayBuffer ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data)]);
+}
 
 /** Error codes that prove a request never reached the server: it was not sent, so retrying cannot duplicate it. */
 const PRE_CONNECT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_FAIL", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EHOSTDOWN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN"]);
@@ -234,7 +239,7 @@ export class TelegramApi {
     form.set("chat_id", String(chatId));
     if (caption) form.set("caption", caption.slice(0, 1024));
     if (threadId !== undefined) form.set("message_thread_id", String(threadId));
-    form.set("document", new Blob([new Uint8Array(data)]), fileName);
+    form.set("document", blobOf(data), fileName);
     const body = { chat_id: chatId, caption: caption?.slice(0, 1024), message_thread_id: threadId, document: { file_name: fileName } };
     return this.observed("sendDocument", body, () => this.request<TgMessage>("sendDocument", body, { timeoutMs: 120_000 }, form));
   }
@@ -245,7 +250,7 @@ export class TelegramApi {
     form.set("chat_id", String(chatId));
     if (caption) form.set("caption", caption.slice(0, 1024));
     if (threadId !== undefined) form.set("message_thread_id", String(threadId));
-    form.set("photo", new Blob([new Uint8Array(data)]), fileName);
+    form.set("photo", blobOf(data), fileName);
     const body = { chat_id: chatId, caption: caption?.slice(0, 1024), message_thread_id: threadId, photo: { file_name: fileName } };
     return this.observed("sendPhoto", body, () => this.request<TgMessage>("sendPhoto", body, { timeoutMs: 120_000 }, form));
   }
@@ -257,9 +262,7 @@ export class TelegramApi {
   async download(fileId: string, dest: string): Promise<Buffer> {
     const file = await this.call<TgFile>("getFile", { file_id: fileId });
     if (!file.file_path) throw new Error("Telegram returned no file_path (file too large for the Bot API?)");
-    const res = await fetch(`${this.fileBase}/${file.file_path}`, { signal: AbortSignal.timeout(120_000) });
-    if (!res.ok) throw new Error(`file download failed: HTTP ${res.status}`);
-    const data = Buffer.from(await res.arrayBuffer());
+    const data = await downloadCapped(`${this.fileBase}/${file.file_path}`, MAX_FILE_BYTES);
     writeFileSync(dest, data, { mode: 0o600, flag: "wx" });
     return data;
   }
