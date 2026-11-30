@@ -417,6 +417,13 @@ export class Brain extends EventEmitter {
     this.fallbackRefs = this.cfg.fallbackModels.filter((f) => {
       try {
         this.model(f);
+        if (!this.usableModel(f)) {
+          if (f.startsWith(`${CLAUDE_PROVIDER}/`)) {
+            this.log.warn("fallback model unavailable (Claude Code CLI disabled or missing); it will be skipped until available", { model: f });
+          } else {
+            this.log.warn("fallback model has no credentials; it will be skipped until signed in", { model: f, agentDir: this.cfg.agentDir });
+          }
+        }
         return true;
       } catch (e) {
         this.log.warn("fallback model unavailable; skipping it", { model: f, error: (e as Error).message });

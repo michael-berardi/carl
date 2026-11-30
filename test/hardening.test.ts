@@ -7,11 +7,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { approvalSummary } from "../src/approval-text.ts";
-import { sweepMediaDir } from "../src/brain.ts";
+import { Brain, sweepMediaDir } from "../src/brain.ts";
 import { sweepSpillDir } from "../src/budget.ts";
 import { downloadCapped } from "../src/channels/attachment.ts";
 import { chunkMarkdown, markdownToTelegramHtml } from "../src/channels/format.ts";
 import { TelegramChannel } from "../src/channels/telegram.ts";
+import { orderClaudeAccounts } from "../src/compat/ultraterm.ts";
 import { loadConfig } from "../src/config.ts";
 import { Gateway } from "../src/gateway.ts";
 import { HookJournal } from "../src/hooks.ts";
@@ -361,4 +362,65 @@ test("claude-code Admission.errorText and normalizeSchema handle edge inputs cle
 
   const norm = normalizeSchema({ type: "object", properties: { a: { anyOf: [{ type: "string" }, { type: "null" }], extra: undefined } } });
   assert.deepEqual(norm, { type: "object", properties: { a: { type: "string" } } });
+});
+
+test("orderClaudeAccounts keeps backup logins behind usable accounts, preserves 25% hysteresis, and normalizes trailing slashes", () => {
+  const accounts = [
+    { configured: true, eligible: false, signedOut: false, cooldown: true, usedPercent: 100, configDir: "/acct-a/" },
+    { configured: true, eligible: true, signedOut: false, cooldown: false, usedPercent: 60, configDir: "/acct-b" },
+    { configured: true, eligible: false, signedOut: true, cooldown: false, usedPercent: 0, configDir: "/acct-c" },
+  ];
+  const r1 = orderClaudeAccounts(accounts, ["/acct-a", "/acct-b/", "/acct-c", "/acct-d/"]);
+  assert.deepEqual(r1.order, ["/acct-b", "/acct-a", "/acct-d"]);
+  assert.equal(r1.preferred, "/acct-b");
+
+  // 25% sticky hysteresis holds across trailing-slash differences.
+  const bothUsable = [
+    { configured: true, eligible: true, signedOut: false, cooldown: false, usedPercent: 30, configDir: "/acct-a" },
+    { configured: true, eligible: true, signedOut: false, cooldown: false, usedPercent: 50, configDir: "/acct-b/" },
+  ];
+  const sticky = orderClaudeAccounts(bothUsable, [], "/acct-b");
+  assert.deepEqual(sticky.order, ["/acct-b", "/acct-a"]);
+  assert.equal(sticky.preferred, "/acct-b");
+
+  // Even if every account looks temporarily cooling down in a cached snapshot, non-signed-out backups remain ordered.
+  const allCooling = accounts.map((a) => ({ ...a, eligible: false, cooldown: true }));
+  const r2 = orderClaudeAccounts(allCooling, []);
+  assert.deepEqual(r2.order, ["/acct-b", "/acct-a"]);
+
+  // Router also parses Claude CLI's "hit your limit · resets 1pm" format without "at".
+  const noon = new Date("2026-11-30T12:00:00").getTime();
+  assert.equal(isExhaustion({ stopReason: "error", errorMessage: "You've hit your limit · resets 1pm" }), true);
+  assert.equal(cooldownMs("You've hit your limit · resets 1pm", noon), 3_600_000);
+});
+
+test("Brain.init warns when a configured fallback model has no credentials in agentDir", async (t) => {
+  const prevKey = process.env.OPENROUTER_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  t.after(() => {
+    if (prevKey !== undefined) process.env.OPENROUTER_API_KEY = prevKey;
+  });
+  const home = makeTemp(t, "carl-fallback-creds-");
+  const agentDir = join(home, "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "auth.json"), "{}\n");
+  writeFileSync(join(home, "carl.json"), JSON.stringify({
+    model: "claude-code/claude-sonnet-5-5",
+    fallbackModels: ["openrouter/anthropic/claude-haiku-4.5"],
+    agentDir,
+  }));
+  const cfg = loadConfig(home);
+  const warnings: { msg: string; data?: Record<string, unknown> }[] = [];
+  const log = {
+    info: () => {},
+    warn: (msg: string, data?: Record<string, unknown>) => warnings.push({ msg, data }),
+    error: () => {},
+  } as any;
+  const brain = new Brain(cfg, new Psyche(home), log, () => []);
+  await brain.init();
+  t.after(() => brain.shutdown());
+  assert.ok(
+    warnings.some((w) => w.msg.includes("fallback model has no credentials") && w.data?.model === "openrouter/anthropic/claude-haiku-4.5"),
+    `expected missing-credentials warning, got: ${JSON.stringify(warnings)}`,
+  );
 });

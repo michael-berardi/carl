@@ -65,15 +65,9 @@ export class UltraTermCompat implements GatewayPlugin {
       const bin = join(this.opts.controlBin, "..", "ut-provider-accounts");
       const out = execText(bin, ["status"]);
       const accounts = (JSON.parse(out).providers?.claude?.accounts ?? []) as any[];
-      const usable = accounts.filter((a) => a.configured && a.eligible && !a.signedOut && !a.cooldown && typeof a.configDir === "string");
-      if (usable.length) {
-        usable.sort((a, b) => (a.usedPercent ?? 100) - (b.usedPercent ?? 100));
-        let first = usable[0];
-        const current = usable.find((a) => a.configDir === this.preferred);
-        if (current && (current.usedPercent ?? 100) - (first.usedPercent ?? 100) < 25) first = current;
-        this.preferred = first.configDir;
-        order = [first.configDir, ...usable.filter((a) => a !== first).map((a) => a.configDir)];
-      }
+      const next = orderClaudeAccounts(accounts, fallback, this.preferred);
+      this.preferred = next.preferred;
+      order = next.order;
     } catch (e) {
       this.gw?.log.warn("claude account order unavailable; using configured order", { error: (e as Error).message.slice(0, 200) });
     }
@@ -486,6 +480,40 @@ export class UltraTermCompat implements GatewayPlugin {
     }
     return text.slice(0, 190);
   }
+}
+
+/** Order Claude logins: eligible non-cooling accounts first (least used, 25% sticky hysteresis), then non-signed-out backups. */
+export function orderClaudeAccounts(accounts: any[], fallback: string[], preferred?: string): { order: string[]; preferred?: string } {
+  const norm = (d: string) => d.replace(/\/+$/, "") || d;
+  const normPreferred = preferred ? norm(preferred) : undefined;
+  const signedOut = new Set(accounts.filter((a) => a?.signedOut && typeof a.configDir === "string").map((a) => norm(a.configDir)));
+  const usable = accounts.filter((a) => a?.configured && a.eligible && !a.signedOut && !a.cooldown && typeof a.configDir === "string");
+  const seen = new Set<string>();
+  const picked: string[] = [];
+  const append = (dirs: string[]) => {
+    for (const d of dirs) {
+      const k = norm(d);
+      if (seen.has(k) || signedOut.has(k)) continue;
+      seen.add(k);
+      picked.push(k);
+    }
+  };
+  let nextPreferred = normPreferred;
+  if (usable.length) {
+    usable.sort((a, b) => (a.usedPercent ?? 100) - (b.usedPercent ?? 100));
+    let first = usable[0];
+    const current = normPreferred ? usable.find((a) => norm(a.configDir) === normPreferred) : undefined;
+    if (current && (current.usedPercent ?? 100) - (first.usedPercent ?? 100) < 25) first = current;
+    nextPreferred = norm(first.configDir);
+    append([first.configDir, ...usable.filter((a) => a !== first).map((a) => a.configDir)]);
+  }
+  append(fallback);
+  const otherConfigured = accounts
+    .filter((a) => a?.configured && !a.signedOut && typeof a.configDir === "string")
+    .sort((a, b) => (a.usedPercent ?? 100) - (b.usedPercent ?? 100))
+    .map((a) => a.configDir);
+  append(otherConfigured);
+  return { order: picked.length ? picked : fallback.map(norm), preferred: nextPreferred };
 }
 
 function keyToConversation(sessionKey: string): string {

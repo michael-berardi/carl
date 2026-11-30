@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.19.5 (2026-11-30)
+
+- **Hardened multi-login Claude failover and model fallback.** `streamClaude` now recognizes text-only rate-limit, usage-limit, quota, billing, and auth-expired refusals (status-gated so HTTP 400/500 errors do not falsely switch logins), skips warm-spare cold retries on account refusals, normalizes trailing slashes across cooldown keys, thinking-signature tags, and warm-spare keys, avoids emitting duplicate stream `start` events on failover, and honors provider reset hints for per-login cooldowns (60 s to 6 h, race-safe against concurrent calls). When every configured Claude login refuses, Carl surfaces the earliest login cooldown and quota cause so the model router immediately falls back to the next configured model and benches Claude only until the earliest login frees up.
+- **Resilient account ordering and startup fallback checks.** UltraTerm compatibility's `orderClaudeAccounts` keeps non-signed-out configured backup logins behind eligible accounts (preserving 25% hysteresis across normalized paths) so a mid-minute 429 or stale cooldown snapshot never drops a backup login. `router.ts` now also parses Claude CLI's `"hit your limit · resets 1pm"` format (without `"at"`), and `Brain.init` warns at startup whenever a configured `fallbackModels` entry lacks credentials in `agentDir` or has a missing Claude CLI.
+
 ## 0.19.4 (2026-11-30)
 
 - **File attachments from `send_message` actually deliver.** Fixed a gateway outbox wrapper bug where the third `file` argument passed by `send_message` was silently dropped before reaching `Gateway.send`; attachments now route to Telegram, Slack, and Discord as intended. Photo sends now also record filenames in the UltraTerm delivery log alongside document sends.

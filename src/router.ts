@@ -9,7 +9,7 @@
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 
 // Status-anchored 402/429 avoids matching bare numbers inside ordinary errors ("processed 429 rows").
-const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|rate.?limit|usage limit|session limit|weekly limit|limit reached|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b/i;
+const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|rate.?limit|usage limit|session limit|weekly limit|limit reached|hit your limit|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i;
 // 5xx only when the message names a status: "HTTP 503", "status 502", "code 500", "5xx". A bare number in a reset
 // hint ("resets in 500 seconds") is not an outage.
 const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|service unavailable|gateway time-?out|internal server error|overloaded/i;
@@ -84,8 +84,8 @@ export function cooldownMs(errorMessage: string, now = Date.now(), fallbackMs = 
     const unit = rel[2][0].toLowerCase();
     return Number(rel[1]) * (unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : 1_000);
   }
-  const abs = errorMessage.match(/resets? at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
-  if (abs) {
+  const abs = errorMessage.match(/resets? (?:at )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (abs && (abs[2] || abs[3] || /resets? at /i.test(abs[0]))) {
     const rawH = Number(abs[1]);
     const min = Number(abs[2] ?? 0);
     if (min <= 59 && (abs[3] ? rawH >= 1 && rawH <= 12 : rawH <= 23)) {

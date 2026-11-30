@@ -13,6 +13,7 @@
 //   - Carl runs the agent loop, executes tools, compacts and persists; Claude Code is only the model client.
 import { type ChildProcess, spawn } from "node:child_process";
 import { CLAUDE_PRIVATE_ENV } from "../privacy.ts";
+import { cooldownMs } from "../router.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -73,9 +74,24 @@ export class ClaudeCodeError extends Error {
   }
 }
 
-/** Registration input for ModelRuntime.registerProvider / pi.registerProvider. */
-/** Logins that refused for quota or auth, until when (epoch ms); shared across calls so a limited login is skipped. */
-const loginCooldown = new Map<string, number>();
+/** Logins that refused for quota or auth, until when (epoch ms) and when recorded; shared across calls so a limited login is skipped. */
+const loginCooldown = new Map<string, { until: number; setAt: number }>();
+const loginKey = (d: string | undefined) => (d ? d.replace(/\/+$/, "") || d : "default");
+
+/** Account/quota/auth refusal messages emitted by the CLI or upstream even when no HTTP status was recorded. */
+const ACCOUNT_REFUSAL_TEXT = /\b(?:rate.?limit|usage limit|session limit|weekly limit|limit reached|too many requests|hit your limit|exceed(?:s|ed)? your account'?s? rate limit|insufficient_quota|credit balance|billing_error|authentication_failed|not logged in|oauth[^.\n]{0,40}expired|invalid.?token|token.?expired)\b/i;
+
+/** True when a failure belongs to the current Claude login (quota, billing, or auth), so another login may answer. */
+export function isAccountRefusal(err: Pick<ClaudeCodeError, "status" | "message">): boolean {
+  if (err.status === 401 || err.status === 402 || err.status === 429) return true;
+  if (err.status !== undefined && err.status !== 403) return false;
+  return ACCOUNT_REFUSAL_TEXT.test(err.message);
+}
+
+/** Clear cached per-login cooldowns (for tests). */
+export function clearLoginCooldown(): void {
+  loginCooldown.clear();
+}
 
 export function defaultWorkdir(): string {
   return join(tmpdir(), `carl-claude-cwd-${process.getuid?.() ?? "user"}`);
@@ -121,7 +137,7 @@ const textBlock = (text: string | undefined): Block | undefined => (text && text
 /** Thinking signatures are only valid for the login and model that produced them; Carl tags them on capture. */
 export function signatureTag(configDir: string | undefined, model: string): string {
   let h = 0;
-  for (const ch of `${configDir ?? "default"}|${model}`) h = (Math.imul(h, 31) + ch.charCodeAt(0)) | 0;
+  for (const ch of `${loginKey(configDir)}|${model}`) h = (Math.imul(h, 31) + ch.charCodeAt(0)) | 0;
   return `carl1:${(h >>> 0).toString(36)}:`;
 }
 
@@ -548,7 +564,9 @@ const spares = new Map<string, { ready: Promise<Launched | undefined>; timer: No
 
 function launchKey(spec: LaunchSpec, configDir: string | undefined): string {
   const { env: _env, idleMs: _idle, ...rest } = spec;
-  return createHash("sha256").update(JSON.stringify({ ...rest, configDir: configDir ?? null, configEnv: spec.env.CLAUDE_CONFIG_DIR ?? null, upstream: process.env.CARL_CLAUDE_UPSTREAM ?? null })).digest("hex");
+  const dirKey = configDir ? loginKey(configDir) : null;
+  const envKey = spec.env.CLAUDE_CONFIG_DIR ? loginKey(spec.env.CLAUDE_CONFIG_DIR) : null;
+  return createHash("sha256").update(JSON.stringify({ ...rest, configDir: dirKey, configEnv: envKey, upstream: process.env.CARL_CLAUDE_UPSTREAM ?? null })).digest("hex");
 }
 
 function killGroup(child: ChildProcess | undefined): void {
@@ -770,33 +788,70 @@ export function streamClaude(model: Model<any>, context: TranscriptContext, opti
   queueMicrotask(async () => {
    try {
     const configured = opts.configDirs?.() ?? [];
-    const all: (string | undefined)[] = configured.length ? configured : [undefined];
+    const seen = new Set<string>();
+    const all: (string | undefined)[] = [];
+    for (const d of configured.length ? configured : [undefined]) {
+      const k = loginKey(d);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      all.push(d);
+    }
     // Logins cooling down after a refusal go last, so a limited login is not hit on every call.
     const now = Date.now();
-    const dirs = [...all.filter((d) => (loginCooldown.get(d ?? "default") ?? 0) <= now), ...all.filter((d) => (loginCooldown.get(d ?? "default") ?? 0) > now)];
+    const dirs = [
+      ...all.filter((d) => (loginCooldown.get(loginKey(d))?.until ?? 0) <= now),
+      ...all.filter((d) => (loginCooldown.get(loginKey(d))?.until ?? 0) > now),
+    ];
+    const streamState = { started: false };
     let lastError: ClaudeCodeError | undefined;
+    let quotaError: ClaudeCodeError | undefined;
+    let allAccountRefusals = true;
     for (let i = 0; i < dirs.length; i++) {
+      const key = loginKey(dirs[i]);
+      const callStartedAt = Date.now();
       try {
         try {
-          await attempt(model, route, context, options, opts, dirs[i], partial, stream, false);
+          await attempt(model, route, context, options, opts, dirs[i], partial, stream, false, streamState);
         } catch (e) {
           // Thinking signatures are bound to the login that produced them; after a switch, replay without them.
           if (!(e instanceof ClaudeCodeError && e.status === 400 && /signature/i.test(e.message)) || partial.content.length) throw e;
-          opts.log?.("warn", "claude rejected replayed thinking signatures; retrying without them", { configDir: dirs[i] ?? "default" });
-          await attempt(model, route, context, options, opts, dirs[i], partial, stream, true);
+          opts.log?.("warn", "claude rejected replayed thinking signatures; retrying without them", { configDir: key });
+          await attempt(model, route, context, options, opts, dirs[i], partial, stream, true, streamState);
         }
-        loginCooldown.delete(dirs[i] ?? "default");
+        // Only clear a cooldown that predates this call; a concurrent call that just hit a limit wins.
+        const existing = loginCooldown.get(key);
+        if (existing && existing.setAt < callStartedAt) loginCooldown.delete(key);
         return;
       } catch (e) {
         const err = e instanceof ClaudeCodeError ? e : new ClaudeCodeError((e as Error).message);
         lastError = err;
         if (options?.signal?.aborted) return fail("aborted", "Request was aborted");
         // Only an account-level refusal before any output may move to the next login.
-        const accountRefusal = err.status === 401 || err.status === 402 || err.status === 429;
-        if (accountRefusal) loginCooldown.set(dirs[i] ?? "default", Date.now() + (err.status === 401 ? 5 : 15) * 60_000);
+        const accountRefusal = isAccountRefusal(err);
+        if (!accountRefusal) allAccountRefusals = false;
+        if (accountRefusal) {
+          const isAuth = err.status === 401 || /\b(?:authentication_failed|not logged in|oauth[^.\n]{0,40}expired|invalid.?token|token.?expired)\b/i.test(err.message);
+          if (!isAuth && !quotaError) quotaError = err;
+          const fallbackMs = isAuth ? 5 * 60_000 : 15 * 60_000;
+          const setAt = Date.now();
+          const waitMs = Math.min(Math.max(cooldownMs(err.message, setAt, fallbackMs), 60_000), 6 * 3_600_000);
+          loginCooldown.set(key, { until: setAt + waitMs, setAt });
+        }
         if (!accountRefusal || partial.content.length || i === dirs.length - 1) break;
-        opts.log?.("warn", "claude login refused before output; trying the next one", { status: err.status, configDir: dirs[i] ?? "default" });
+        opts.log?.("warn", "claude login refused before output; trying the next one", {
+          status: err.status, configDir: key, nextConfigDir: loginKey(dirs[i + 1]),
+        });
       }
+    }
+    if (dirs.length > 1 && allAccountRefusals && !partial.content.length) {
+      const checkNow = Date.now();
+      const earliest = Math.min(...dirs.map((d) => loginCooldown.get(loginKey(d))?.until ?? Infinity).filter((t) => t > checkNow));
+      const detail = quotaError?.message ?? lastError?.message ?? "Claude call failed";
+      if (Number.isFinite(earliest)) {
+        const mins = Math.max(1, Math.ceil((earliest - checkNow) / 60_000));
+        return fail("error", `All ${dirs.length} Claude logins refused (next login resets in ${mins}m): ${detail}`);
+      }
+      return fail("error", detail);
     }
     fail("error", lastError?.message ?? "Claude call failed");
    } catch (e) {
@@ -813,7 +868,7 @@ async function attempt(...args: Parameters<typeof attemptOnce>): Promise<void> {
   } catch (e) {
     if (!(e as any)?.coldRetry) throw e;
     args[4].log?.("warn", "a pre-started claude process failed before its request; retrying with a fresh one", { error: (e as Error).message });
-    args[9] = false;
+    args[10] = false;
     await attemptOnce(...args);
   }
 }
@@ -828,6 +883,7 @@ async function attemptOnce(
   partial: AssistantMessage,
   stream: AssistantMessageEventStream,
   dropThinking: boolean,
+  streamState: { started: boolean },
   allowSpare = true,
 ): Promise<void> {
   const signal = options?.signal;
@@ -955,9 +1011,12 @@ async function attemptOnce(
       if (e.type !== "stream_event") continue;
       const ev = e.event;
       await options?.onProviderStreamEvent?.(ev, model);
-      if (!started && ev.type === "message_start") {
+      if (ev.type === "message_start") {
         started = true;
-        stream.push({ type: "start", partial: { ...partial } });
+        if (!streamState.started) {
+          streamState.started = true;
+          stream.push({ type: "start", partial: { ...partial } });
+        }
       }
       if (!started) continue;
       if (ev.type === "content_block_start") {
@@ -1060,12 +1119,15 @@ async function attemptOnce(
       stream.end(final);
       return;
     }
-    if (!started) stream.push({ type: "start", partial: { ...partial } });
+    if (!streamState.started) {
+      streamState.started = true;
+      stream.push({ type: "start", partial: { ...partial } });
+    }
     void result;
     stream.push({ type: "done", reason: final.stopReason as "stop" | "length" | "toolUse", message: final });
     stream.end(final);
   } catch (e) {
-    if (warm && !admission.used && !partial.content.length && !signal?.aborted)
+    if (warm && !admission.used && !partial.content.length && !signal?.aborted && !(e instanceof ClaudeCodeError && isAccountRefusal(e)))
       throw Object.assign(e instanceof ClaudeCodeError ? e : new ClaudeCodeError((e as Error).message), { coldRetry: true });
     throw e;
   } finally {
