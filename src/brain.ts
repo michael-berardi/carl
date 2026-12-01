@@ -40,6 +40,7 @@ import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./gua
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
 import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
 import { stripReasoningTags } from "./reply-text.ts";
+import { webFetchTool } from "./web-fetch.ts";
 
 export interface Inbound {
   text: string;
@@ -324,8 +325,9 @@ export class Brain extends EventEmitter {
       bash: () => createBashToolDefinition(cwd, { shellPath: "/bin/bash", spawnHook: sandboxSpawnHook(this.cfg, this.sandboxProfile) }) as ToolDefinition,
       edit: () => createEditToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }) as ToolDefinition,
       write: () => createWriteToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }) as ToolDefinition,
+      web_fetch: () => webFetchTool(),
     };
-    for (const t of this.cfg.tools) if (!make[t]) throw new Error(`tools: "${t}" is not one of read, bash, edit, write`);
+    for (const t of this.cfg.tools) if (!make[t]) throw new Error(`tools: "${t}" is not one of read, bash, edit, write, web_fetch`);
     return this.cfg.tools.map((t) => make[t]());
   }
 

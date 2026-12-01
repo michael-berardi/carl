@@ -238,7 +238,7 @@ A scheduled slot survives a restart, but the restart voids the approval, so the 
   "fallbackModels": ["provider-b/other-model"],
   "thinking": "medium",
   "contextBudget": 100000,
-  "tools": ["read", "bash"],
+  "tools": ["read", "bash", "web_fetch"],
   "contextFiles": ["~/team/AGENTS.md"],
   "skills": ["~/.agents/skills"],
   "skillAllow": ["deploy", "triage"],

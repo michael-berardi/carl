@@ -9,6 +9,7 @@ Carl sends no telemetry, analytics, crash reports or usage data. There is no acc
 - The Pi SDK runs offline (`PI_OFFLINE=1`, `PI_TELEMETRY=0`, `PI_SKIP_VERSION_CHECK=1`): it does not report installs, refresh catalogs or add attribution headers. Set `PI_OFFLINE=0` when you need it online, for example to install an `npm:` or `git:` extension.
 - Claude Code runs with its telemetry, error reports, feedback surveys, update checks and other nonessential traffic switched off.
 - `DO_NOT_TRACK=1` is set by default and passed to npm during install and update, to sandboxed shell commands and to the post runner.
+- When `web_fetch` is enabled in `tools`, it fetches only the public URLs the agent asks for, sends `DNT: 1` with a generic User-Agent (no Carl version or install ID), sends no cookies or credentials, blocks private and loopback addresses, and writes nothing to disk.
 
 ## The update check
 

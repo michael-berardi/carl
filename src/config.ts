@@ -114,7 +114,7 @@ export interface CarlConfig {
   extensions: string[];
   /** Load Pi's MCP extension (servers from mcp.json in CARL_HOME, deferred behind tool search). */
   mcp: boolean;
-  /** Pi built-in tools to enable. */
+  /** Built-in tools to enable (read, bash, edit, write, web_fetch). */
   tools: string[];
   telegram: TelegramConfig;
   discord: { enabled: boolean; allowFrom: string[]; tokenEnv: string; homeChannel?: string; apiBase: string };
@@ -247,7 +247,7 @@ export function loadConfig(home = carlHome()): CarlConfig {
     toolResultMaxChars: int(raw.toolResultMaxChars, 12_000, "toolResultMaxChars", 1_000),
     extensions: strList(raw.extensions, "extensions").map((p) => (p.startsWith("npm:") || p.startsWith("git:") ? p : abs(p, home))),
     mcp: raw.mcp === undefined ? true : bool(raw.mcp, "mcp"),
-    tools: raw.tools === undefined ? ["read", "bash", "edit", "write"] : strList(raw.tools, "tools"),
+    tools: raw.tools === undefined ? ["read", "bash", "edit", "write", "web_fetch"] : strList(raw.tools, "tools"),
     telegram: {
       enabled: tg.enabled === undefined ? true : bool(tg.enabled, "telegram.enabled"),
       allowFrom: (tg.allowFrom ?? []).map((v: unknown, i: number) => {

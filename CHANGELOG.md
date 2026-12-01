@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.22.0 (2026-12-01)
+
+- **Built-in read-only `web_fetch` tool (`src/web-fetch.ts`).** Carl agents can now open and read public `http://` and `https://` links directly without shell access, enabled via `"web_fetch"` in `tools` (and included in the default `tools` list alongside `read`, `bash`, `edit`, `write`). Restricted group bots configured with `["read", "web_fetch"]` can inspect shared links without exposing `bash`, `edit`, or `write`.
+- **SSRF-hardened, zero-dependency fetcher.** Validates schemes and rejects embedded credentials, blocks local/internal hostnames and every non-public IPv4/IPv6 range (loopback, RFC 1918, CGNAT, link-local/metadata, ULA, multicast, reserved, IPv4-mapped IPv6, NAT64, 6to4), requires every DNS record to be public, pins the validated IP per hop to prevent DNS rebinding, and re-validates every manual redirect hop (up to 5).
+- **Readable extraction, bounds, and honest bot-challenge reporting.** Handles `gzip`, `deflate`, and `br` with hard wire (2 MiB) and decompressed (4 MiB) byte caps and a 15 s timeout, extracts titles, descriptions, headings, and resolved links from HTML, wraps content in an explicit untrusted-data boundary, sends `DNT: 1` with no cookies or identifying headers, writes nothing to disk, and reports site anti-bot/CAPTCHA challenges honestly instead of dumping interstitial HTML.
+
 ## 0.21.0 (2026-12-01)
 
 - **Native Antigravity (`agy`) provider (`src/providers/agy.ts`).** Carl can now route primary or fallback turns through the official `agy` CLI (`agy acp --process-per-session --disable-telemetry`) using the operator's own login, with zero hardcoded model IDs. Models are discovered from `agy models` (with a private `0600` cache, 10-minute positive TTL, and exponential backoff on failures/throttles so it never probe-storms) and merged with any `agy/<id>` explicitly named in `carl.json`.

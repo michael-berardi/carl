@@ -1,4 +1,4 @@
-// Carl's own tools. Everything else comes from Pi (read, bash, edit, write), skills, extensions and MCP.
+// Carl's own tools. File/shell/web tools (read, bash, edit, write, web_fetch), skills, extensions and MCP are wired in brain.ts.
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
