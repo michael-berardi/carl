@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { downloadCapped, MAX_FILE_BYTES } from "./attachment.ts";
 import { htmlToPlain } from "./format.ts";
+import { safeSliceHead } from "../reply-text.ts";
 
 function blobOf(data: Uint8Array): Blob {
   return new Blob([data.buffer instanceof ArrayBuffer ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data)]);
@@ -203,7 +204,7 @@ export class TelegramApi {
     try { return await this.sendMessage(chatId, html, { ...o, parseMode: "HTML" }); }
     catch (e) {
       if (!(e instanceof TelegramError) || e.code !== 400 || e.status !== "failed") throw e;
-      return this.sendMessage(chatId, htmlToPlain(html).slice(0, 4096), { ...o, parseMode: undefined });
+      return this.sendMessage(chatId, safeSliceHead(htmlToPlain(html), 4096), { ...o, parseMode: undefined });
     }
   }
 
@@ -237,10 +238,10 @@ export class TelegramApi {
   async sendDocument(chatId: number, fileName: string, data: Uint8Array, caption?: string, threadId?: number): Promise<TgMessage> {
     const form = new FormData();
     form.set("chat_id", String(chatId));
-    if (caption) form.set("caption", caption.slice(0, 1024));
+    if (caption) form.set("caption", safeSliceHead(caption, 1024));
     if (threadId !== undefined) form.set("message_thread_id", String(threadId));
     form.set("document", blobOf(data), fileName);
-    const body = { chat_id: chatId, caption: caption?.slice(0, 1024), message_thread_id: threadId, document: { file_name: fileName } };
+    const body = { chat_id: chatId, caption: caption ? safeSliceHead(caption, 1024) : undefined, message_thread_id: threadId, document: { file_name: fileName } };
     return this.observed("sendDocument", body, () => this.request<TgMessage>("sendDocument", body, { timeoutMs: 120_000 }, form));
   }
 
@@ -248,10 +249,10 @@ export class TelegramApi {
   async sendPhoto(chatId: number, fileName: string, data: Uint8Array, caption?: string, threadId?: number): Promise<TgMessage> {
     const form = new FormData();
     form.set("chat_id", String(chatId));
-    if (caption) form.set("caption", caption.slice(0, 1024));
+    if (caption) form.set("caption", safeSliceHead(caption, 1024));
     if (threadId !== undefined) form.set("message_thread_id", String(threadId));
     form.set("photo", blobOf(data), fileName);
-    const body = { chat_id: chatId, caption: caption?.slice(0, 1024), message_thread_id: threadId, photo: { file_name: fileName } };
+    const body = { chat_id: chatId, caption: caption ? safeSliceHead(caption, 1024) : undefined, message_thread_id: threadId, photo: { file_name: fileName } };
     return this.observed("sendPhoto", body, () => this.request<TgMessage>("sendPhoto", body, { timeoutMs: 120_000 }, form));
   }
 

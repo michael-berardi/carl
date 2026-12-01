@@ -113,7 +113,9 @@ $("#composer").addEventListener("submit", async (e) => {
   if (!text || streaming) return;
   $("#input").value = "";
   $("#messages").append(el("li", { class: "user" }, text));
-  const reply = el("li", { class: "assistant" }, "…");
+  let hasText = false;
+  const replyText = document.createTextNode("…");
+  const reply = el("li", { class: "assistant" }, replyText);
   $("#messages").append(reply);
   scrollDown();
   streaming = true;
@@ -121,7 +123,7 @@ $("#composer").addEventListener("submit", async (e) => {
   $("#stop").hidden = false;
   try {
     const res = await fetch(`/carl/conversations/${encodeURIComponent(store.conversation)}/messages`, {
-      method: "POST", headers: { authorization: `Bearer ${store.key}`, "content-type": "application/json" }, body: JSON.stringify({ text }),
+      method: "POST", headers: { authorization: `Bearer ${store.key}`, "content-type": "application/json" }, body: JSON.stringify({ text, delta: true }),
     });
     if (res.status === 401) { showLogin("The key was not accepted."); throw new ApiError("unauthorized"); }
     if (!res.ok) throw new ApiError((await res.json().catch(() => ({})))?.error?.message || `HTTP ${res.status}`);
@@ -139,7 +141,8 @@ $("#composer").addEventListener("submit", async (e) => {
         const event = frame.match(/^event: (.*)$/m)?.[1];
         let data;
         try { data = JSON.parse(frame.match(/^data: (.*)$/m)?.[1] ?? "{}"); } catch { continue; }
-        if (event === "text") reply.textContent = data.text;
+        if (event === "text") { hasText = true; replyText.data = data.text; }
+        else if (event === "delta") { if (!hasText) { hasText = true; replyText.data = data.delta; } else replyText.appendData(data.delta); }
         else if (event === "tool") reply.before(el("li", { class: "tool" }, `⚙ ${data.name} ${data.detail}`));
         else if (event === "done") {
           if (data.steered) reply.textContent = "(added to the running reply)";
@@ -290,11 +293,24 @@ async function refreshRail() {
 }
 
 let railTimer = null;
+function startRail() {
+  if (railTimer || document.hidden) return;
+  railTimer = setInterval(refreshRail, 15_000);
+}
+function stopRail() {
+  if (!railTimer) return;
+  clearInterval(railTimer);
+  railTimer = null;
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopRail();
+  else if (!$("#app").hidden) { refreshRail(); startRail(); }
+});
 function start() {
   $("#app").hidden = false;
   show("chat");
-  refreshRail();
-  if (!railTimer) railTimer = setInterval(refreshRail, 15_000);
+  if (!document.hidden) refreshRail();
+  startRail();
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

@@ -1,5 +1,5 @@
 // The brain: one Pi AgentSession per conversation, created lazily, persisted as Pi JSONL, disposed when idle.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
@@ -134,6 +134,8 @@ export class Brain extends EventEmitter {
   private runtime!: ModelRuntime;
   private readonly conversations = new Map<string, Conversation>();
   private readonly creating = new Map<string, Promise<Conversation>>();
+  /** Last user/turn activity timestamp remembered after an idle conversation is disposed from RAM. */
+  private readonly closedActivity = new Map<string, number>();
   private sweeper?: NodeJS.Timeout;
   readonly startedAt = Date.now();
   readonly piDir: string;
@@ -723,7 +725,11 @@ export class Brain extends EventEmitter {
     }
     let pending = this.creating.get(key);
     if (!pending) {
-      pending = this.createConversation(key, source, false).finally(() => {
+      const idleMs = this.cfg.idleResetMinutes * 60_000;
+      const lastAt = idleMs > 0 ? (this.closedActivity.get(key) ?? latestSessionActivityAt(this.cfg.home, key)) : undefined;
+      const stale = lastAt !== undefined && Date.now() - lastAt > idleMs;
+      this.closedActivity.delete(key);
+      pending = this.createConversation(key, source, stale).finally(() => {
         if (this.creating.get(key) === pending) this.creating.delete(key);
       });
       this.creating.set(key, pending);
@@ -976,6 +982,7 @@ export class Brain extends EventEmitter {
     // The fresh conversation is registered before anything is awaited: a message arriving while the old one closes
     // waits for the fresh one instead of resuming the old transcript.
     this.conversations.delete(key);
+    this.closedActivity.delete(key);
     const pending = (async () => {
       if (convo) {
         if (convo.busy) await convo.session.abort().catch(() => {});
@@ -1069,14 +1076,19 @@ export class Brain extends EventEmitter {
     return [...this.conversations.values()].filter((c) => c.busy).length;
   }
 
-  private disposeIdle(): void {
+  disposeIdle(now = Date.now()): number {
+    let closed = 0;
     for (const [key, convo] of this.conversations) {
-      if (!convo.busy && Date.now() - convo.lastActivity > Math.max(IDLE_DISPOSE_MS, this.cfg.idleResetMinutes * 60_000 + 60_000)) {
+      if (!convo.busy && now - convo.lastActivity > IDLE_DISPOSE_MS) {
+        this.closedActivity.set(key, convo.lastActivity);
+        if (this.closedActivity.size > 500) this.closedActivity.delete(this.closedActivity.keys().next().value!);
         void this.closeSession(convo.session);
         this.conversations.delete(key);
+        closed++;
         this.log.info("conversation closed (idle)", { key });
       }
     }
+    return closed;
   }
 
   /** Wait for running turns (bounded), then dispose everything. */
@@ -1264,6 +1276,60 @@ export function toolsRanAfter(home: string, key: string, text: string): boolean 
 
 export function sessionDir(home: string, key: string): string {
   return join(home, "sessions", key.replace(/[^A-Za-z0-9_.-]+/g, "_"));
+}
+
+/**
+ * Timestamp (epoch ms) of the last user or assistant message in a conversation's newest `.jsonl` transcript,
+ * read from a bounded tail window (falling back to file mtime only when no message timestamp is present).
+ * Non-message writes (session close, compaction metadata, title entries) therefore never reset the idle clock.
+ */
+export function latestSessionActivityAt(home: string, key: string): number | undefined {
+  const dir = sessionDir(home, key);
+  if (!existsSync(dir)) return undefined;
+  let newest: { file: string; mtimeMs: number } | undefined;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".jsonl")) continue;
+      const file = join(dir, name);
+      try {
+        const st = lstatSync(file);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        if (!newest || st.mtimeMs > newest.mtimeMs) newest = { file, mtimeMs: st.mtimeMs };
+      } catch {}
+    }
+  } catch {
+    return undefined;
+  }
+  if (!newest) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(newest.file, "r");
+    const size = fstatSync(fd).size;
+    if (size === 0) return newest.mtimeMs;
+    const window = Math.min(size, 256 * 1024);
+    const offset = size - window;
+    const buf = Buffer.allocUnsafe(window);
+    const bytes = readSync(fd, buf, 0, window, offset);
+    let text = buf.subarray(0, bytes).toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      text = nl === -1 ? "" : text.slice(nl + 1);
+    }
+    const lines = text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let e: any;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e?.type === "message" && (e.message?.role === "user" || e.message?.role === "assistant")) {
+        const ts = Date.parse(e.timestamp ?? "") || (typeof e.message?.timestamp === "number" ? e.message.timestamp : 0);
+        if (ts > 0) return ts;
+      }
+    }
+  } catch {} finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+  return newest.mtimeMs;
 }
 
 /** Most recent session file per conversation, for listing past conversations without opening them. */

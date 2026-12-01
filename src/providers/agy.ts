@@ -534,12 +534,18 @@ class AgyAcpSession {
       },
     );
 
-    mkdirSync(opts.cwd, { recursive: true, mode: 0o700 });
-    const child = spawn(opts.bin, ["acp", "--process-per-session", "--disable-telemetry"], {
-      cwd: opts.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...DO_NOT_TRACK_ENV, STEAK_PI_ACP_HOST: "1" },
-    });
+    let child: ChildProcess;
+    try {
+      mkdirSync(opts.cwd, { recursive: true, mode: 0o700 });
+      child = spawn(opts.bin, ["acp", "--process-per-session", "--disable-telemetry"], {
+        cwd: opts.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...DO_NOT_TRACK_ENV, STEAK_PI_ACP_HOST: "1" },
+      });
+    } catch (err) {
+      await bridge.close().catch(() => {});
+      throw err;
+    }
     let stderr = "";
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-3_000); });
 

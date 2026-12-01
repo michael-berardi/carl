@@ -6,6 +6,7 @@ import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import { safeSliceTail } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { downloadCapped, MAX_FILE_BYTES, saveMedia } from "./attachment.ts";
 import { isAudio, type Ultravox, voiceNote } from "../ultravox.ts";
@@ -195,7 +196,7 @@ export class DiscordChannel {
     let timer: NodeJS.Timeout | undefined;
     let draftChain: Promise<void> = Promise.resolve();
     const flush = async () => {
-      const body = latest.length > LIMIT ? "…" + latest.slice(-LIMIT) : latest;
+      const body = latest.length > LIMIT ? "…" + safeSliceTail(latest, LIMIT) : latest;
       if (!body.trim() || body === shown) return;
       shown = body;
       last = Date.now();

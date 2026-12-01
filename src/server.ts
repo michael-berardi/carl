@@ -14,7 +14,7 @@ export class ApiServer {
   private server?: Server;
   private readonly routes: { method: string; pattern: RegExp; handler: Handler }[] = [];
   /** Static files served without the key (the web app shell); everything else needs it. */
-  publicAsset?: (pathname: string) => { body: Buffer; type: string } | undefined;
+  publicAsset?: (pathname: string) => { body: Buffer; type: string; etag?: string } | undefined;
   metrics = { requests: 0, messages: 0, lastRequestAt: undefined as string | undefined };
   status: { state: "connecting" | "connected" | "fatal" | "stopped"; error?: string; updatedAt: string } = { state: "connecting", updatedAt: new Date().toISOString() };
 
@@ -86,8 +86,19 @@ export class ApiServer {
       if (req.method === "GET" && this.publicAsset) {
         const asset = this.publicAsset(url.pathname);
         if (asset) {
-          res.writeHead(200, { "content-type": asset.type, "cache-control": "no-cache", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
-            "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" });
+          const headers: Record<string, string> = {
+            "content-type": asset.type,
+            "cache-control": "no-cache",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+            "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+            ...(asset.etag ? { etag: asset.etag } : {}),
+          };
+          if (asset.etag && matchesEtag(req.headers["if-none-match"], asset.etag)) {
+            res.writeHead(304, headers);
+            return void res.end();
+          }
+          res.writeHead(200, headers);
           return void res.end(asset.body);
         }
       }
@@ -227,4 +238,12 @@ function readBody(req: IncomingMessage): Promise<any> {
     });
     req.on("error", reject);
   });
+}
+
+function matchesEtag(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  const bare = etag.replace(/^W\//, "");
+  return trimmed.split(",").some((t) => t.trim().replace(/^W\//, "") === bare);
 }

@@ -1,23 +1,34 @@
 // Portal API (/carl/*) and the static web app (/). The page is public; every API call needs the bearer key.
 import { availableUpdate, readCheckCache } from "../update.ts";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assistantText, listSessionFiles, sessionDir, summarizeArgs, toolResultText } from "../brain.ts";
 import type { Gateway } from "../gateway.ts";
-import { readJsonl } from "../psyche.ts";
 import { json, type ApiServer } from "../server.ts";
 
 const STATIC = fileURLToPath(new URL("./static/", import.meta.url));
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".png": "image/png" };
 const PUBLIC = new Map([["/", "index.html"], ["/index.html", "index.html"], ["/app.js", "app.js"], ["/app.css", "app.css"], ["/icon.svg", "icon.svg"], ["/manifest.webmanifest", "manifest.webmanifest"], ["/sw.js", "sw.js"]]);
 
-export function publicAsset(pathname: string): { body: Buffer; type: string } | undefined {
+const assetCache = new Map<string, { mtimeMs: number; size: number; body: Buffer; type: string; etag: string }>();
+
+export function publicAsset(pathname: string): { body: Buffer; type: string; etag: string } | undefined {
   const name = PUBLIC.get(pathname);
   if (!name) return undefined;
   const file = join(STATIC, name);
-  if (!existsSync(file)) return undefined;
-  return { body: readFileSync(file), type: TYPES[extname(file)] ?? "application/octet-stream" };
+  let st;
+  try { st = statSync(file); } catch { assetCache.delete(pathname); return undefined; }
+  const cached = assetCache.get(pathname);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return { body: cached.body, type: cached.type, etag: cached.etag };
+  }
+  const body = readFileSync(file);
+  const type = TYPES[extname(file)] ?? "application/octet-stream";
+  const etag = `"${createHash("sha256").update(body).digest("base64url").slice(0, 16)}"`;
+  assetCache.set(pathname, { mtimeMs: st.mtimeMs, size: st.size, body, type, etag });
+  return { body, type, etag };
 }
 
 // Conversation keys arrive URL-encoded (":" as %3A); match any segment, then validate the decoded key.
@@ -36,10 +47,14 @@ function conversationKey(url: URL): string {
 
 interface Line { role: "user" | "assistant" | "tool"; text: string; at: number; tool?: string; model?: string }
 
-/** Read a Pi session file into display lines (newest last). */
-function transcript(file: string, limit: number): Line[] {
+const MAX_TRANSCRIPT_SCAN_BYTES = 16 * 1024 * 1024;
+
+function parseTranscriptLines(raw: string): Line[] {
   const out: Line[] = [];
-  for (const e of readJsonl<any>(file)) {
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let e: any;
+    try { e = JSON.parse(line); } catch { continue; }
     if (e.type !== "message" || !e.message) continue;
     const m = e.message;
     const at = Date.parse(e.timestamp ?? "") || m.timestamp || 0;
@@ -54,7 +69,35 @@ function transcript(file: string, limit: number): Line[] {
       out.push({ role: "tool", tool: m.toolName, text: `error: ${toolResultText(m).slice(0, 300)}`, at });
     }
   }
-  return out.slice(-limit);
+  return out;
+}
+
+/** Read the last `limit` display lines of a Pi session file without loading multi-megabyte transcripts into memory. */
+export function transcript(file: string, limit: number): Line[] {
+  const cap = Number.isFinite(limit) ? Math.min(Math.floor(limit), 1_000) : 0;
+  if (cap <= 0) return [];
+  let fd: number;
+  try { fd = openSync(file, "r"); } catch { return []; }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return [];
+    let window = Math.min(size, Math.max(cap * 4096, 256 * 1024), MAX_TRANSCRIPT_SCAN_BYTES);
+    for (;;) {
+      const offset = size - window;
+      const buf = Buffer.allocUnsafe(window);
+      const bytes = readSync(fd, buf, 0, window, offset);
+      let text = buf.subarray(0, bytes).toString("utf8");
+      if (offset > 0) {
+        const nl = text.indexOf("\n");
+        text = nl === -1 ? "" : text.slice(nl + 1);
+      }
+      const out = parseTranscriptLines(text);
+      if (out.length >= cap || offset === 0 || window >= MAX_TRANSCRIPT_SCAN_BYTES) return out.slice(-cap);
+      window = Math.min(size, window * 2, MAX_TRANSCRIPT_SCAN_BYTES);
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function latestFile(home: string, key: string): string | undefined {
@@ -171,10 +214,21 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
       if (!res.writableEnded && myRun !== undefined) void brain.stop(key, myRun);
     });
     try {
+      const wantDelta = body?.delta === true;
+      let sent = "";
       const result = await brain.ask(key, { text, source: key.startsWith("telegram:") ? "telegram" : "api" }, {
         onRunStart: (id) => { myRun = id; if (closed) void brain.stop(key, id); },
-        onText: (t) => send("text", { text: t }),
-        onTool: (name, detail) => send("tool", { name, detail }),
+        onMessageStart: () => { sent = ""; },
+        onText: (t) => {
+          if (wantDelta && sent && t.startsWith(sent)) {
+            const delta = t.slice(sent.length);
+            if (delta) send("delta", { delta });
+          } else {
+            send("text", { text: t });
+          }
+          sent = t;
+        },
+        onTool: (name, detail) => { sent = ""; send("tool", { name, detail }); },
       });
       send("done", result);
     } catch (e) {

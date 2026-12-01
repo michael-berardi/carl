@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, InlineExtension } from "@earendil-works/pi-coding-agent";
+import { safeSliceHead, safeSliceTail } from "./reply-text.ts";
 
 export const DEFAULT_SPILL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_SPILL_MAX_BYTES = 50 * 1024 * 1024;
@@ -179,16 +180,81 @@ export function sweepSpillDir(
 
 export function capText(text: string, max: number, spillPath: string): string {
   if (text.length <= max) return text;
-  const head = text.slice(0, Math.floor(max * 0.6));
-  const tail = text.slice(-Math.floor(max * 0.3));
+  const head = safeSliceHead(text, Math.floor(max * 0.6));
+  const tail = safeSliceTail(text, Math.floor(max * 0.3));
   const omitted = text.length - head.length - tail.length;
   return `${head}\n\n[… ${omitted.toLocaleString()} characters omitted to protect the context. Full output: ${spillPath} (read it with offset/limit, or grep it).]\n\n${tail}`;
+}
+
+function baseToolCallId(id: string): string | undefined {
+  const sep = id.indexOf("|");
+  if (sep <= 0) return undefined;
+  const base = id.slice(0, sep).trim();
+  return base && base !== id ? base : undefined;
+}
+
+/**
+ * Drop orphaned or duplicate `toolResult` messages that do not match an unanswered `toolCall` from the
+ * immediately preceding surviving (non-errored, non-aborted) assistant message. Prevents HTTP 400 payload
+ * rejections ("no tool call found for function call output" / "unexpected tool_use_id") after interrupted
+ * turns or compaction cuts without mutating the session transcript on disk.
+ */
+export function pruneOrphanToolResults<T>(messages: readonly T[]): { messages: T[]; pruned: number } {
+  // Maps every accepted id (exact, plus base before "|" when a Responses call id carries "|") -> canonical exact call id.
+  let pendingByAlias = new Map<string, string>();
+  let answeredCanonical = new Set<string>();
+  const kept: T[] = [];
+  let pruned = 0;
+  for (const entry of messages) {
+    const msg = entry as any;
+    if (msg?.role === "assistant") {
+      pendingByAlias = new Map();
+      answeredCanonical = new Set();
+      if (msg.stopReason !== "error" && msg.stopReason !== "aborted" && Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (block && typeof block === "object" && (block.type === "toolCall" || block.type === "toolUse" || block.type === "tool_call" || block.type === "tool_use")) {
+            const exact = typeof block.id === "string" ? block.id.trim() : "";
+            if (!exact) continue;
+            pendingByAlias.set(exact, exact);
+            const base = baseToolCallId(exact);
+            if (base && !pendingByAlias.has(base)) pendingByAlias.set(base, exact);
+          }
+        }
+      }
+      kept.push(entry);
+      continue;
+    }
+    if (msg?.role === "user") {
+      pendingByAlias = new Map();
+      answeredCanonical = new Set();
+      kept.push(entry);
+      continue;
+    }
+    if (msg?.role === "toolResult" || msg?.role === "tool_result") {
+      const raw = msg.toolCallId ?? msg.toolUseId ?? msg.tool_use_id;
+      const id = typeof raw === "string" ? raw.trim() : "";
+      const base = id ? baseToolCallId(id) : undefined;
+      const canonical = id ? (pendingByAlias.get(id) ?? (base ? pendingByAlias.get(base) : undefined)) : undefined;
+      if (!canonical || answeredCanonical.has(canonical)) {
+        pruned++;
+        continue;
+      }
+      answeredCanonical.add(canonical);
+    }
+    kept.push(entry);
+  }
+  return { messages: pruned > 0 ? kept : (messages as T[]), pruned };
 }
 
 export function resultBudget(spillDir: string, maxChars: number): InlineExtension {
   return {
     name: "carl-result-budget",
     factory: (pi: ExtensionAPI) => {
+      pi.on("context", (event) => {
+        if (!Array.isArray(event?.messages) || !event.messages.length) return undefined;
+        const { messages, pruned } = pruneOrphanToolResults(event.messages);
+        return pruned > 0 ? { messages } : undefined;
+      });
       pi.on("tool_result", (event: any) => {
         if (event.parentToolCallId) return undefined; // nested calls inside a codemode script never reach the model
         const texts = (event.content ?? []).filter((c: any) => c.type === "text");

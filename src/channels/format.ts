@@ -1,6 +1,8 @@
 // Markdown -> Telegram HTML, and chunking under Telegram's 4096-character message limit.
 // Telegram HTML supports only: b, i, u, s, code, pre, a, blockquote, tg-spoiler. Everything else is escaped.
 
+import { safeSplitIndex } from "../reply-text.ts";
+
 export const TELEGRAM_LIMIT = 4096;
 
 export function escapeHtml(text: string): string {
@@ -119,7 +121,7 @@ function largestFittingPrefix(text: string, fits: (s: string) => boolean, limit:
     const at = window.lastIndexOf(sep);
     if (at > lo * 0.5) return at + sep.length;
   }
-  return Math.max(lo, 1);
+  return safeSplitIndex(text, Math.max(lo, 1), 1);
 }
 
 function openFenceLang(text: string): string | null {

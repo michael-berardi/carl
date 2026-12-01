@@ -16,6 +16,7 @@ import { recordDeliveries } from "../message-log.ts";
 import { GroupArchive } from "../group-archive.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import { chunkMarkdown, escapeHtml, htmlToPlain, markdownToTelegramHtml, visibleControls } from "./format.ts";
+import { safeSliceHead, safeSliceTail, safeSplitIndex } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { type InlineButton, TelegramApi, TelegramError, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
 
@@ -631,7 +632,7 @@ export class TelegramChannel {
             try { await this.api.editMessageText(item.chatId, item.editMessageId, html, { parseMode: "HTML" }); }
             catch (e) {
               if (e instanceof TelegramError && e.status === "failed" && /not modified/i.test(e.description)) { /* already applied */ }
-              else if (e instanceof TelegramError && e.status === "failed" && e.code === 400) await this.api.editMessageText(item.chatId, item.editMessageId, htmlToPlain(html).slice(0, 4096));
+              else if (e instanceof TelegramError && e.status === "failed" && e.code === 400) await this.api.editMessageText(item.chatId, item.editMessageId, safeSliceHead(htmlToPlain(html), 4096));
               else throw e;
             }
             item.editMessageId = undefined;
@@ -779,7 +780,13 @@ export class TelegramChannel {
     return new Promise((resolve) => {
       // UltraTerm's ultrabot-stt keeps its lock in ~/.ultraterm, which the sandbox closes: it gets one in Carl's temp.
       const env = { ...cleanEnv(this.cfg), ...(this.cfg.ultraterm ? { ULTRABOT_STT_LOCK: join(this.cfg.home, "spill", "tmp", "ultrabot-stt.lock") } : {}) };
-      const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], env });
+      let child;
+      try {
+        child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], env });
+      } catch (e) {
+        this.log.error("speech-to-text failed to start", { error: (e as Error).message });
+        return resolve("");
+      }
       let out = "";
       let err = "";
       const MAX_OUT = 512 * 1024;
@@ -925,7 +932,7 @@ export class TelegramChannel {
         sent.push(await this.api.sendMessage(chatId, html, { ...opts, parseMode: "HTML" }));
       } catch (e) {
         if (!(e instanceof TelegramError) || e.code !== 400 || e.status !== "failed") throw e;
-        sent.push(await this.api.sendMessage(chatId, htmlToPlain(html).slice(0, 4096), opts));
+        sent.push(await this.api.sendMessage(chatId, safeSliceHead(htmlToPlain(html), 4096), opts));
       }
     }
     return sent;
@@ -974,7 +981,7 @@ class Draft {
   }
 
   private render(): string {
-    const body = this.pending.length > 3_500 ? "…" + this.pending.slice(-3_500) : this.pending;
+    const body = this.pending.length > 3_500 ? "…" + safeSliceTail(this.pending, 3_500) : this.pending;
     return [body, this.toolLine].filter(Boolean).join("\n\n");
   }
 
@@ -1038,7 +1045,7 @@ class Draft {
       } catch (e) {
         if (e instanceof TelegramError && e.status === "failed" && /not modified/i.test(e.description)) { this.pendingEditId = undefined; this.chunksSent++; continue; }
         if (!(e instanceof TelegramError) || e.code !== 400 || e.status !== "failed") throw e;
-        await send(htmlToPlain(html).slice(0, 4096));
+        await send(safeSliceHead(htmlToPlain(html), 4096));
       }
       this.pendingEditId = undefined;
       this.chunksSent++;
@@ -1053,7 +1060,7 @@ export function splitCard(text: string, max: number): string[] {
   while (rest.length > max) {
     let cut = rest.lastIndexOf("\n\n", max);
     if (cut < max / 2) cut = rest.lastIndexOf("\n", max);
-    if (cut < max / 2) cut = max;
+    if (cut < max / 2) cut = safeSplitIndex(rest, max, 1);
     out.push(rest.slice(0, cut).trimEnd());
     rest = rest.slice(cut).replace(/^\n+/, "");
   }
