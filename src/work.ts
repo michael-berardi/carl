@@ -75,7 +75,7 @@ export class WorkLedger {
 /** Carl's header on a group message handed to the agent, always its first line: `[from <who> #<message id>]`. */
 const GROUP_HEADER = /^\[from [^\n]* #(\d+)\](?:\n|$)/;
 /** Carl's own corrective prompt within a turn (workStatusCheck); it carries no group message. */
-const CARL_CHECK = "[Carl check, not from the group]";
+export const CARL_CHECK = "[Carl check, not from the group]";
 
 /**
  * The group message the running turn answers: the newest user message of this conversation, which in a group is
@@ -280,8 +280,9 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
   ];
 }
 
-// A status word about work: queued, held, stopped and the like.
-const STATUS_CLAIM = /\b(queued?|on hold|held|halt(?:ed)?|stopped|paused|cancell?ed|in progress|is running|still running)\b/i;
+// A status claim about work: queued, in the queue, held, stopped and the like. Bare "queue" in meta-talk
+// ("queue details", "queue status", "queue IDs") is not a claim that a job is queued.
+const STATUS_CLAIM = /\b(queued|(?:in|on|into|to|from)\s+(?:the|this|that|our|a)\s+queue|queue\s+(?:is|was|has|contains|shows|lists)|on hold|held|halt(?:ed)?|stopped|paused|cancell?ed|in progress|is running|still running)\b/i;
 const JOB_ID = /\bJ-\d+\b/;
 
 // Internal failures of the work pipeline itself, not ordinary words: "the application failed" or "the immigration system" in a
@@ -304,6 +305,6 @@ export function workStatusCheck(cfg: CarlConfig): ((key: string, reply: string, 
     if (!isWorkGroup(cfg, key)) return undefined;
     if (INTERNAL_FAILURE.test(reply) || NAMED_FOLLOW_UP.test(reply)) return `[Carl check, not from the group] Rewrite the reply without internal errors or promises on another person's behalf. Do not take any new action. For an unconfirmed request, say only: ${WORK_REQUEST_NOTED}`;
     if (!STATUS_CLAIM.test(reply) || JOB_ID.test(reply) || tools.some((t) => t.startsWith("work_"))) return undefined;
-    return "[Carl check, not from the group] Your reply states the status of work (queued, held, stopped or similar) without a job id and without checking a record in this turn. If it is about a job: call work_status (or work_stop when asked to stop), then reply again citing the job id and when you checked, and call any status you could not confirm \"not confirmed\". If it is not about a job's status, send the same reply again unchanged.";
+    return `${CARL_CHECK} Your reply states the status of work (queued, held, stopped or similar) without checking a record in this turn. If it is about a job: call work_status (or work_stop when asked to stop), then reply again with the verified result (follow your Persona on whether to show job IDs, and never list unrelated jobs; call any status you could not confirm "not confirmed"). If it is not about a job's status, rephrase without work-status words.`;
   };
 }

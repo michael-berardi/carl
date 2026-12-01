@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 
 const commands = ["gateway", "setup", "update", "init", "status", "doctor", "ask", "send", "ask-post", "reflect", "schedules", "post", "prompt", "app", "login", "logout", "version"];
-const nested = ["update --rollback", "update --check", "reflect pending", "reflect --pending", "reflect --revert", ...["dry-run", "now", "schedule", "approve", "clear-pending", "record-live", "status"].map(s => `post ${s}`)];
+const nested = ["update --rollback", "update --check", "reflect pending", "reflect --pending", "reflect --approve", "reflect --decline", "reflect --revert", ...["dry-run", "now", "schedule", "approve", "clear-pending", "record-live", "status"].map(s => `post ${s}`)];
 
 test("help never starts a command", async () => {
   const dir = mkdtempSync(join(tmpdir(), "carl-help-"));

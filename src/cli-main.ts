@@ -24,6 +24,8 @@ const HELP = `carl ${VERSION}: the minimal bot gateway
   carl ask-post <id>                post an ask's questions to its chat (asks module; CARL_HOME/asks/<id>.json)
   carl reflect                      run the individuation pass once and print it
   carl reflect --pending            list adopted procedures and proposals waiting for you
+  carl reflect --approve <id>       approve a queued proposal into a standing procedure
+  carl reflect --decline <id> [why] decline a queued proposal so it is not asked again
   carl reflect --revert <id>        undo a procedure the pass adopted
   carl schedules                    list schedules
   carl post <command>               draft posts: dry-run, now, schedule, approve, record-live, status (carl post help)
@@ -484,11 +486,16 @@ async function reflect(args: string[] = []): Promise<number> {
   const { Gateway } = await import("./gateway.ts");
   const cfg = loadConfig();
   const gw = new Gateway({ ...cfg, telegram: { ...cfg.telegram, enabled: false }, api: { ...cfg.api, enabled: false } });
-  if (args[0] === "--revert" || args[0] === "--pending") {
-    if (args[0] === "--revert" && !args[1]) { console.error("carl reflect --revert <id>"); return 64; }
-    const out = await gw.reflectCommand(args[0] === "--revert" ? `revert ${args[1]}` : "pending");
+  const sub = args[0]?.replace(/^--/, "");
+  if (sub === "revert" || sub === "pending" || sub === "approve" || sub === "decline") {
+    if (sub !== "pending" && !args[1]) { console.error(`carl reflect --${sub} <id>`); return 64; }
+    const cmd = sub === "pending" ? "pending" : [sub, ...args.slice(1)].join(" ");
+    const out = await gw.reflectCommand(cmd);
     console.log(out);
-    return args[0] === "--revert" && !out.startsWith("Reverted") ? 1 : 0;
+    if (sub === "revert") return out.startsWith("Reverted") ? 0 : 1;
+    if (sub === "approve") return out.startsWith("Approved") ? 0 : 1;
+    if (sub === "decline") return out.startsWith("Declined") ? 0 : 1;
+    return 0;
   }
   await gw.brain.init();
   const report = await gw.individuate();

@@ -878,7 +878,7 @@ export class Brain extends EventEmitter {
         }
         withhold = !lastAssistant || !!thrown || !!check(assistantText(lastAssistant));
         if (withhold && lastAssistant && !thrown) {
-          this.psyche.recordShadow({ kind: "unverified_claim", conversation: convo.key, summary: "reply still failed the work reply check", evidence: assistantText(lastAssistant).slice(0, 500) });
+          this.psyche.recordShadow({ kind: "unverified_claim", conversation: convo.key, summary: "reply withheld (failed work reply check; not sent)", evidence: assistantText(lastAssistant).slice(0, 500) });
         }
       }
     } finally {

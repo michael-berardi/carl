@@ -18,7 +18,7 @@ import { ApiServer, json } from "./server.ts";
 import { carlTools, type FileOutput, type Outbox } from "./tools.ts";
 import { GroupArchive, groupHistoryTool } from "./group-archive.ts";
 import { Feedback } from "./feedback.ts";
-import { WorkLedger, workStatusCheck, workTools, type WorkRequest } from "./work.ts";
+import { CARL_CHECK, WorkLedger, workStatusCheck, workTools, type WorkRequest } from "./work.ts";
 import { COMMIT, VERSION } from "./version.ts";
 import { PostService } from "./post/service.ts";
 import { CardDesk } from "./post/cards.ts";
@@ -411,18 +411,22 @@ export class Gateway {
     const sinceMs = since ? Date.parse(since) : Date.now() - 86_400_000;
     const replies: string[] = [];
     for (const s of listSessionFiles(this.cfg.home).filter((f) => f.mtime > sinceMs && !f.key.startsWith("schedule:") && f.key !== "inspect").slice(0, 12)) {
-      for (const entry of readJsonl<any>(s.file).slice(-40)) {
-        // A touched session still holds older replies: only ones from this window are evidence, or old incidents repeat nightly.
-        if (entryTime(entry) <= sinceMs) continue;
-        if (entry.type === "message" && entry.message?.role === "assistant") {
-          const t = assistantText(entry.message);
-          if (t) replies.push(`- [${s.key}] ${t.replace(/\s+/g, " ").slice(0, 400)}`);
-        }
-      }
+      const withheld = shadow.filter((e) => e.kind === "unverified_claim" && e.conversation === s.key && e.evidence).map((e) => e.evidence!);
+      replies.push(...collectBehaviourReplies(readJsonl<any>(s.file).slice(-80), s.key, sinceMs, withheld));
     }
     if (!shadow.length && !replies.length) return "";
+    const pending = this.psyche.queuedProposals().filter((q) => q.status === "pending").map((q) => q.text);
     const reply = await this.brain.oneShot(
-      individuationPrompt(this.psyche.read("self.md"), this.psyche.read("integrated.md"), shadow, decisions, replies.slice(-30).join("\n"), this.psyche.procedures().filter((p) => p.status === "applied").map((p) => p.text)),
+      individuationPrompt(
+        this.psyche.read("self.md"),
+        this.psyche.read("integrated.md"),
+        shadow,
+        decisions,
+        replies.slice(-30).join("\n"),
+        this.psyche.procedures().filter((p) => p.status === "applied").map((p) => p.text),
+        this.psyche.read("persona.md"),
+        pending,
+      ),
       { system: "You are Carl reflecting on your own conduct. Be exact and unsparing; cite evidence; never invent incidents." },
     );
     const parts = parseIndividuation(reply);
@@ -438,13 +442,24 @@ export class Gateway {
     return [`Self vs. behaviour since ${since?.slice(0, 10) ?? "yesterday"} (${shadow.length} shadow entries, ${replies.length} replies).`, contradictions && `**Contradictions**\n${contradictions}`, actions].filter(Boolean).join("\n\n");
   }
 
-  /** `/reflect revert <id>`, `/reflect pending`, or no argument: run the pass. */
+  /** `/reflect revert|approve|decline <id>`, `/reflect pending`, or no argument: run the pass. */
   async reflectCommand(args: string): Promise<string> {
-    const [verb, id] = args.trim().split(/\s+/);
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const [verb, id, ...rest] = parts;
     if (verb === "revert") {
       if (!id) return "Give the procedure id: /reflect revert <id>";
       const r = this.psyche.revertProcedure(id);
       return r ? `Reverted ${r.id}; it leaves the prompt for new turns and will not be adopted again automatically: ${r.text}` : `No applied procedure ${id}.`;
+    }
+    if (verb === "approve") {
+      if (!id) return "Give the proposal id: /reflect approve <id>";
+      const r = this.psyche.approveProposal(id);
+      return r ? `Approved ${r.proposal.id} as standing procedure ${r.procedure.id}: ${r.procedure.text}` : `No pending proposal ${id}.`;
+    }
+    if (verb === "decline") {
+      if (!id) return "Give the proposal id: /reflect decline <id> [reason]";
+      const r = this.psyche.declineProposal(id, rest.join(" ") || undefined);
+      return r ? `Declined ${r.id}; it will not be queued again automatically: ${r.text}` : `No pending proposal ${id}.`;
     }
     if (verb === "pending") {
       const q = this.psyche.queuedProposals().filter((p) => p.status === "pending");
@@ -457,7 +472,7 @@ export class Gateway {
   private registerCommands(tg: TelegramChannel): void {
     tg.commands.set("schedules", { help: "List schedules", run: async () => "```\n" + this.scheduler.describe() + "\n```" });
     tg.commands.set("reflect", {
-      help: "Run the individuation pass now; /reflect pending lists procedures; /reflect revert <id> undoes one",
+      help: "Run the individuation pass; /reflect pending, approve <id>, decline <id>, or revert <id>",
       run: async (args) => this.reflectCommand(args ?? ""),
     });
     tg.commands.set("shadow", {
@@ -476,6 +491,73 @@ export function entryTime(entry: any): number {
   if (typeof m === "number") return m;
   const t = Date.parse(entry?.timestamp ?? "");
   return Number.isFinite(t) ? t : 0;
+}
+
+function userMessageText(m: any): string {
+  if (!m) return "";
+  if (typeof m.content === "string") return m.content;
+  if (Array.isArray(m.content)) {
+    return m.content.filter((c: any) => c?.type === "text" && typeof c.text === "string").map((c: any) => c.text).join(" ");
+  }
+  return "";
+}
+
+function isToolUseMessage(m: any): boolean {
+  if (!m) return false;
+  if (m.stopReason === "toolUse") return true;
+  return Array.isArray(m.content) && m.content.some((c: any) => c?.type === "toolCall");
+}
+
+function isCarlCheckEntry(entry: any): boolean {
+  return entry?.type === "message" && entry.message?.role === "user" && userMessageText(entry.message).trimStart().startsWith(CARL_CHECK);
+}
+
+/**
+ * Extract only delivered assistant replies since `sinceMs`, paired with the triggering user prompt when present.
+ * Skips intermediate tool-call narration (`toolUse`), drafts intercepted before delivery by a `[Carl check]` retry,
+ * and replies withheld by the send-time check (already recorded in the shadow ledger).
+ */
+export function collectBehaviourReplies(entries: any[], key: string, sinceMs: number, withheldEvidence: string[] = []): string[] {
+  const out: string[] = [];
+  const withheldNorm = withheldEvidence.map((w) => w.replace(/\s+/g, " ").trim().slice(0, 120)).filter(Boolean);
+  let lastUser: string | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry?.type !== "message") continue;
+    const role = entry.message?.role;
+    if (role === "user") {
+      if (!isCarlCheckEntry(entry)) {
+        const u = userMessageText(entry.message).replace(/\s+/g, " ").trim();
+        if (u) lastUser = u;
+      }
+      continue;
+    }
+    if (role !== "assistant") continue;
+    if (isToolUseMessage(entry.message)) continue;
+    if (entry.message?.stopReason === "error" || entry.message?.stopReason === "aborted") { lastUser = undefined; continue; }
+    // Look ahead to the next message entry: if Carl's own reply check intervened, this draft was never sent.
+    let intercepted = false;
+    for (let j = i + 1; j < entries.length; j++) {
+      if (entries[j]?.type !== "message") continue;
+      intercepted = isCarlCheckEntry(entries[j]);
+      break;
+    }
+    if (intercepted) continue;
+    const at = entryTime(entry);
+    if (at <= sinceMs) { lastUser = undefined; continue; }
+    const t = assistantText(entry.message).replace(/\s+/g, " ").trim();
+    if (!t) { lastUser = undefined; continue; }
+    // A reply that still failed the reply check was withheld and replaced with the neutral fallback; shadow already holds it.
+    if (withheldNorm.some((w) => t.startsWith(w) || w.startsWith(t.slice(0, 120)))) { lastUser = undefined; continue; }
+    if (lastUser) {
+      const ts = new Date(at).toISOString().slice(0, 16).replace("T", " ") + "Z";
+      out.push(`- [${key} ${ts}] to: "${lastUser.slice(0, 160)}" -> ${t.slice(0, 350)}`);
+    } else {
+      out.push(`- [${key}] ${t.slice(0, 400)}`);
+    }
+    lastUser = undefined;
+  }
+  return out;
 }
 
 function isCarl(pid: number): boolean {
