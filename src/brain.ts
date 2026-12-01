@@ -34,6 +34,7 @@ import { resolveClaude } from "./providers/claude-code.ts";
 import { isProviderAccessFailure } from "./provider-failure.ts";
 import { cooldownMs, isExhaustion, nameLocalCause } from "./router.ts";
 import { claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
+import { agyProviderConfig, closeAgySessions, PROVIDER as AGY_PROVIDER, resolveAgy } from "./providers/agy.ts";
 import { createRouter } from "./router.ts";
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
@@ -165,10 +166,11 @@ export class Brain extends EventEmitter {
   sessionModelRef(): string {
     return this.routerReady ? "carl/auto" : this.effectivePrimary();
   }
-  /** Whether a model can be called at all: its provider has a login. Claude Code's login lives in the CLI. */
+  /** Whether a model can be called at all: its provider has a login. Claude Code and agy logins live in their CLIs. */
   private usableModel(ref: string): boolean {
     const provider = this.model(ref).provider;
-    if (provider === CLAUDE_PROVIDER) return this.cfg.claude.enabled && !!resolveClaude(this.cfg.claude.command, process.env);
+    if (provider === CLAUDE_PROVIDER) return this.cfg.claude.enabled && !!(this.claudeBin ?? resolveClaude(this.cfg.claude.command, process.env));
+    if (provider === AGY_PROVIDER) return this.cfg.agy.enabled && !!(this.agyBin ?? resolveAgy(this.cfg.agy.command, process.env));
     return this.runtime.hasConfiguredAuth(provider);
   }
   /** Which chain link a failed message came from. A provider that reports another id in its message (a proxy, a
@@ -230,6 +232,7 @@ export class Brain extends EventEmitter {
     add(this.cfg.agentDir);
     add(dirname(dirname(realOf(process.execPath)))); // the Node install running Carl
     if (this.claudeBin) add(dirname(dirname(realOf(this.claudeBin))));
+    if (this.agyBin) add(dirname(dirname(realOf(this.agyBin))));
     const uc = findUltraCompress();
     if (uc) add(realOf(uc));
     for (const p of this.cfg.extensions) {
@@ -329,6 +332,7 @@ export class Brain extends EventEmitter {
   /** Seatbelt profile for shell commands (macOS); undefined where the kernel sandbox is unavailable. */
   private sandboxProfile?: string;
   private claudeBin?: string;
+  private agyBin?: string;
   private trusted: Record<string, string> = {};
   /** Programs the gateway resolved from the operator's PATH at init (for the post primitive's session-command check). */
   get resolvedPrograms(): Record<string, string> { return this.trusted; }
@@ -359,6 +363,7 @@ export class Brain extends EventEmitter {
     // the agent plants later in a user-writable folder (~/.local/bin, Homebrew) is never picked up.
     const opEnv = { ...process.env, PATH: operatorPath() };
     this.claudeBin = this.cfg.claude.enabled ? resolveClaude(this.cfg.claude.command, opEnv) : undefined;
+    this.agyBin = this.cfg.agy.enabled ? resolveAgy(this.cfg.agy.command, opEnv) : undefined;
     const uc = findUltraCompress(opEnv);
     if (uc) process.env.ULTRACOMPRESS_BIN = uc; // the UltraCompress adapter's first candidate: no second lookup
     process.env.ULTRACOMPRESS_STATE_ROOT = join(this.cfg.home, "state", "ultracompress");
@@ -366,7 +371,7 @@ export class Brain extends EventEmitter {
     mkdirSync(process.env.ULTRACOMPRESS_SESSION_ROOT, { recursive: true, mode: 0o700 });
     const ut = this.cfg.ultraterm?.controlBin;
     this.trusted = adoptTrustedPath(join(this.stateDir, "bin"),
-      { node: process.execPath, claude: this.claudeBin, ultracompress: uc, tmux: undefined, git: undefined, ...sessionPrograms(this.cfg.post.accounts) }, ut ? [dirname(ut)] : []);
+      { node: process.execPath, claude: this.claudeBin, agy: this.agyBin, ultracompress: uc, tmux: undefined, git: undefined, ...sessionPrograms(this.cfg.post.accounts) }, ut ? [dirname(ut)] : []);
     const leaked = Object.keys(process.env).filter((n) => secretEnvNames(this.cfg).includes(n) || CREDENTIAL_NAME.test(n));
     if (leaked.length) this.log.warn("credentials are in Carl's process environment; on macOS any program of this user can read another's startup environment, so keep them in files (CARL_HOME/.env) instead", { names: leaked.join(",") });
     this.sandboxProfile = installProfile(this.cfg, { controlPlane: this.controlPlane(), pinned: this.pinnedPaths(), apiPorts: this.cfg.api.enabled ? [this.cfg.api.port] : [] }, join(this.stateDir, "sandbox.sb"));
@@ -412,6 +417,19 @@ export class Brain extends EventEmitter {
         log: (level, msg, data) => this.log[level](msg, data),
       }) as any);
     }
+    if (this.cfg.agy.enabled) {
+      const configuredAgy = [this.cfg.model, ...this.cfg.fallbackModels, this.cfg.sideModel]
+        .filter((r): r is string => typeof r === "string" && r.startsWith(`${AGY_PROVIDER}/`));
+      if (this.agyBin || configuredAgy.length) {
+        this.runtime.registerProvider(AGY_PROVIDER, agyProviderConfig({
+          command: this.agyBin ?? this.cfg.agy.command,
+          workdir: join(this.cfg.home, "state", "agy-cwd"),
+          stateDir: join(this.cfg.home, "state"),
+          configuredModelIds: configuredAgy,
+          log: (level, msg, data) => this.log[level](msg, data),
+        }) as any);
+      }
+    }
     if (!this.cfg.model) throw new ConfigError(MODEL_REQUIRED); // Carl ships no model choice: the operator names one
     // An unknown primary is named and skipped when a configured fallback resolves: a stale or missing registry entry
     // must not keep the gateway down (exit 78) while the fallbacks could answer. Only when nothing resolves does it stop.
@@ -427,6 +445,8 @@ export class Brain extends EventEmitter {
         if (!this.usableModel(f)) {
           if (f.startsWith(`${CLAUDE_PROVIDER}/`)) {
             this.log.warn("fallback model unavailable (Claude Code CLI disabled or missing); it will be skipped until available", { model: f });
+          } else if (f.startsWith(`${AGY_PROVIDER}/`)) {
+            this.log.warn("fallback model unavailable (Antigravity CLI disabled or missing); it will be skipped until available", { model: f });
           } else {
             this.log.warn("fallback model has no credentials; it will be skipped until signed in", { model: f, agentDir: this.cfg.agentDir });
           }
@@ -1102,6 +1122,7 @@ export class Brain extends EventEmitter {
     if (this.sweeper) clearInterval(this.sweeper);
     if (this.storageSweeper) clearInterval(this.storageSweeper);
     closeSpares(); // turns finishing below must not pre-start processes nobody will use
+    await closeAgySessions();
     const running = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);
     if (running.length) {
       this.log.info("waiting for running turns before exit", { count: running.length });

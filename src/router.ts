@@ -9,7 +9,7 @@
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 
 // Status-anchored 402/429 avoids matching bare numbers inside ordinary errors ("processed 429 rows").
-const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|rate.?limit|usage limit|session limit|weekly limit|limit reached|hit your limit|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i;
+const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|resource_exhausted|rate.?limit|usage limit|session limit|weekly limit|limit reached|hit your limit|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i;
 // 5xx only when the message names a status: "HTTP 503", "status 502", "code 500", "5xx". A bare number in a reset
 // hint ("resets in 500 seconds") is not an outage.
 const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|service unavailable|gateway time-?out|internal server error|overloaded/i;

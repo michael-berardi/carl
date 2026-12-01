@@ -134,6 +134,8 @@ export interface CarlConfig {
   learning: "carl" | "ultraterm";
   /** Claude route through the official Claude Code CLI: binary and login config dirs (first preferred). */
   claude: { enabled: boolean; command?: string; configDirs: string[] };
+  /** Antigravity route through the official `agy` CLI (`agy acp --process-per-session`): binary override and toggle. */
+  agy: { enabled: boolean; command?: string };
   /** Inbound webhooks by name (POST /v1/hooks/<name>). */
   hooks: Record<string, { prompt: string; deliver: string; secretEnv?: string }>;
   /** The asks module (src/asks.ts): put questions to people in a chat and hand their answers on. Off by default. */
@@ -308,6 +310,10 @@ export function loadConfig(home = carlHome()): CarlConfig {
       enabled: raw.claude?.enabled === undefined ? true : bool(raw.claude.enabled, "claude.enabled"),
       command: raw.claude?.command ? abs(str(raw.claude.command, "claude", "claude.command"), home) : undefined,
       configDirs: strList(raw.claude?.configDirs, "claude.configDirs").map((p) => abs(p, home)),
+    },
+    agy: {
+      enabled: raw.agy?.enabled === undefined ? true : bool(raw.agy.enabled, "agy.enabled"),
+      command: raw.agy?.command ? abs(str(raw.agy.command, "agy", "agy.command"), home) : undefined,
     },
   };
   if (cfg.api.port > 65535) throw new ConfigError("api.port must be <= 65535");

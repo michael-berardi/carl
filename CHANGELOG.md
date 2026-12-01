@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.21.0 (2026-12-01)
+
+- **Native Antigravity (`agy`) provider (`src/providers/agy.ts`).** Carl can now route primary or fallback turns through the official `agy` CLI (`agy acp --process-per-session --disable-telemetry`) using the operator's own login, with zero hardcoded model IDs. Models are discovered from `agy models` (with a private `0600` cache, 10-minute positive TTL, and exponential backoff on failures/throttles so it never probe-storms) and merged with any `agy/<id>` explicitly named in `carl.json`.
+- **Sandboxed tool boundary preserved.** Every `agy` turn runs with `clientCapabilities: {}`, `STEAK_PI_ACP_HOST=1` (suppressing nested plugin MCP/hooks), and a per-session loopback HTTP MCP bridge (`127.0.0.1:0`, constant-time 256-bit Bearer token) exposing only Carl's declared Pi tools; all native `agy` and external MCP permission requests are rejected unconditionally so Carl's Seatbelt sandbox and approval guards remain the sole execution path.
+- **Fallback chain integration.** `router.ts` recognizes `RESOURCE_EXHAUSTED` alongside quota/rate-limit errors so Carl falls cleanly onto `agy/*` when Claude is exhausted and moves cleanly to the next configured fallback if `agy` hits a quota limit.
+
 ## 0.20.1 (2026-11-30)
 
 - Point UltraVox settings path at `com.paretocybernetics.ultravox`.
