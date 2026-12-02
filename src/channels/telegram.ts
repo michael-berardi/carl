@@ -16,7 +16,7 @@ import { recordDeliveries } from "../message-log.ts";
 import { GroupArchive } from "../group-archive.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import { chunkMarkdown, escapeHtml, htmlToPlain, markdownToTelegramHtml, visibleControls } from "./format.ts";
-import { safeSliceHead, safeSliceTail, safeSplitIndex } from "../reply-text.ts";
+import { couldBeSilentReply, isSilentReply, safeSliceHead, safeSliceTail, safeSplitIndex } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { type InlineButton, TelegramApi, TelegramError, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
 
@@ -431,6 +431,11 @@ export class TelegramChannel {
     if (result.aborted && this.abort.signal.aborted) return; // shutting down: the restart notice covers it
     if (result.steered) {
       await this.api.call("setMessageReaction", { chat_id: chatId, message_id: m.message_id, reaction: [{ type: "emoji", emoji: "👀" }] }, { retries: 0 }).catch(() => {});
+      return;
+    }
+    if (result.ok && !result.aborted && isSilentReply(result.text)) {
+      await draft.discard();
+      this.log.info("reply suppressed (silent)", { chatId, key });
       return;
     }
     let final = result.text;
@@ -1000,6 +1005,7 @@ class Draft {
   private async flush(): Promise<void> {
     if (this.unknownError) throw this.unknownError;
     if (this.finished) return;
+    if (!this.toolLine && couldBeSilentReply(this.pending)) return;
     const text = this.render();
     if (!text.trim() || text === this.shown) return;
     this.lastEdit = Date.now();
@@ -1013,6 +1019,18 @@ class Draft {
       });
     }
     this.shown = text;
+  }
+
+  /** End without sending a reply; if a streaming draft was already posted (e.g. a tool line), delete it cleanly. */
+  async discard(): Promise<void> {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    await this.chain.catch(() => {});
+    this.finished = true;
+    if (this.messageId !== undefined) {
+      await this.api.deleteMessage(this.chatId, this.messageId).catch(() => {});
+      this.messageId = undefined;
+    }
   }
 
   async finish(markdown: string): Promise<void> {

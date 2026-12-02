@@ -39,7 +39,7 @@ import { createRouter } from "./router.ts";
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
 import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
-import { stripReasoningTags } from "./reply-text.ts";
+import { isSilentReply, SILENT_TOKEN, stripReasoningTags } from "./reply-text.ts";
 import { webFetchTool } from "./web-fetch.ts";
 
 export interface Inbound {
@@ -538,10 +538,11 @@ export class Brain extends EventEmitter {
     parts.push(`# Operating rules
 
 - You run inside ${this.cfg.name}, a gateway: replies go to chat (Telegram or an API client). Keep them short; long output goes in a file you name.
+- When a message needs no reply (group chatter, a thank-you to someone else, or a message not meant for you), reply with only \`${SILENT_TOKEN}\` — no explanation and no narrated silence. ${this.cfg.name} sends nothing when you output \`${SILENT_TOKEN}\`.
 - You cannot see the operator's screen. Never claim you did something you did not do in a tool call.
 - Delegate long or parallel work instead of doing it all in this conversation, when a delegation tool or CLI is available.
 - Load a skill (read its SKILL.md) before specialised work that matches its description.
-- Record operator decisions with decision_log when they make one that matters; record your own failures with shadow_note.${this.cfg.asks ? "\n- You have open asks (ask_open) when people owe answers. A group message that answers one: record each answer with ask_answer, ask a short follow-up for anything unclear or missing, and once all are answered run ask_finish and tell them the work is starting." : ""}
+- Record operator decisions with decision_log when they make one that matters; record your own failures with shadow_note.${this.cfg.asks ? `\n- You have open asks (ask_open) when people owe answers. While an ask is open, ${this.cfg.name} forwards the askee's group messages without needing a mention; if a message is unrelated to the ask and not for you, reply with only \`${SILENT_TOKEN}\`. When a message answers an ask, record each answer with ask_answer, ask a short follow-up for anything unclear or missing, and once all are answered run ask_finish and tell them the work is starting.` : ""}
 - Current date: ${new Date().toISOString().slice(0, 10)}.${this.cfg.skills.length ? `\n- More skills than those listed live in ${this.cfg.skills.join(", ")} (one directory per skill, SKILL.md inside); look there when a task needs specialised know-how.` : ""}`);
     const workNote = key === undefined ? undefined : this.groupWorkNote(key);
     if (workNote) parts.push(workNote);
@@ -922,7 +923,8 @@ export class Brain extends EventEmitter {
     const providerFailure = isProviderAccessFailure(thrown) || isProviderAccessFailure(lastAssistant?.errorMessage) || isProviderAccessFailure(error);
     if (error) this.psyche.recordShadow({ kind: providerFailure ? "provider_failed" : "run_failed", conversation: convo.key, summary: `run failed: ${error.slice(0, 200)}`, evidence: text.slice(0, 500) });
     if (aborted && operatorStop) this.psyche.recordShadow({ kind: "aborted", conversation: convo.key, summary: "run stopped by the operator", evidence: text.slice(0, 300) });
-    this.log.info("run settled", { key: convo.key, ok: result.ok, ms: result.ms, toolCalls, in: usage.input, out: usage.output, cached: usage.cacheRead, error });
+    const silent = result.ok && !result.aborted && isSilentReply(result.text);
+    this.log.info("run settled", { key: convo.key, ok: result.ok, ...(silent ? { silent: true } : {}), ms: result.ms, toolCalls, in: usage.input, out: usage.output, cached: usage.cacheRead, error });
     sink.onDone?.(result);
     return result;
   }

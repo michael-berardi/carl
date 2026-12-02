@@ -11,6 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join } from "node:path";
 import type { CarlConfig } from "./config.ts";
 import { readableScope } from "./group-archive.ts";
+import { isSilentReply } from "./reply-text.ts";
 
 export interface WorkRequest {
   chat: number;
@@ -303,6 +304,7 @@ export function workStatusCheck(cfg: CarlConfig): ((key: string, reply: string, 
   if (!cfg.work || !cfg.telegram.groups.some((g) => g.work)) return undefined;
   return (key, reply, tools) => {
     if (!isWorkGroup(cfg, key)) return undefined;
+    if (isSilentReply(reply)) return undefined;
     if (INTERNAL_FAILURE.test(reply) || NAMED_FOLLOW_UP.test(reply)) return `[Carl check, not from the group] Rewrite the reply without internal errors or promises on another person's behalf. Do not take any new action. For an unconfirmed request, say only: ${WORK_REQUEST_NOTED}`;
     if (!STATUS_CLAIM.test(reply) || JOB_ID.test(reply) || tools.some((t) => t.startsWith("work_"))) return undefined;
     return `${CARL_CHECK} Your reply states the status of work (queued, held, stopped or similar) without checking a record in this turn. If it is about a job: call work_status (or work_stop when asked to stop), then reply again with the verified result (follow your Persona on whether to show job IDs, and never list unrelated jobs; call any status you could not confirm "not confirmed"). If it is not about a job's status, rephrase without work-status words.`;

@@ -4,6 +4,9 @@ import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync }
 import { join } from "node:path";
 import { nextRun, parseSchedule } from "./cron.ts";
 import type { Log } from "./log.ts";
+import { isSilentReply } from "./reply-text.ts";
+
+export { isSilentReply };
 
 export interface Job {
   id: string;
@@ -444,11 +447,6 @@ export class Scheduler {
       });
     }
   }
-}
-
-/** A reply that only says "nothing to report". Exported for the gateway and tests. */
-export function isSilentReply(text: string): boolean {
-  return /^\s*(?:\[\s*SILENT\s*\]|NO_REPLY|HEARTBEAT_OK)[\s.!]*$/i.test(text ?? "");
 }
 
 export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }): Promise<string> {

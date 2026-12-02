@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { IncomingMessage } from "node:http";
 import { secret } from "./config.ts";
 import type { Gateway } from "./gateway.ts";
+import { isSilentReply } from "./reply-text.ts";
 import { json, type ApiServer } from "./server.ts";
 
 export interface HookConfig {
@@ -103,7 +104,9 @@ export function mountHooks(api: ApiServer, gw: Gateway, hooks: Record<string, Ho
         // Stopped by a shutdown: left as running, so the next start reports it instead of it failing quietly.
         if (result.aborted) return;
         const out = result.ok ? result.text : `Hook ${name} failed: ${result.error ?? "stopped"}`;
-        if (hook.deliver !== "none" && out.trim()) await gw.send(hook.deliver, `**${name}**\n\n${out}`);
+        const silent = result.ok && isSilentReply(result.text);
+        if (silent) gw.log.info("hook finished silently", { hook: name, id });
+        if (!silent && hook.deliver !== "none" && out.trim()) await gw.send(hook.deliver, `**${name}**\n\n${out}`);
         journal.mark(id, result.ok ? "done" : "failed", result.ok ? undefined : result.error ?? "stopped");
       } catch (e) {
         journal.mark(id, "failed", (e as Error).message);

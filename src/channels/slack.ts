@@ -7,7 +7,7 @@ import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { safeSliceTail } from "../reply-text.ts";
+import { couldBeSilentReply, isSilentReply, safeSliceTail } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { downloadCapped, MAX_FILE_BYTES, saveMedia } from "./attachment.ts";
 import { isAudio, type Ultravox, voiceNote } from "../ultravox.ts";
@@ -210,6 +210,7 @@ export class SlackChannel {
     let timer: NodeJS.Timeout | undefined;
     let draftChain: Promise<void> = Promise.resolve();
     const flush = async (t: string) => {
+      if (couldBeSilentReply(t)) return;
       const body = t.length > 3_500 ? "…" + safeSliceTail(t, 3_500) : t;
       if (!body.trim() || body === shown) return;
       shown = body;
@@ -228,6 +229,11 @@ export class SlackChannel {
     if (timer) clearTimeout(timer);
     await draftChain;
     if (result.steered) return void (await this.api("reactions.add", { channel: ev.channel, timestamp: ev.ts, name: "eyes" }).catch(() => {}));
+    if (result.ok && !result.aborted && isSilentReply(result.text)) {
+      if (draftTs) await this.api("chat.delete", { channel: ev.channel, ts: draftTs }).catch(() => {});
+      this.log.info("reply suppressed (silent)", { channel: ev.channel, key });
+      return;
+    }
     const final = result.aborted ? `${result.text ? result.text + "\n\n" : ""}_(stopped)_` : !result.ok ? `${result.text ? result.text + "\n\n" : ""}Run failed: ${result.error}` : result.text || "Done.";
     const chunks = splitChunks(toMrkdwn(final));
     if (draftTs) {

@@ -6,7 +6,7 @@ import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { safeSliceTail } from "../reply-text.ts";
+import { couldBeSilentReply, isSilentReply, safeSliceTail } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { downloadCapped, MAX_FILE_BYTES, saveMedia } from "./attachment.ts";
 import { isAudio, type Ultravox, voiceNote } from "../ultravox.ts";
@@ -196,6 +196,7 @@ export class DiscordChannel {
     let timer: NodeJS.Timeout | undefined;
     let draftChain: Promise<void> = Promise.resolve();
     const flush = async () => {
+      if (couldBeSilentReply(latest)) return;
       const body = latest.length > LIMIT ? "…" + safeSliceTail(latest, LIMIT) : latest;
       if (!body.trim() || body === shown) return;
       shown = body;
@@ -213,6 +214,11 @@ export class DiscordChannel {
     if (timer) clearTimeout(timer);
     await draftChain;
     if (result.steered) return void (await this.rest("PUT", `/channels/${d.channel_id}/messages/${d.id}/reactions/${encodeURIComponent("👀")}/@me`).catch(() => {}));
+    if (result.ok && !result.aborted && isSilentReply(result.text)) {
+      if (draft) await this.rest("DELETE", `/channels/${d.channel_id}/messages/${draft}`).catch(() => {});
+      this.log.info("reply suppressed (silent)", { channel: d.channel_id, key });
+      return;
+    }
     const final = result.aborted ? `${result.text ? result.text + "\n\n" : ""}*(stopped)*` : !result.ok ? `${result.text ? result.text + "\n\n" : ""}Run failed: ${result.error}` : result.text || "Done.";
     const chunks = splitDiscord(final);
     if (draft) {

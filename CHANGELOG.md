@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.24.1 (2026-12-02)
+
+- **Silent turns across every channel and webhook (`src/reply-text.ts`, `src/brain.ts`, `src/channels/telegram.ts`, `src/channels/discord.ts`, `src/channels/slack.ts`, `src/hooks.ts`, `src/scheduler.ts`, `src/work.ts`, `src/gateway.ts`).** Previously only scheduled runs recognized silence markers, so when a model chose not to reply to a group message (for example banter or a thank-you directed to someone else while an open ask forwarded the askee's messages) it had no protocol to stay quiet and could post narrated silence such as `(No reply — nothing to add.)` into chat. Carl's operating rules now instruct the agent to output only `NO_REPLY` when a message needs no reply; Telegram, Slack, Discord, webhooks and schedules share one `isSilentReply` detector that suppresses `NO_REPLY`, `[SILENT]`, `HEARTBEAT_OK` and single parenthesized/bracketed no-reply stage directions without swallowing ordinary prose ("No reply from the client yet.") or markers followed by real content. Streaming drafts hold silence prefixes (`couldBeSilentReply`) and delete any earlier tool-line draft if the turn ends silently; `workStatusCheck` and individuation's `collectBehaviourReplies` skip unsent silent turns.
+
 ## 0.24.0 (2026-12-01)
 
 - **Upgraded Pi SDK to `1.7.0` (`package.json`).** Updates `@earendil-works/pi-coding-agent` (and its `pi-ai`, `pi-mcp`, `pi-codemode`, `pi-agent-core` graph) from `1.5.0` to `1.7.0` and removes the obsolete `undici@8.12.2` override (now deduped cleanly at `undici@8.12.4`). Brings upstream fixes for model catalogs and reasoning replay, Codex thinking-level handling, OpenRouter/Anthropic request stability, quadratic `fetchModels` stalls, MCP stdio large-message copying and POSIX subprocess cleanup, Streamable HTTP SSE blocking, and automatic image downgrade when switching to non-vision models.

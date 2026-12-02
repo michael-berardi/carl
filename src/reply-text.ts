@@ -1,9 +1,106 @@
 /**
- * Reasoning-tag fragments that a model sometimes leaks into its visible reply, such as a stray
- * `</think:6124c78e>` after the answer. They are removed before any reply text is delivered.
- * Text inside fenced code blocks and inline code spans is left alone, so a reply that quotes the
- * tag literally still reads correctly. Provider-neutral: this knows only the tag shapes.
+ * Reply text helpers:
+ * - Strip reasoning-tag fragments that a model sometimes leaks into its visible reply (`</think:6124c78e>`).
+ *   Text inside fenced code blocks and inline code spans is left alone.
+ * - Detect explicit silence markers (`NO_REPLY`, `[SILENT]`, `HEARTBEAT_OK`) and parenthesized/bracketed
+ *   no-reply stage directions (`(No reply — ...)`) so channels, schedules and webhooks deliver nothing.
+ * - UTF-16 surrogate-safe slicing and splitting.
+ * Provider-neutral: this knows only the tag and silence shapes.
  */
+
+/** Canonical silence token: when a model outputs only this, Carl delivers nothing to chat. */
+export const SILENT_TOKEN = "NO_REPLY";
+
+const MACHINE_SILENT_TOKENS = ["NO_REPLY", "HEARTBEAT_OK"] as const;
+const WRAPPED_SILENT_HEADS = [
+  "NO_REPLY",
+  "NO REPLY",
+  "NO-REPLY",
+  "NO RESPONSE",
+  "NO RESPONSE NEEDED",
+  "SILENT",
+  "SILENCE",
+  "HEARTBEAT_OK",
+] as const;
+const WRAPPED_SILENT_RE = /^(?:NO[_\s-]?REPLY|NO\s+RESPONSE(?:\s+NEEDED)?|SILENT|SILENCE|HEARTBEAT_OK)(?:$|[\s.,;:—–-][\s\S]*$)/i;
+
+/** Strip matching outer inline-code/emphasis markers and trailing whitespace/punctuation. */
+function unwrapSilentDecorators(raw: string): string {
+  let s = raw.trim().replace(/[\s.!]+$/u, "").trim();
+  for (let i = 0; i < 4; i++) {
+    const prev = s;
+    for (const mark of ["**", "__", "`", "*", "_"]) {
+      if (s.length > mark.length * 2 && s.startsWith(mark) && s.endsWith(mark)) {
+        s = s.slice(mark.length, -mark.length).trim().replace(/[\s.!]+$/u, "").trim();
+        break;
+      }
+    }
+    if (s === prev) break;
+  }
+  return s;
+}
+
+/** If `s` is one balanced `(...)` or `[...]` spanning the entire string, return its trimmed inner text. */
+function unwrapSingleBracket(s: string): string | undefined {
+  const open = s[0];
+  const close = open === "(" ? ")" : open === "[" ? "]" : undefined;
+  if (!close || !s.endsWith(close)) return undefined;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === open) depth++;
+    else if (s[i] === close) {
+      depth--;
+      if (depth === 0) return i === s.length - 1 ? s.slice(1, -1).trim() : undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * True when a reply means "stay silent — deliver nothing to chat".
+ * Matches exact machine markers (`NO_REPLY`, `[SILENT]`, `HEARTBEAT_OK`, optionally wrapped in code/emphasis or
+ * trailing punctuation) and single parenthesized/bracketed stage-direction asides (`(No reply — nothing to add.)`,
+ * `[No reply: banter]`). Never matches empty text, unbracketed prose ("No reply from the client yet."), or a marker
+ * followed by real content ("[SILENT] except J-2 failed", "(No reply) Wait: check this").
+ */
+export function isSilentReply(text: string): boolean {
+  const core = unwrapSilentDecorators(text ?? "");
+  if (!core) return false;
+  if ((MACHINE_SILENT_TOKENS as readonly string[]).includes(core.toUpperCase())) return true;
+  const inner = unwrapSingleBracket(core);
+  return inner !== undefined && WRAPPED_SILENT_RE.test(inner);
+}
+
+/**
+ * True while a streaming draft is already a silent reply or still a valid prefix of one, so live drafts in
+ * Telegram, Slack and Discord never flash `NO_REPLY`, `[SILENT]` or `(No reply — ...)` mid-stream.
+ */
+export function couldBeSilentReply(text: string): boolean {
+  if (!text || !text.trim()) return false;
+  if (isSilentReply(text)) return true;
+  const s = text.trimStart().replace(/^(?:\*\*|__|`|\*|_)/, "").trimStart();
+  if (!s) return true;
+  const upper = s.toUpperCase();
+  if (MACHINE_SILENT_TOKENS.some((tok) => tok.startsWith(upper))) return true;
+  const open = s[0];
+  const close = open === "(" ? ")" : open === "[" ? "]" : undefined;
+  if (!close) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === open) depth++;
+    else if (s[i] === close) {
+      depth--;
+      if (depth === 0) {
+        const rest = s.slice(i + 1).trim();
+        return rest === "" || /^[.!`*_]+$/.test(rest) ? WRAPPED_SILENT_RE.test(s.slice(1, i).trim()) : false;
+      }
+    }
+  }
+  const inner = s.slice(1).trimStart();
+  if (!inner) return true;
+  const innerUpper = inner.toUpperCase();
+  return WRAPPED_SILENT_HEADS.some((h) => h.startsWith(innerUpper)) || WRAPPED_SILENT_RE.test(inner);
+}
 
 // `<think>`, `</think>`, `<think:ID>`, `</think:ID>`, and the same with `thinking`.
 const TAG = /<\/?think(?:ing)?(?::[A-Za-z0-9_-]+)?\s*>/gi;

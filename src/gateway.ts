@@ -12,6 +12,7 @@ import { type CarlConfig, ensureHome, secret } from "./config.ts";
 import { Log } from "./log.ts";
 import { Asks, moduleAskTools } from "./asks.ts";
 import { adoptionReport, individuationPrompt, parseIndividuation, Psyche, readJsonl } from "./psyche.ts";
+import { isSilentReply } from "./reply-text.ts";
 import { type Job, Scheduler } from "./scheduler.ts";
 import { cleanEnv, sandboxArgv } from "./sandbox.ts";
 import { ApiServer, json } from "./server.ts";
@@ -546,7 +547,7 @@ export function collectBehaviourReplies(entries: any[], key: string, sinceMs: nu
     const at = entryTime(entry);
     if (at <= sinceMs) { lastUser = undefined; continue; }
     const t = assistantText(entry.message).replace(/\s+/g, " ").trim();
-    if (!t) { lastUser = undefined; continue; }
+    if (!t || isSilentReply(t)) { lastUser = undefined; continue; }
     // A reply that still failed the reply check was withheld and replaced with the neutral fallback; shadow already holds it.
     if (withheldNorm.some((w) => t.startsWith(w) || w.startsWith(t.slice(0, 120)))) { lastUser = undefined; continue; }
     if (lastUser) {

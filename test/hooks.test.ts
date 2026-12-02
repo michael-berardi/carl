@@ -70,3 +70,25 @@ test("webhook deliveries are journaled before the 202, de-duplicated, and surviv
   assert.deepEqual(second.mounted.journal.pending(), [], "nothing is left pending");
   second.mounted.journal.close();
 });
+
+test("webhook deliveries that answer NO_REPLY or a no-reply aside are marked done without messaging chat", async (t) => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const home = mkdtempSync(join(tmpdir(), "carl-hooks-silent-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const hooks = { gh: { prompt: "Handle {{payload}}", deliver: "home" } };
+  const replies = ["NO_REPLY", "(No reply — routine event, nothing to report.)", "Important alert"];
+  let i = 0;
+  const run = await fakes(home, hooks, async () => ({ ok: true, text: replies[i++], aborted: false }));
+  t.after(() => run.mounted.journal.close());
+
+  await run.post("/v1/hooks/gh", '{"n":1}', { "x-github-delivery": "s-1" });
+  await run.post("/v1/hooks/gh", '{"n":2}', { "x-github-delivery": "s-2" });
+  await run.post("/v1/hooks/gh", '{"n":3}', { "x-github-delivery": "s-3" });
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.equal(run.asked.length, 3);
+  assert.deepEqual(run.sent, ["**gh**\n\nImportant alert"]);
+  assert.deepEqual(run.mounted.journal.pending(), []);
+});
