@@ -38,7 +38,9 @@ export class GroupArchive {
   /** Record a group message. Never throws: a failed write is logged with its cause, the message is still handled. */
   record(m: TgMessage, o: { edited?: boolean; bot?: boolean } = {}): void {
     if (m.chat.type === "private" || m.chat.id >= 0) return;
-    const media = (["photo", "document", "voice", "audio"] as const).filter((k) => (m as any)[k]);
+    const media = (["photo", "document", "voice", "audio"] as const)
+      .filter((k) => (m as any)[k])
+      .map((k) => (k === "document" && m.document?.file_name ? `document: ${m.document.file_name}` : k));
     const name = m.from ? [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || m.from.username || String(m.from.id) : "unknown";
     const row: ArchivedMessage = {
       id: m.message_id,
@@ -48,11 +50,25 @@ export class GroupArchive {
       from: name,
       text: m.text ?? m.caption ?? "",
       ...(m.reply_to_message ? { replyTo: m.reply_to_message.message_id } : {}),
-      ...(media.length ? { media: [...media] } : {}),
+      ...(media.length ? { media } : {}),
       ...(o.edited ? { edited: true } : {}),
       ...(o.bot ? { bot: true } : {}),
     };
     this.append(row);
+  }
+
+  /** True if a message with this id is already archived for the group. */
+  has(chat: number, id: number): boolean {
+    if (!Number.isSafeInteger(chat) || chat >= 0) return false;
+    return this.read(chat).some((r) => r.id === id);
+  }
+
+  /** Record a group message only when its id is not already in the archive. Returns true if recorded. */
+  recordIfMissing(m: TgMessage, o: { edited?: boolean; bot?: boolean } = {}): boolean {
+    if (m.chat.type === "private" || m.chat.id >= 0) return false;
+    if (this.has(m.chat.id, m.message_id)) return false;
+    this.record(m, o);
+    return true;
   }
 
   append(row: ArchivedMessage): void {

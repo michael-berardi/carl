@@ -3,7 +3,8 @@
 // it) is opt-in: telegram.stream must be true. Approval cards and a long answer split by Telegram's size limit are
 // separate messages either way.
 import { approvalSummary } from "../approval-text.ts";
-import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { formatReceivedFileNote } from "../attachments.ts";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -186,7 +187,15 @@ export class TelegramChannel {
           this.offset = u.update_id + 1;
           this.saveOffset(); // before handling: a crash mid-message never replays it
           this.status.lastUpdateAt = new Date().toISOString();
-          if (u.message) { this.archive.record(u.message); this.enqueueMessage(u.message); }
+          if (u.message) {
+            if (u.message.reply_to_message) {
+              const replied = u.message.reply_to_message.chat ? u.message.reply_to_message : { ...u.message.reply_to_message, chat: u.message.chat };
+              const isBot = Boolean(replied.from?.is_bot || (this.botId !== undefined && replied.from?.id === this.botId));
+              this.archive.recordIfMissing(replied, { bot: isBot });
+            }
+            this.archive.record(u.message);
+            this.enqueueMessage(u.message);
+          }
           else if (u.edited_message) this.archive.record(u.edited_message, { edited: true });
           else if (u.callback_query) void this.onCallback(u.callback_query).catch((e) => this.log.error("callback failed", { error: (e as Error).message }));
         }
@@ -378,16 +387,23 @@ export class TelegramChannel {
         }
       }
       if (m.document) {
-        const name = (m.document.file_name ?? "file").replace(/[^\w.-]+/g, "_");
-        const path = this.mediaPath(m, `-${name}`);
-        const data = await this.api.download(m.document.file_id, path);
-        if (m.document.mime_type?.startsWith("image/")) images.push({ type: "image", data: data.toString("base64"), mimeType: m.document.mime_type });
-        else notes.push(`[file received: ${path}]`);
+        await this.receiveDocument(m, m.document, images, notes);
       }
     } catch (e) {
       notes.push(`[attachment could not be fetched: ${(e as Error).message}]`);
     }
-    if (m.reply_to_message?.text) notes.unshift(`[replying to: "${m.reply_to_message.text.slice(0, 400)}"]`);
+    if (m.reply_to_message) {
+      const reply = m.reply_to_message;
+      if (reply.document) {
+        try {
+          const replyTarget = reply.chat ? reply : { ...reply, chat: m.chat };
+          await this.receiveDocument(replyTarget, reply.document, images, notes);
+        } catch (e) {
+          notes.push(`[replied-to attachment could not be fetched: ${(e as Error).message}]`);
+        }
+      }
+      notes.unshift(this.describeReply(reply, m.chat.id));
+    }
     // In a group, every message names its sender and its own id: several people share one conversation, and a
     // work_queue call must be able to cite the message that triggered the turn without a separate history lookup.
     if (m.chat.type !== "private") notes.unshift(`[from ${who.member ?? "the operator"}${m.from?.first_name ? ` (${[m.from.first_name, m.from.last_name].filter(Boolean).join(" ")})` : ""} #${m.message_id}]`);
@@ -767,9 +783,60 @@ export class TelegramChannel {
     await this.api.answerCallbackQuery(q.id, typeof note === "string" ? note.slice(0, 190) : undefined).catch(() => {});
   }
 
+  private async receiveDocument(
+    target: TgMessage,
+    doc: NonNullable<TgMessage["document"]>,
+    images: { type: "image"; data: string; mimeType: string }[],
+    notes: string[],
+  ): Promise<void> {
+    const name = (doc.file_name ?? "file").replace(/[^\w.-]+/g, "_");
+    const path = this.mediaPath(target, `-${name}`);
+    const data = await this.api.download(doc.file_id, path);
+    if (doc.mime_type?.startsWith("image/")) {
+      images.push({ type: "image", data: data.toString("base64"), mimeType: doc.mime_type });
+    } else {
+      notes.push(await formatReceivedFileNote(path, doc.mime_type));
+    }
+  }
+
+  private describeReplySender(reply: TgMessage, chatId: number): string {
+    if (this.botId !== undefined && reply.from?.id === this.botId) return "you (this bot)";
+    const memberName = reply.from ? this.group(chatId)?.members[String(reply.from.id)] : undefined;
+    if (memberName) return memberName;
+    if (reply.from) {
+      const full = [reply.from.first_name, reply.from.last_name].filter(Boolean).join(" ").trim();
+      if (full) return full;
+      if (reply.from.username) return `@${reply.from.username}`;
+      return `user ${reply.from.id}`;
+    }
+    return "unknown";
+  }
+
+  private describeReply(reply: TgMessage, chatId: number): string {
+    const sender = this.describeReplySender(reply, chatId);
+    const media: string[] = [];
+    if (reply.document) {
+      const name = reply.document.file_name || "file";
+      const mime = reply.document.mime_type ? ` (${reply.document.mime_type})` : "";
+      media.push(`document: ${name}${mime}`);
+    }
+    if (reply.photo?.length) media.push("photo");
+    if (reply.voice) media.push("voice");
+    if (reply.audio) {
+      const name = reply.audio.file_name ? `: ${reply.audio.file_name}` : "";
+      const mime = reply.audio.mime_type ? ` (${reply.audio.mime_type})` : "";
+      media.push(`audio${name}${mime}`);
+    }
+    const meta = `[replying to #${reply.message_id} from ${sender}${media.length ? `; ${media.join(", ")}` : ""}]`;
+    const excerpt = (reply.text ?? reply.caption ?? "").slice(0, 400);
+    return excerpt ? `${meta} [replying to: "${excerpt}"]` : meta;
+  }
+
   /** A fresh, unguessable name in the media folder (the agent can write there, so names are never reused). */
   private mediaPath(m: TgMessage, suffix: string): string {
-    return join(this.cfg.home, "media", `${m.chat.id}-${m.message_id}-${randomBytes(4).toString("hex")}${suffix}`);
+    const dir = join(this.cfg.home, "media");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return join(dir, `${m.chat.id}-${m.message_id}-${randomBytes(4).toString("hex")}${suffix}`);
   }
 
   private transcribe(path: string): Promise<string> {
