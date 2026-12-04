@@ -126,8 +126,8 @@ export interface CarlConfig {
   ultravox?: { app?: string; model?: "v2" | "v3"; dictionary?: string };
   /** Idle minutes after which a chat starts a fresh session on its next message (0 = never). */
   idleResetMinutes: number;
-  /** UltraTerm compatibility (the UltraBot slot): home UltraTerm reads, and the control binary (ultraterm.controlBin) and secret files its helpers keep. */
-  ultraterm?: { home: string; controlBin?: string; secretFiles: string[] };
+  /** UltraTerm compatibility (the UltraBot slot): home UltraTerm reads, and the control binary (ultraterm.controlBin), secret files its helpers keep, and optional followUpFlag regex for unattended trusted-MCP follow-up calls. */
+  ultraterm?: { home: string; controlBin?: string; secretFiles: string[]; followUpFlag?: string };
   /** Who turns the shadow into lessons: "carl" (the daily individuation pass and psyche/integrated.md) or "ultraterm"
    *  (UltraTerm Dream and Nightmare read the shadow and decision ledgers; lessons arrive through shared memory).
    *  Default: "ultraterm" when the UltraTerm module is on, else "carl". */
@@ -287,9 +287,7 @@ export function loadConfig(home = carlHome()): CarlConfig {
     stt: raw.stt === undefined ? undefined : strList(raw.stt, "stt").map((p, i) => (i === 0 ? expandHome(p) : p)),
     ultravox: ultravoxOf(raw.ultravox, home),
     idleResetMinutes: int(raw.idleResetMinutes, 0, "idleResetMinutes", 0),
-    ultraterm: raw.ultraterm
-      ? { home: abs(str(raw.ultraterm.home, "~/.hermes", "ultraterm.home"), home), ...(raw.ultraterm.controlBin !== undefined ? { controlBin: abs(str(raw.ultraterm.controlBin, "", "ultraterm.controlBin"), home) } : {}), secretFiles: strList(raw.ultraterm.secretFiles, "ultraterm.secretFiles").map((p: string) => abs(p, home)) }
-      : undefined,
+    ultraterm: ultratermOf(raw.ultraterm, home),
     learning: learningMode(raw.learning, !!raw.ultraterm),
     envFiles: strList(raw.envFiles, "envFiles").map((p) => abs(p, home)),
     shellEnv: strList(raw.shellEnv, "shellEnv"),
@@ -538,6 +536,21 @@ function postOf(v: unknown, home: string): PostConfig {
       commandPattern: raw.browser?.commandPattern === undefined ? "" : str(raw.browser.commandPattern, "", "post.browser.commandPattern"),
     },
     agentWritable: [],
+  };
+}
+
+function ultratermOf(v: unknown, home: string): CarlConfig["ultraterm"] {
+  if (!v) return undefined;
+  const raw = v as Record<string, any>;
+  const followUpFlag = raw.followUpFlag === undefined ? undefined : str(raw.followUpFlag, "", "ultraterm.followUpFlag");
+  if (followUpFlag) {
+    try { new RegExp(followUpFlag); } catch (e) { throw new ConfigError(`ultraterm.followUpFlag is not a valid regular expression: ${(e as Error).message}`); }
+  }
+  return {
+    home: abs(str(raw.home, "~/.hermes", "ultraterm.home"), home),
+    ...(raw.controlBin !== undefined ? { controlBin: abs(str(raw.controlBin, "", "ultraterm.controlBin"), home) } : {}),
+    secretFiles: strList(raw.secretFiles, "ultraterm.secretFiles").map((p: string) => abs(p, home)),
+    ...(followUpFlag ? { followUpFlag } : {}),
   };
 }
 

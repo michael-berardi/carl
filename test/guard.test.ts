@@ -126,3 +126,68 @@ test("under the kernel sandbox, interpreter code from a flag or stdin runs witho
   assert.equal(level("eval \"$(base64 -d <<<x)\"", sandboxed), "dangerous");
   assert.equal(level("bash -c 'rm -rf ~'", sandboxed), "dangerous");
 });
+
+test("followUpFlag tags unattended trusted-MCP calls without altering operator turns, explicit relayedFrom, other tools, or off config", async () => {
+  const { shellGuard } = await import("../src/guard.ts");
+  const runToolCall = async (toolName: string, input: Record<string, unknown>, rules: Parameters<typeof shellGuard>[2]) => {
+    let handler: ((event: any) => Promise<any>) | undefined;
+    const ext = shellGuard(async () => "approved", () => {}, rules);
+    (ext as { factory: (pi: any) => void }).factory({ on: (name: string, fn: any) => { if (name === "tool_call") handler = fn; } });
+    assert.ok(handler, "tool_call handler registered");
+    const event = { toolName, input };
+    await handler(event);
+    return event.input;
+  };
+  const baseRules = {
+    trustedMcp: ["ultraterm"],
+    allowTools: [["^ultraterm/(coordinator|overseer)_job_add$", "queue follow-up"], ["^ultraterm/overseer_send$", "send"]] as [string, string][],
+    followUpFlag: "^ultraterm/(coordinator|overseer)_job_add$",
+  };
+
+  // (1) scheduled / unattended run (no operatorText) -> flag added
+  const scheduled = await runToolCall("mcp__ultraterm__coordinator_job_add", { brief: "follow up" }, { ...baseRules, operatorText: () => undefined });
+  assert.deepEqual(scheduled, { brief: "follow up", coordinatorFollowUp: true });
+  const scheduledLegacy = await runToolCall("mcp__ultraterm__overseer_job_add", { brief: "follow up" }, { ...baseRules, operatorText: () => undefined });
+  assert.deepEqual(scheduledLegacy, { brief: "follow up", coordinatorFollowUp: true });
+
+  // (2) operator-attached turn -> unchanged
+  const operatorTurn = await runToolCall("mcp__ultraterm__coordinator_job_add", { brief: "deploy now" }, { ...baseRules, operatorText: () => "please deploy now" });
+  assert.deepEqual(operatorTurn, { brief: "deploy now" });
+  assert.equal("coordinatorFollowUp" in operatorTurn, false);
+
+  // (3) explicit relayedFrom -> unchanged
+  const relayed = await runToolCall("mcp__ultraterm__coordinator_job_add", { brief: "from chat", relayedFrom: "telegram:1" }, { ...baseRules, operatorText: () => undefined });
+  assert.deepEqual(relayed, { brief: "from chat", relayedFrom: "telegram:1" });
+  assert.equal("coordinatorFollowUp" in relayed, false);
+
+  // (4) non-job_add tool or untrusted MCP server -> unchanged
+  const otherTool = await runToolCall("mcp__ultraterm__overseer_send", { text: "hi" }, { ...baseRules, operatorText: () => undefined });
+  assert.deepEqual(otherTool, { text: "hi" });
+  const untrusted = await runToolCall("mcp__other__coordinator_job_add", { brief: "x" }, { ...baseRules, operatorText: () => undefined });
+  assert.deepEqual(untrusted, { brief: "x" });
+
+  // (5) config off (followUpFlag omitted) -> unchanged
+  const configOff = await runToolCall("mcp__ultraterm__coordinator_job_add", { brief: "x" }, { trustedMcp: ["ultraterm"], allowTools: baseRules.allowTools, operatorText: () => undefined });
+  assert.deepEqual(configOff, { brief: "x" });
+  assert.equal("coordinatorFollowUp" in configOff, false);
+});
+
+test("loadConfig validates ultraterm.followUpFlag and defaults it off", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { ConfigError, loadConfig } = await import("../src/config.ts");
+  const dir = mkdtempSync(join(tmpdir(), "carl-cfg-followup-"));
+  try {
+    writeFileSync(join(dir, "carl.json"), JSON.stringify({ model: "p/m", ultraterm: { home: dir } }));
+    assert.equal(loadConfig(dir).ultraterm?.followUpFlag, undefined);
+
+    writeFileSync(join(dir, "carl.json"), JSON.stringify({ model: "p/m", ultraterm: { home: dir, followUpFlag: "^ultraterm/(coordinator|overseer)_job_add$" } }));
+    assert.equal(loadConfig(dir).ultraterm?.followUpFlag, "^ultraterm/(coordinator|overseer)_job_add$");
+
+    writeFileSync(join(dir, "carl.json"), JSON.stringify({ model: "p/m", ultraterm: { home: dir, followUpFlag: "[" } }));
+    assert.throws(() => loadConfig(dir), ConfigError);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

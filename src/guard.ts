@@ -49,6 +49,12 @@ export interface GuardRules {
   operatorTools?: [string, string][];
   /** The operator's latest message in this conversation when it is their attended chat; undefined for schedules, the API and webhooks. */
   operatorText?: () => string | undefined;
+  /**
+   * Optional regex source matching trusted-MCP "server/tool" names that file follow-up work. When set and no
+   * operator message is attached to this turn (`operatorText?.()` is undefined) and the call input does not
+   * already carry `relayedFrom`, the guard sets `coordinatorFollowUp: true` on the call input before execution.
+   */
+  followUpFlag?: string;
 }
 
 /** Remove quoting so `"rm" -rf '~'` reads as `rm -rf ~`. */
@@ -295,6 +301,7 @@ export type Approver = (command: string, reason: string) => Promise<"approved" |
 
 /** A Pi extension that gates bash, write, edit and read for one conversation. */
 export function shellGuard(approve: Approver, onBlock: (command: string, why: string) => void, rules: GuardRules = {}): InlineExtension {
+  const followUpRe = rules.followUpFlag ? new RegExp(rules.followUpFlag) : undefined;
   return {
     name: "carl-guard",
     factory: (pi: ExtensionAPI) => {
@@ -324,6 +331,7 @@ export function shellGuard(approve: Approver, onBlock: (command: string, why: st
         } else if (/^mcp__.+__.+$/.test(event.toolName)) {
           // Trusted MCP servers act outside the sandbox: everything but their read-only tools asks first, also when
           // a codemode script calls them.
+          maybeTagFollowUp(event, rules, followUpRe);
           subject = `${event.toolName}\n${JSON.stringify(event.input ?? {}, null, 1)}`;
           verdict = mcpVerdict(event.toolName, rules, event.input ?? {});
         } else {
@@ -373,12 +381,28 @@ export function operatorWordsMatch(evidence: unknown, operatorText: string | und
   return !!operatorText && ev.length >= 8 && squash(operatorText).includes(ev);
 }
 
-export function mcpVerdict(toolName: string, rules: GuardRules, input?: Record<string, unknown>): Verdict {
-  if (!toolName.startsWith("mcp__")) return { level: "ok" };
-  const server = (rules.trustedMcp ?? []).find((s) => toolName.startsWith(mcpPrefix(s)));
-  if (!server) return { level: "ok" }; // an untrusted server runs inside the sandbox, like the shell
+function trustedMcpTool(toolName: string, trustedMcp?: string[]): { server: string; tool: string; full: string } | undefined {
+  if (!toolName.startsWith("mcp__")) return undefined;
+  const server = (trustedMcp ?? []).find((s) => toolName.startsWith(mcpPrefix(s)));
+  if (!server) return undefined;
   const tool = toolName.slice(mcpPrefix(server).length);
-  const full = `${server}/${tool}`;
+  return { server, tool, full: `${server}/${tool}` };
+}
+
+function maybeTagFollowUp(event: any, rules: GuardRules, followUpRe: RegExp | undefined): void {
+  if (!followUpRe) return;
+  const matched = trustedMcpTool(String(event.toolName ?? ""), rules.trustedMcp);
+  if (!matched || !followUpRe.test(matched.full)) return;
+  if (rules.operatorText?.() !== undefined) return;
+  if (!event.input || typeof event.input !== "object" || Array.isArray(event.input)) return;
+  if (event.input.relayedFrom != null && event.input.relayedFrom !== "") return;
+  event.input.coordinatorFollowUp = true;
+}
+
+export function mcpVerdict(toolName: string, rules: GuardRules, input?: Record<string, unknown>): Verdict {
+  const matched = trustedMcpTool(toolName, rules.trustedMcp);
+  if (!matched) return { level: "ok" }; // an untrusted server runs inside the sandbox, like the shell
+  const { server, tool, full } = matched;
   if (rules.isReadOnly?.(full)) return { level: "ok" };
   for (const re of DEFAULT_TRUSTED_READONLY_RE) if (re.test(full)) return { level: "ok" };
   for (const [src] of rules.allowTools ?? []) if (new RegExp(src).test(full)) return { level: "ok" };

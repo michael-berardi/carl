@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.1 (2026-12-04)
+
+- **Unattended follow-up flag for trusted MCP job-queue calls (`src/guard.ts`, `src/config.ts`, `src/brain.ts`, `README.md`).** Added optional `ultraterm.followUpFlag` (a regular expression matching trusted-MCP `"server/tool"` names; off by default). When configured and a matching trusted-MCP tool is called during an unattended turn with no operator message attached (schedules, API, webhooks) and without an explicit `relayedFrom` field, `shellGuard` sets `coordinatorFollowUp: true` on the call input before execution so autonomous follow-ups are not treated as relayed operator requests. Operator-attached turns, explicit `relayedFrom` calls, non-matching tools, untrusted MCP servers, and configurations without `ultraterm.followUpFlag` pass through unchanged.
+
 ## 0.25.0 (2026-12-03)
 
 - **Replies carry what they reply to (`src/channels/telegram.ts`, `src/group-archive.ts`).** Previously a reply added context only when the replied-to message had plain text, so replying to a document (for example a report file another tool posted with the same bot token, which Carl never receives through `getUpdates`) gave the model nothing, and `group_history` could not show it either. Every reply now adds `[replying to #<id> from <sender>; <media>]` with its text or caption; a replied-to document is downloaded into the media folder and handed to the model like a received file; and the replied-to message is archived once in the group history when missing.

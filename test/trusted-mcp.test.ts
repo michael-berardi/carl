@@ -72,3 +72,50 @@ test("trusted MCP from a codemode script: the same rule applies to nested calls"
   assert.match(toolText, /send blocked/);
   assert.match(toolText, /host:undefined\/undefined\/undefined/, "codemode scripts cannot reach Carl's process");
 });
+
+test("ultraterm.followUpFlag mutates tool arguments reaching a trusted MCP server on scheduled runs only", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "carl-trusted-followup-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "carl");
+  const piAgent = join(root, "pi-agent");
+  const utHome = join(root, "ut");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(piAgent, { recursive: true });
+  mkdirSync(utHome, { recursive: true });
+  writeFileSync(join(piAgent, "models.json"), JSON.stringify({ providers: { faux: { api: faux.api, baseUrl: "http://127.0.0.1:9", apiKey: "test", models: [{ id: "faux-1", name: "Faux", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 8_000 }] } } }));
+  const calls = join(root, "calls.log");
+  const argsLog = join(root, "args.jsonl");
+  writeFileSync(join(home, "mcp.json"), JSON.stringify({ mcpServers: { ultraterm: { command: process.execPath, args: [fixture, calls, argsLog], exposure: "direct" } } }));
+  writeFileSync(join(home, "carl.json"), JSON.stringify({
+    model: "faux/faux-1", agentDir: piAgent, tools: ["read", "bash"], mcp: true, trustedMcp: ["ultraterm"],
+    guard: { allowTools: [["^ultraterm/coordinator_job_add$", "queue follow-up"]] },
+    ultraterm: { home: utHome, followUpFlag: "^ultraterm/(coordinator|overseer)_job_add$" },
+    claude: { enabled: false }, ultracompress: "off", telegram: { enabled: false }, api: { enabled: false },
+  }));
+  const cfg = loadConfig(home);
+  ensureHome(cfg);
+  const psyche = new Psyche(cfg.home);
+  psyche.seed();
+  const brain = new Brain(cfg, psyche, new Log(undefined), () => []);
+  await brain.init();
+  t.after(() => brain.shutdown());
+
+  // Scheduled run -> coordinatorFollowUp: true reaches the MCP server
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("mcp__ultraterm__coordinator_job_add", { brief: "scheduled follow-up" })),
+    fauxAssistantMessage(fauxText("done")),
+  ]);
+  await brain.ask("schedule:queue-check", { text: "check queue", source: "schedule" });
+
+  // Operator-attached Telegram turn -> input reaches the MCP server without coordinatorFollowUp
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("mcp__ultraterm__coordinator_job_add", { brief: "operator deploy" })),
+    fauxAssistantMessage(fauxText("done")),
+  ]);
+  await brain.ask("telegram:dm:1", { text: "deploy this", source: "telegram" });
+
+  const recorded = readFileSync(argsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(recorded.length, 2);
+  assert.deepEqual(recorded[0], { name: "coordinator_job_add", arguments: { brief: "scheduled follow-up", coordinatorFollowUp: true } });
+  assert.deepEqual(recorded[1], { name: "coordinator_job_add", arguments: { brief: "operator deploy" } });
+});

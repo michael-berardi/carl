@@ -306,6 +306,7 @@ export class Brain extends EventEmitter {
       noExec: this.sandboxProfile ? NO_EXEC : [],
       sandboxed: !!this.sandboxProfile,
       trustedMcp: this.cfg.trustedMcp,
+      followUpFlag: this.cfg.ultraterm?.followUpFlag,
       sandboxProfile: this.sandboxProfile,
     };
   }
