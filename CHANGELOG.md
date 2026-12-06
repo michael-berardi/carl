@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.2 (2026-12-06)
+
+- **Busy feedback feeds are warnings, not errors (`src/feedback.ts`).** A feed answering 429/502/503/504, a timeout or a network error is now retried once in the same poll, honouring `Retry-After` (capped at 60 s, 5 s when absent), and logged at `warn` as `feedback feed busy, will retry next poll` with the status, the server's code (for example `D1_BUSY`) and the failure count. Only four consecutive failures (one hour at the default interval) escalate to `error`. Other 4xx and 500 answers stay errors and now name the server's code and message, sanitized (token, emails and long secret-like strings removed, truncated). Previously a feed briefly overloaded on the server side logged `feed HTTP 500` as an error every time.
+
 ## 0.25.1 (2026-12-04)
 
 - **Unattended follow-up flag for trusted MCP job-queue calls (`src/guard.ts`, `src/config.ts`, `src/brain.ts`, `README.md`).** Added optional `ultraterm.followUpFlag` (a regular expression matching trusted-MCP `"server/tool"` names; off by default). When configured and a matching trusted-MCP tool is called during an unattended turn with no operator message attached (schedules, API, webhooks) and without an explicit `relayedFrom` field, `shellGuard` sets `coordinatorFollowUp: true` on the call input before execution so autonomous follow-ups are not treated as relayed operator requests. Operator-attached turns, explicit `relayedFrom` calls, non-matching tools, untrusted MCP servers, and configurations without `ultraterm.followUpFlag` pass through unchanged.
