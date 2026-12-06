@@ -382,7 +382,7 @@ async function ask(args: string[]): Promise<number> {
   const log = new Log(join(cfg.home, "logs", "carl.log"));
   const psyche = new Psyche(cfg.home, cfg.learning);
   psyche.seed();
-  const scheduler = new Scheduler(cfg.home, log, { prompt: async () => "", builtin: {}, deliver: async () => {} });
+  const scheduler = new Scheduler(cfg.home, log, { prompt: async () => "", builtin: {}, deliver: async () => {} }, { passive: true });
   const brain = new Brain(cfg, psyche, log, () => [...carlTools(psyche, scheduler, { send: async () => "Not delivered: carl ask has no channels." }), ...moduleAskTools(cfg)]);
   await brain.init();
   let shown = 0;
@@ -517,7 +517,7 @@ async function prompt(args: string[]): Promise<number> {
   const psyche = new Psyche(cfg.home, cfg.learning);
   psyche.seed();
   const log = new Log(undefined);
-  const scheduler = new Scheduler(cfg.home, log, { prompt: async () => "", builtin: {}, deliver: async () => {} });
+  const scheduler = new Scheduler(cfg.home, log, { prompt: async () => "", builtin: {}, deliver: async () => {} }, { passive: true });
   const brain = new Brain(cfg, psyche, log, () => [...carlTools(psyche, scheduler, { send: async () => "" }), ...moduleAskTools(cfg)]);
   await brain.init();
   const { systemPrompt, tools } = await brain.inspect();
@@ -580,7 +580,7 @@ async function app(args: string[]): Promise<number> {
 async function schedules(): Promise<number> {
   const { Scheduler } = await import("./scheduler.ts");
   const cfg = loadConfig();
-  const s = new Scheduler(cfg.home, new Log(undefined), { prompt: async () => "", builtin: {}, deliver: async () => {} });
+  const s = new Scheduler(cfg.home, new Log(undefined), { prompt: async () => "", builtin: {}, deliver: async () => {} }, { passive: true });
   console.log(s.describe());
   return 0;
 }

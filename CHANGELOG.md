@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.6 (2026-12-06)
+
+- **`carl schedules`, `carl ask` and `carl prompt` no longer act as a second gateway on `schedules.json`.** They loaded schedules as the gateway does, so a job the gateway was running showed as "interrupted by restart" and those commands could write that state back. They now open schedules read-only (passive), as the CLI's other paths already did.
+
 ## 0.25.5 (2026-12-06)
 
 - **Malformed edits in `schedules.json` are rejected cleanly (`src/scheduler.ts`).** Each edited definition field is validated before the gateway takes it (`name`, `when` and `deliver` must be non-empty strings, a new `when` is dry-run before applying, `prompt`/`command`/`model` must be strings, `onlyIfOutput`/`unsandboxed` must be booleans, and `timeoutMinutes` must be a finite number `>= 1`). An invalid value keeps the previous definition, logs a warning naming the field and cause, and still lets a later valid fix in the file take effect. Command timeouts also guard against non-numeric values so a bad value never times out immediately.
