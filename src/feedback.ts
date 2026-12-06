@@ -13,12 +13,68 @@ const defaultInstructions = "Reproduce, diagnose, fix and verify the reported is
 const safeError = /^(?:feed HTTP \d+|ack HTTP \d+|invalid feed response|invalid feedback item|feedback cursor cycle|feedback page limit reached|invalid feedback state|feedback state cannot be read)$/;
 const backoff = (n: number) => Math.min(3_600_000, 60_000 * 2 ** Math.min(n - 1, 6));
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+// Feed statuses that mean "busy, try again soon" rather than a broken source.
+const transientStatus = new Set([429, 502, 503, 504]);
+// Consecutive transient failures before escalating from warn to error (4 polls = 1 hour at the default 15 minutes).
+export const TRANSIENT_ESCALATE_AFTER = 4;
+export const MAX_RETRY_AFTER_MS = 60_000;
+const DEFAULT_RETRY_MS = 5_000;
+
+/** A feed failure with a sanitized, log-safe cause. `transient` failures are retried and only warned about. */
+export class FeedError extends Error {
+  readonly transient: boolean; readonly status?: number; readonly code?: string; readonly cause_?: string; readonly retryAfterMs?: number;
+  constructor(message: string, o: { transient: boolean; status?: number; code?: string; cause?: string; retryAfterMs?: number }) {
+    super(message); this.transient = o.transient; this.status = o.status; this.code = o.code; this.cause_ = o.cause; this.retryAfterMs = o.retryAfterMs;
+  }
+}
+
+/** Parses Retry-After (delta seconds or HTTP date) and bounds it to [0, MAX_RETRY_AFTER_MS]; undefined when absent or invalid. */
+export function retryAfterMs(header: string | null, now = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const v = header.trim();
+  let ms: number;
+  if (/^\d+$/.test(v)) ms = Number(v) * 1000;
+  else { const at = /^[A-Za-z]{3},/.test(v) ? Date.parse(v) : NaN; if (!Number.isFinite(at)) return undefined; ms = at - now; }
+  return Math.max(0, Math.min(MAX_RETRY_AFTER_MS, ms));
+}
+
+/** Makes server-supplied text safe to log: no control chars, no token, no emails or long secret-like runs, truncated. */
+export function sanitizeDetail(value: unknown, token?: string, max = 120): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  let s = value;
+  if (token) s = s.split(token).join("[redacted]");
+  s = s.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/[^\s@]+@[^\s@]+/g, "[email]").replace(/\b(?:Bearer\s+)?[A-Za-z0-9_\-.+/=]{32,}/g, "[redacted]").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** Reads a small error body and extracts a log-safe `code` and `message` (JSON `{code, message|error}`). */
+async function errorDetail(response: Response, token: string): Promise<{ code?: string; message?: string }> {
+  try {
+    const text = (await response.text()).slice(0, 4096);
+    const body = JSON.parse(text);
+    if (!body || typeof body !== "object") return {};
+    const code = typeof body.code === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.code) && !(token && body.code.includes(token)) ? body.code : undefined;
+    const message = sanitizeDetail(typeof body.message === "string" ? body.message : body.error, token);
+    return { code, message };
+  } catch { return {}; }
+}
+
+function networkCause(e: unknown): string {
+  const err = e as { name?: string; cause?: { code?: unknown; name?: unknown } };
+  if (err?.name === "TimeoutError" || err?.name === "AbortError") return "timeout";
+  const code = err?.cause?.code ?? err?.cause?.name;
+  return typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? `network error ${code}` : "network error";
+}
 
 export class Feedback {
   private missing = new Set<string>();
   private busy = false;
   private cfg: CarlConfig; private log: Log; private send: (target: string, text: string) => Promise<unknown>;
-  constructor(cfg: CarlConfig, log: Log, send: (target: string, text: string) => Promise<unknown>) { this.cfg = cfg; this.log = log; this.send = send; }
+  private sleep: (ms: number) => Promise<void>;
+  constructor(cfg: CarlConfig, log: Log, send: (target: string, text: string) => Promise<unknown>, opts: { sleep?: (ms: number) => Promise<void> } = {}) {
+    this.cfg = cfg; this.log = log; this.send = send;
+    this.sleep = opts.sleep ?? ((ms) => new Promise<void>((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); }));
+  }
   private file(s: Source): string { return join(this.cfg.home, "state", `feedback-${hash(s.name + "\n" + s.url).slice(0, 20)}.json`); }
   private read(file: string, fallback: unknown): any {
     try { return JSON.parse(readFileSync(file, "utf8")); } catch (e) {
@@ -64,9 +120,18 @@ export class Feedback {
           await this.poll(s, deadline);
           if (health.failures) this.save(healthFile, { failures: 0, retryAt: 0 });
         } catch (e) {
-          const message = e instanceof Error && safeError.test(e.message) ? e.message : "feed or state error";
-          this.log.error("feedback feed failed", { source: s.name, error: message });
           health = health! && Number.isFinite(health.failures) ? health : { failures: 0, retryAt: 0 };
+          let message: string;
+          if (e instanceof FeedError) {
+            message = e.message;
+            const fields = Object.fromEntries(Object.entries({ source: s.name, error: message, status: e.status, code: e.code, cause: e.cause_ }).filter(([, v]) => v !== undefined));
+            if (e.transient && health.failures + 1 < TRANSIENT_ESCALATE_AFTER) this.log.warn("feedback feed busy, will retry next poll", { ...fields, failures: health.failures + 1 });
+            else if (e.transient) this.log.error("feedback feed failed", { ...fields, failures: health.failures + 1, reason: "transient failures persisted" });
+            else this.log.error("feedback feed failed", fields);
+          } else {
+            message = e instanceof Error && safeError.test(e.message) ? e.message : "feed or state error";
+            this.log.error("feedback feed failed", { source: s.name, error: message });
+          }
           await this.failed(s, health, message);
           try { this.save(healthFile, health); } catch { /* state may be unwritable */ }
         }
@@ -89,8 +154,7 @@ export class Feedback {
     for (let pages = 0; pages < 1000; pages++) {
       if (Date.now() >= deadline) throw new Error("feedback page limit reached");
       const url = new URL(s.url); url.searchParams.set("after", state.cursor ?? ""); url.searchParams.set("limit", "50");
-      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" });
-      if (!response.ok) throw new Error(`feed HTTP ${response.status}`);
+      const response = await this.fetchFeed(url, token, signal, deadline);
       let page: any;
       try {
         const chunks: Uint8Array[] = []; let size = 0;
@@ -134,5 +198,27 @@ export class Feedback {
       if (!page.items.length) return;
     }
     throw new Error("feedback page limit reached");
+  }
+  /** One feed request with a single in-poll retry for transient failures (429/502/503/504, network errors, timeouts). */
+  private async fetchFeed(url: URL, token: string, signal: () => AbortSignal, deadline: number): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      let failure: FeedError;
+      try {
+        const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" });
+        if (response.ok) return response;
+        const { code, message } = await errorDetail(response, token);
+        const transient = transientStatus.has(response.status);
+        const label = `feed HTTP ${response.status}${code ? ` ${code}` : ""}`;
+        failure = new FeedError(transient ? label : `${label}${message ? `: ${message}` : ""}`, { transient, status: response.status, code, cause: transient ? (message ?? "server busy") : message, retryAfterMs: retryAfterMs(response.headers.get("retry-after")) });
+      } catch (e) {
+        if (e instanceof FeedError) throw e;
+        const cause = networkCause(e);
+        failure = new FeedError(`feed ${cause}`, { transient: true, cause });
+      }
+      if (!failure.transient || attempt >= 1) throw failure;
+      const wait = failure.retryAfterMs ?? DEFAULT_RETRY_MS;
+      if (Date.now() + wait + 1_000 >= deadline) throw failure;
+      await this.sleep(wait);
+    }
   }
 }

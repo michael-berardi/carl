@@ -109,12 +109,12 @@ test("source errors back off, notify once, reject oversized pages, and concurren
   });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r)); const port = (server.address() as { port: number }).port;
   const cfg = { home, envFiles: [], work: { command: [process.execPath] }, feedback: { sources: [{ name: "example", url: `http://127.0.0.1:${port}/feed`, tokenEnv: "FEEDBACK_HEALTH_TOKEN", project: "example", chat: "example" }] } } as unknown as CarlConfig;
-  const log = { error: (...a: unknown[]) => logs.push(JSON.stringify(a)) } as unknown as Log;
-  const f = new Feedback(cfg, log, async (_t, text) => { notices.push(text); });
+  const log = { error: (...a: unknown[]) => logs.push(JSON.stringify(a)), warn: (...a: unknown[]) => logs.push(JSON.stringify(a)) } as unknown as Log;
+  const f = new Feedback(cfg, log, async (_t, text) => { notices.push(text); }, { sleep: async () => {} });
   const clock = Date.now; let now = clock(); Date.now = () => now; process.env.FEEDBACK_HEALTH_TOKEN = "secret-token";
   try {
     for (let i = 0; i < 5; i++) { await f.tick(); const count = hits; await f.tick(); assert.equal(hits, count); now += 4_000_000; }
-    assert.equal(hits, 5); assert.equal(notices.length, 1); assert.match(logs.join(), /feed HTTP 503/); assert.ok(!logs.join().includes("secret-token"));
+    assert.equal(hits, 10); assert.equal(notices.length, 1); assert.match(logs.join(), /feed HTTP 503/); assert.ok(!logs.join().includes("secret-token"));
     mode = "oversize"; await f.tick(); assert.equal(notices.length, 1); assert.match(logs.join(), /invalid feed response/); now += 4_000_000;
     mode = "wait"; const pending = f.tick(); while (!release) await new Promise(r => setTimeout(r, 1)); const before = hits;
     await f.tick(); assert.equal(hits, before); release(); await pending;
