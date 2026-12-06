@@ -12,19 +12,19 @@ test("feedback pages, retries, acknowledges only queued work and keeps personal 
   const home = mkdtempSync(join(tmpdir(), "feedback-test-")); mkdirSync(join(home, "state"));
   const script = join(home, "queue.cjs"); const inputs = join(home, "inputs"); const fail = join(home, "fail");
   writeFileSync(script, `const fs=require('node:fs');let s='';process.stdin.on('data',x=>s+=x);process.stdin.on('end',()=>{fs.appendFileSync(${JSON.stringify(inputs)},s+'\\n');if(fs.existsSync(${JSON.stringify(fail)})){console.error('private@example.com');process.exit(1)}console.log('job-1')})`);
-  const notices: string[] = []; const logs: string[] = []; const ack: string[] = []; const after: string[] = []; let failAck = false;
+  const notices: string[] = []; const logs: string[] = []; const ack: string[] = []; const after: string[] = []; let failAck = 0; const warns: string[] = [];
   const item = (id: string) => ({ id, site: "example", kind: "bug", message: "private@example.com", pageUrl: `http://127.0.0.1:${port}/`, email: "private@example.com", createdAt: "2026-01-01", context: { private: "private@example.com" } });
   const server = createServer((req, res) => {
     assert.equal(req.headers.authorization, "Bearer test-token");
-    if (req.method === "POST") { let body = ""; req.on("data", c => body += c); req.on("end", () => { if (failAck) { failAck = false; res.statusCode = 503; res.end("{}"); return; } assert.equal(JSON.parse(body).ref, "job-1"); ack.push(JSON.parse(body).ids[0]); res.end("{}"); }); return; }
+    if (req.method === "POST") { let body = ""; req.on("data", c => body += c); req.on("end", () => { if (failAck) { failAck--; res.statusCode = 503; res.end("{}"); return; } assert.equal(JSON.parse(body).ref, "job-1"); ack.push(JSON.parse(body).ids[0]); res.end("{}"); }); return; }
     const cursor = new URL(req.url!, "http://example.com").searchParams.get("after")!; after.push(cursor);
     res.setHeader("content-type", "application/json"); res.end(JSON.stringify(cursor ? { items: [item("2")], next: null } : { items: [item("1")], next: "cursor-1" }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
   const cfg = { home, envFiles: [], work: { command: [process.execPath, script] }, feedback: { intervalMinutes: 15, sources: [{ name: "example", url: `http://127.0.0.1:${port}/feed`, tokenEnv: "EXAMPLE_FEEDBACK_TEST_TOKEN", project: "example", chat: "example" }] } } as unknown as CarlConfig;
-  const log = { error: (...args: unknown[]) => logs.push(JSON.stringify(args)) } as unknown as Log;
-  const feedback = new Feedback(cfg, log, async (_target, text) => { notices.push(text); });
+  const log = { error: (...args: unknown[]) => logs.push(JSON.stringify(args)), warn: (...args: unknown[]) => warns.push(JSON.stringify(args)) } as unknown as Log;
+  const feedback = new Feedback(cfg, log, async (_target, text) => { notices.push(text); }, { sleep: async () => {} });
   const clock = Date.now; let now = clock(); Date.now = () => now;
   try {
     delete process.env.EXAMPLE_FEEDBACK_TEST_TOKEN; await feedback.tick(); await feedback.tick(); assert.equal(logs.length, 1);
@@ -32,7 +32,7 @@ test("feedback pages, retries, acknowledges only queued work and keeps personal 
     for (let i = 0; i < 5; i++) { await feedback.tick(); now += 4_000_000; }
     assert.deepEqual(ack, []); assert.equal(logs.length, 2); assert.equal(notices.length, 1); assert.ok(!logs.join().includes("private@example.com")); assert.ok(!logs.join().includes("test-token"));
     const attempts = readFileSync(inputs, "utf8").trim().split("\n").length; assert.equal(attempts, 5); now -= 3_999_999; await feedback.tick(); assert.equal(readFileSync(inputs, "utf8").trim().split("\n").length, attempts);
-    now += 4_000_000; rmSync(fail); failAck = true; await feedback.tick(); assert.deepEqual(ack, []);
+    now += 4_000_000; rmSync(fail); failAck = 2; const errorsBefore = logs.length; await feedback.tick(); assert.deepEqual(ack, []); assert.equal(failAck, 0); assert.equal(logs.length, errorsBefore); assert.match(warns.join(), /feedback ack busy.*ack HTTP 503/);
     const queued = readFileSync(inputs, "utf8").trim().split("\n").length;
     now += 60_001; await new Feedback(cfg, log, async (_target, text) => { notices.push(text); }).tick(); assert.deepEqual(ack, ["1", "2"]); assert.equal(readFileSync(inputs, "utf8").trim().split("\n").length, queued + 1); assert.ok(after.includes("cursor-1"));
     const req = JSON.parse(readFileSync(inputs, "utf8").trim().split("\n")[0]); assert.equal(req.siteItem.email, "private@example.com"); assert.match(req.request, /private@example.com/);

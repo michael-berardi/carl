@@ -22,9 +22,9 @@ const DEFAULT_RETRY_MS = 5_000;
 
 /** A feed failure with a sanitized, log-safe cause. `transient` failures are retried and only warned about. */
 export class FeedError extends Error {
-  readonly transient: boolean; readonly status?: number; readonly code?: string; readonly cause_?: string; readonly retryAfterMs?: number;
-  constructor(message: string, o: { transient: boolean; status?: number; code?: string; cause?: string; retryAfterMs?: number }) {
-    super(message); this.transient = o.transient; this.status = o.status; this.code = o.code; this.cause_ = o.cause; this.retryAfterMs = o.retryAfterMs;
+  readonly stage: "feed" | "ack"; readonly transient: boolean; readonly status?: number; readonly code?: string; readonly cause_?: string; readonly retryAfterMs?: number;
+  constructor(message: string, o: { stage?: "feed" | "ack"; transient: boolean; status?: number; code?: string; cause?: string; retryAfterMs?: number }) {
+    super(message); this.stage = o.stage ?? "feed"; this.transient = o.transient; this.status = o.status; this.code = o.code; this.cause_ = o.cause; this.retryAfterMs = o.retryAfterMs;
   }
 }
 
@@ -47,14 +47,32 @@ export function sanitizeDetail(value: unknown, token?: string, max = 120): strin
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
-/** Reads a small error body and extracts a log-safe `code` and `message` (JSON `{code, message|error}`). */
-async function errorDetail(response: Response, token: string): Promise<{ code?: string; message?: string }> {
+export const ERROR_BODY_LIMIT = 4096;
+
+/** Reads at most `max` bytes of a response body, then cancels the stream so a huge or endless body is never fully read. */
+export async function readCapped(response: Response, max = ERROR_BODY_LIMIT): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = []; let size = 0;
   try {
-    const text = (await response.text()).slice(0, 4096);
-    const body = JSON.parse(text);
+    while (size < max) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); size += value.length;
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  return Buffer.concat(chunks).subarray(0, max).toString("utf8");
+}
+
+/** Reads a small error body and extracts a log-safe `code` and `message`: nested `{error: {code, message}}` or flat `{code, message|error}`. */
+export async function errorDetail(response: Response, token: string): Promise<{ code?: string; message?: string }> {
+  try {
+    const body = JSON.parse(await readCapped(response));
     if (!body || typeof body !== "object") return {};
-    const code = typeof body.code === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.code) && !(token && body.code.includes(token)) ? body.code : undefined;
-    const message = sanitizeDetail(typeof body.message === "string" ? body.message : body.error, token);
+    const nested = body.error && typeof body.error === "object" && !Array.isArray(body.error);
+    const src = nested ? body.error : body;
+    const code = typeof src.code === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(src.code) && !(token && src.code.includes(token)) ? src.code : undefined;
+    const message = sanitizeDetail(typeof src.message === "string" ? src.message : nested ? undefined : body.error, token);
     return { code, message };
   } catch { return {}; }
 }
@@ -125,7 +143,7 @@ export class Feedback {
           if (e instanceof FeedError) {
             message = e.message;
             const fields = Object.fromEntries(Object.entries({ source: s.name, error: message, status: e.status, code: e.code, cause: e.cause_ }).filter(([, v]) => v !== undefined));
-            if (e.transient && health.failures + 1 < TRANSIENT_ESCALATE_AFTER) this.log.warn("feedback feed busy, will retry next poll", { ...fields, failures: health.failures + 1 });
+            if (e.transient && health.failures + 1 < TRANSIENT_ESCALATE_AFTER) this.log.warn(`feedback ${e.stage} busy, will retry next poll`,{ ...fields, failures: health.failures + 1 });
             else if (e.transient) this.log.error("feedback feed failed", { ...fields, failures: health.failures + 1, reason: "transient failures persisted" });
             else this.log.error("feedback feed failed", fields);
           } else {
@@ -154,7 +172,7 @@ export class Feedback {
     for (let pages = 0; pages < 1000; pages++) {
       if (Date.now() >= deadline) throw new Error("feedback page limit reached");
       const url = new URL(s.url); url.searchParams.set("after", state.cursor ?? ""); url.searchParams.set("limit", "50");
-      const response = await this.fetchFeed(url, token, signal, deadline);
+      const response = await this.request("feed", () => fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" }), token, deadline);
       let page: any;
       try {
         const chunks: Uint8Array[] = []; let size = 0;
@@ -185,8 +203,9 @@ export class Feedback {
           }
         }
         try {
-          const ack = await fetch(`${s.url}/ack`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ ids: [item.id], ref: entry.ref }), signal: signal(), redirect: "error" });
-          if (!ack.ok) throw new Error(`ack HTTP ${ack.status}`);
+          const body = JSON.stringify({ ids: [item.id], ref: entry.ref });
+          const ack = await this.request("ack", () => fetch(`${s.url}/ack`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body, signal: signal(), redirect: "error" }), token, deadline);
+          await ack.body?.cancel().catch(() => {});
           entry.acked = true;
         } catch (e) { this.save(file, state); throw e; }
       }
@@ -199,21 +218,21 @@ export class Feedback {
     }
     throw new Error("feedback page limit reached");
   }
-  /** One feed request with a single in-poll retry for transient failures (429/502/503/504, network errors, timeouts). */
-  private async fetchFeed(url: URL, token: string, signal: () => AbortSignal, deadline: number): Promise<Response> {
+  /** One feed or ack request with a single in-poll retry for transient failures (429/502/503/504, network errors, timeouts). */
+  private async request(stage: "feed" | "ack", send: () => Promise<Response>, token: string, deadline: number): Promise<Response> {
     for (let attempt = 0; ; attempt++) {
       let failure: FeedError;
       try {
-        const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" });
+        const response = await send();
         if (response.ok) return response;
         const { code, message } = await errorDetail(response, token);
         const transient = transientStatus.has(response.status);
-        const label = `feed HTTP ${response.status}${code ? ` ${code}` : ""}`;
-        failure = new FeedError(transient ? label : `${label}${message ? `: ${message}` : ""}`, { transient, status: response.status, code, cause: transient ? (message ?? "server busy") : message, retryAfterMs: retryAfterMs(response.headers.get("retry-after")) });
+        const label = `${stage} HTTP ${response.status}${code ? ` ${code}` : ""}`;
+        failure = new FeedError(transient ? label : `${label}${message ? `: ${message}` : ""}`, { stage, transient, status: response.status, code, cause: transient ? (message ?? "server busy") : message, retryAfterMs: retryAfterMs(response.headers.get("retry-after")) });
       } catch (e) {
         if (e instanceof FeedError) throw e;
         const cause = networkCause(e);
-        failure = new FeedError(`feed ${cause}`, { transient: true, cause });
+        failure = new FeedError(`${stage} ${cause}`, { stage, transient: true, cause });
       }
       if (!failure.transient || attempt >= 1) throw failure;
       const wait = failure.retryAfterMs ?? DEFAULT_RETRY_MS;

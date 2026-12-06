@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.3 (2026-12-06)
+
+- **Feedback error codes read from nested error bodies (`src/feedback.ts`).** Feeds that answer `{"error": {"code": "D1_BUSY", "message": "..."}}` now have that code and message in the log. Previously only top-level `{code, message}` was read, so codes such as `D1_BUSY` never showed up. Flat bodies still work.
+- **A busy `/ack` is retried and warned about, like the feed (`src/feedback.ts`).** An acknowledgement answering 429/502/503/504, timing out or hitting a network error is now retried once in the same poll, honouring `Retry-After` (capped at 60 s). It is logged at `warn` as `feedback ack busy, will retry next poll` and becomes an `error` only after the same four consecutive failures as the feed. Previously a single `ack HTTP 503` was logged as an error right away. Other ack failures stay errors and now name the server's code and message, sanitized.
+- **Error bodies are read up to 4 KB only (`src/feedback.ts`).** Carl stops reading an error response after 4 KB and cancels the stream. Previously it read the whole body before truncating, so a huge or endless body could stall a poll until the request timed out.
+
 ## 0.25.2 (2026-12-06)
 
 - **Busy feedback feeds are warnings, not errors (`src/feedback.ts`).** A feed answering 429/502/503/504, a timeout or a network error is now retried once in the same poll, honouring `Retry-After` (capped at 60 s, 5 s when absent), and logged at `warn` as `feedback feed busy, will retry next poll` with the status, the server's code (for example `D1_BUSY`) and the failure count. Only four consecutive failures (one hour at the default interval) escalate to `error`. Other 4xx and 500 answers stay errors and now name the server's code and message, sanitized (token, emails and long secret-like strings removed, truncated). Previously a feed briefly overloaded on the server side logged `feed HTTP 500` as an error every time.
