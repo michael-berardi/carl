@@ -2,6 +2,13 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.5 (2026-12-06)
+
+- **Malformed edits in `schedules.json` are rejected cleanly (`src/scheduler.ts`).** Each edited definition field is validated before the gateway takes it (`name`, `when` and `deliver` must be non-empty strings, a new `when` is dry-run before applying, `prompt`/`command`/`model` must be strings, `onlyIfOutput`/`unsandboxed` must be booleans, and `timeoutMinutes` must be a finite number `>= 1`). An invalid value keeps the previous definition, logs a warning naming the field and cause, and still lets a later valid fix in the file take effect. Command timeouts also guard against non-numeric values so a bad value never times out immediately.
+- **Live schedule edits are persisted on the tick that adopts them (`src/scheduler.ts`).** When `schedules.json` changes while the gateway is running, the recomputed `nextRunAt` is saved right away so a restart never fires at the pre-edit time.
+- **Only reconciled schedules update the live-edit snapshot (`src/scheduler.ts`).** Skipped post rows keep their previous snapshot instead of being overwritten by unapplied file contents.
+- **Feedback errors name their stage and cap oversized response chunks (`src/feedback.ts`).** Ack failures now log `feedback ack failed` instead of `feedback feed failed`, and `readCapped` slices each incoming chunk to the remaining byte budget before buffering.
+
 ## 0.25.4 (2026-12-06)
 
 - **Edits to an existing schedule in `schedules.json` now take effect while the gateway runs.** Before, the gateway kept its in-memory copy and its next save wrote the old definition back, so a longer `timeoutMinutes` or a changed `command` was silently lost. The gateway now takes the definition fields (`name`, `when`, `prompt`, `command`, `deliver`, `onlyIfOutput`, `model`, `timeoutMinutes`, `unsandboxed`) from the file when they changed there, logs which fields it took, and recomputes the next run when `when` changed. Run state and post jobs are never taken from the file.

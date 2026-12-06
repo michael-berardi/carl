@@ -89,8 +89,11 @@ export class Scheduler {
   private readonly passive: boolean;
   /** Per job id, each operator field's JSON as this instance last read or wrote it; a file value that differs is an outside edit. */
   private seen = new Map<string, Record<string, string>>();
+  private snapshotJob(j: Job): Record<string, string> {
+    return Object.fromEntries(Scheduler.OPERATOR_FIELDS.map((k) => [k, JSON.stringify(j[k]) ?? ""]));
+  }
   private snapshot(jobs: Job[]): void {
-    this.seen = new Map(jobs.map((j) => [j.id, Object.fromEntries(Scheduler.OPERATOR_FIELDS.map((k) => [k, JSON.stringify(j[k]) ?? ""]))]));
+    this.seen = new Map(jobs.map((j) => [j.id, this.snapshotJob(j)]));
   }
   private readonly file: string;
 
@@ -157,36 +160,82 @@ export class Scheduler {
     try { const raw = JSON.parse(readFileSync(this.file, "utf8")); return Array.isArray(raw.jobs) ? raw.jobs : []; } catch { return undefined; }
   }
 
-  /** Fold in what other processes did to schedules.json since we last looked: jobs they added are adopted, jobs they removed are dropped. */
-  private adoptExternal(): void {
+  private validateOperatorField(job: Job, field: (typeof Scheduler.OPERATOR_FIELDS)[number], value: unknown): { ok: true; nextRunAt?: number } | { ok: false; cause: string } {
+    switch (field) {
+      case "name":
+      case "deliver":
+        return typeof value === "string" && value.trim().length > 0 ? { ok: true } : { ok: false, cause: "must be a non-empty string" };
+      case "when": {
+        if (typeof value !== "string" || !value.trim()) return { ok: false, cause: "must be a non-empty string" };
+        try { return { ok: true, nextRunAt: this.next({ ...job, when: value }, Date.now()) }; }
+        catch (e) { return { ok: false, cause: (e as Error).message }; }
+      }
+      case "prompt":
+      case "command":
+      case "model":
+        return value === undefined || typeof value === "string" ? { ok: true } : { ok: false, cause: "must be a string" };
+      case "onlyIfOutput":
+      case "unsandboxed":
+        return value === undefined || typeof value === "boolean" ? { ok: true } : { ok: false, cause: "must be a boolean" };
+      case "timeoutMinutes":
+        return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 1)
+          ? { ok: true }
+          : { ok: false, cause: "must be a finite number >= 1" };
+    }
+  }
+
+  /** Fold in what other processes did to schedules.json since we last looked: jobs they added are adopted, jobs they removed are dropped. Returns true when any in-memory job changed. */
+  private adoptExternal(): boolean {
     const file = this.fileJobs();
-    if (!file) return;
+    if (!file) return false;
+    let mutated = false;
     const inFile = new Map(file.map((j) => [j.id, j]));
-    this.jobs = this.jobs.filter((j) => !(this.persisted.has(j.id) && !inFile.has(j.id)));
+    const kept: Job[] = [];
+    for (const j of this.jobs) {
+      if (this.persisted.has(j.id) && !inFile.has(j.id)) {
+        this.seen.delete(j.id);
+        this.persisted.delete(j.id);
+        mutated = true;
+      } else {
+        kept.push(j);
+      }
+    }
+    this.jobs = kept;
     for (const job of file) {
       if (this.persisted.has(job.id) || this.removedHere.has(job.id) || this.jobs.some((j) => j.id === job.id)) continue;
       if (!this.passive) { try { job.nextRunAt ??= this.next(job, Date.now()); } catch { continue; } }
       this.jobs.push(job);
       this.persisted.add(job.id); // it is in the file: a later removal by another process must be noticed, not undone
+      mutated = true;
     }
-    if (this.passive) { this.jobs = this.jobs.map((j) => (this.owned.has(j.id) ? j : (inFile.get(j.id) ?? j))); return; }
+    if (this.passive) { this.jobs = this.jobs.map((j) => (this.owned.has(j.id) ? j : (inFile.get(j.id) ?? j))); return mutated; }
     // An operator's edit to an existing job's definition (a longer timeout, a new command) is taken, not overwritten by the next save.
     for (const job of this.jobs) {
       const f = inFile.get(job.id);
       if (!f || job.post || f.post) continue;
       const changed: string[] = [];
+      let whenChanged = false;
+      let nextRunAt: number | undefined;
       const last = this.seen.get(job.id);
       for (const k of Scheduler.OPERATOR_FIELDS) {
         const v = JSON.stringify(f[k]) ?? "";
         if (v === (JSON.stringify(job[k]) ?? "") || !last || v === last[k]) continue; // unchanged outside, or our own pending change
+        const check = this.validateOperatorField(job, k, f[k]);
+        if (!check.ok) {
+          this.log.warn("schedule edit in schedules.json ignored", { id: job.id, field: k, cause: check.cause });
+          continue;
+        }
         if (f[k] === undefined) delete job[k]; else (job as any)[k] = f[k];
+        if (k === "when") { whenChanged = true; nextRunAt = check.nextRunAt; }
         changed.push(k);
       }
+      this.seen.set(job.id, this.snapshotJob(f));
       if (!changed.length) continue;
-      if (changed.includes("when")) { try { job.nextRunAt = this.next(job, Date.now()); } catch (e) { job.enabled = false; job.lastError = (e as Error).message; } }
+      if (whenChanged) job.nextRunAt = nextRunAt;
+      mutated = true;
       this.log.info("schedule edited in schedules.json: taking the new definition", { id: job.id, fields: changed.join(",") });
     }
-    this.snapshot(file);
+    return mutated;
   }
 
   private static readonly lockWaitBuf = new Int32Array(new SharedArrayBuffer(4));
@@ -363,9 +412,9 @@ export class Scheduler {
   }
 
   private async tick(): Promise<void> {
-    try { this.adoptExternal(); } catch (e) { this.log.error("cannot read schedules.json", { error: (e as Error).message }); }
-    const now = Date.now();
     let moved = false;
+    try { moved = this.adoptExternal(); } catch (e) { this.log.error("cannot read schedules.json", { error: (e as Error).message }); }
+    const now = Date.now();
     for (const job of this.jobs) {
       if (!job.enabled || job.nextRunAt === undefined || job.nextRunAt > now) continue;
       if (this.running.has(job.id)) {
@@ -425,8 +474,14 @@ export class Scheduler {
         output = await timed(run(job, { force }));
       } else if (job.command) {
         const sandbox = this.runners.commandSandbox?.();
-        const minutes = Math.min(Math.max(job.timeoutMinutes ?? 10, 1), Scheduler.MAX_COMMAND_MINUTES);
-        if ((job.timeoutMinutes ?? 0) > Scheduler.MAX_COMMAND_MINUTES) this.log.warn("schedule timeout clamped", { id: job.id, asked: job.timeoutMinutes, applied: minutes });
+        const rawTimeout = job.timeoutMinutes;
+        const validTimeout = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) ? rawTimeout : 10;
+        const minutes = Math.min(Math.max(validTimeout, 1), Scheduler.MAX_COMMAND_MINUTES);
+        if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout))) {
+          this.log.warn("schedule timeout invalid; using default", { id: job.id, asked: rawTimeout, applied: minutes });
+        } else if (validTimeout > Scheduler.MAX_COMMAND_MINUTES) {
+          this.log.warn("schedule timeout clamped", { id: job.id, asked: rawTimeout, applied: minutes });
+        }
         output = await runCommand(job.command, minutes * 60_000, this.children,
           sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox);
       } else if (job.prompt) {
@@ -482,6 +537,7 @@ export class Scheduler {
 export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!sandbox) return reject(new Error("command schedules run only in the gateway, where they run inside the shell sandbox"));
+    const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10 * 60_000;
     const argv = sandbox.wrap(["/bin/bash", "-lc", command]);
     const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], detached: true, env: sandbox.env, cwd: sandbox.cwd });
     if (child.pid) groups?.add(child.pid);
@@ -495,8 +551,8 @@ export function runCommand(command: string, timeoutMs: number, groups?: Set<numb
       try { process.kill(-child.pid!, "SIGTERM"); } catch {}
       killTimer = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} }, 5_000);
       killTimer.unref();
-      reject(new Error(`command timed out after ${timeoutMs / 1000}s`));
-    }, timeoutMs);
+      reject(new Error(`command timed out after ${ms / 1000}s`));
+    }, ms);
     timer.unref();
     const clearTimers = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
     child.on("error", (e) => { clearTimers(); reject(e); });

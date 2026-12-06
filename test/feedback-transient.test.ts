@@ -156,6 +156,30 @@ test("readCapped stops after the 4 KB limit and cancels an endless body", async 
   assert.equal(await readCapped(new Response(null)), "");
 });
 
+test("readCapped slices oversized chunks to max - size before concatenating", async () => {
+  let cancelled = false;
+  const chunks = [new Uint8Array(10).fill(97), new Uint8Array(65_536).fill(98)];
+  let i = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) { if (i < chunks.length) c.enqueue(chunks[i++]); else c.close(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const origConcat = Buffer.concat;
+  let seenChunkBytes = 0;
+  Buffer.concat = ((list: readonly Uint8Array[], totalLength?: number) => {
+    seenChunkBytes = list.reduce((sum, buf) => sum + buf.byteLength, 0);
+    return origConcat(list, totalLength);
+  }) as typeof Buffer.concat;
+  try {
+    const text = await readCapped(new Response(stream), 24);
+    assert.equal(text, `${"a".repeat(10)}${"b".repeat(14)}`);
+    assert.equal(seenChunkBytes, 24);
+    assert.ok(cancelled);
+  } finally {
+    Buffer.concat = origConcat;
+  }
+});
+
 test("an error body that never ends does not stall the poll", async () => {
   const h = await harness((res) => { res.statusCode = 500; res.write(`{"error":{"code":"BIG","message":"${"y".repeat(8192)}`); /* never ends */ });
   try {
@@ -195,6 +219,7 @@ test("a persistently busy /ack warns until the escalation threshold, then errors
     assert.equal(warns.length, TRANSIENT_ESCALATE_AFTER - 1); assert.equal(errors.length, 1);
     assert.equal(warns[0].msg, "feedback ack busy, will retry next poll");
     assert.deepEqual(warns[0].data, { source: "example", error: "ack HTTP 503 D1_BUSY", status: 503, code: "D1_BUSY", cause: "database busy", failures: 1 });
+    assert.equal(errors[0].msg, "feedback ack failed");
     assert.equal(errors[0].data.failures, TRANSIENT_ESCALATE_AFTER); assert.equal(errors[0].data.reason, "transient failures persisted");
     assert.ok(h.sleeps.length === TRANSIENT_ESCALATE_AFTER && h.sleeps.every(ms => ms === 1_000));
     assert.ok(!JSON.stringify(h.logs).includes(TOKEN));
@@ -207,6 +232,6 @@ test("a non-transient /ack failure is an immediate error without retry", async (
   try {
     await h.f.tick();
     assert.deepEqual(acked, []); assert.deepEqual(h.sleeps, []);
-    assert.equal(h.logs.length, 1); assert.equal(h.logs[0].level, "error"); assert.equal(h.logs[0].data.error, "ack HTTP 400 BAD_REF: unknown ref");
+    assert.equal(h.logs.length, 1); assert.equal(h.logs[0].level, "error"); assert.equal(h.logs[0].msg, "feedback ack failed"); assert.equal(h.logs[0].data.error, "ack HTTP 400 BAD_REF: unknown ref");
   } finally { await h.close(); }
 });

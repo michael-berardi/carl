@@ -58,10 +58,12 @@ export async function readCapped(response: Response, max = ERROR_BODY_LIMIT): Pr
     while (size < max) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push(value); size += value.length;
+      if (!value?.length) continue;
+      const take = value.subarray(0, max - size);
+      chunks.push(take); size += take.length;
     }
   } finally { await reader.cancel().catch(() => {}); }
-  return Buffer.concat(chunks).subarray(0, max).toString("utf8");
+  return Buffer.concat(chunks, size).toString("utf8");
 }
 
 /** Reads a small error body and extracts a log-safe `code` and `message`: nested `{error: {code, message}}` or flat `{code, message|error}`. */
@@ -143,9 +145,9 @@ export class Feedback {
           if (e instanceof FeedError) {
             message = e.message;
             const fields = Object.fromEntries(Object.entries({ source: s.name, error: message, status: e.status, code: e.code, cause: e.cause_ }).filter(([, v]) => v !== undefined));
-            if (e.transient && health.failures + 1 < TRANSIENT_ESCALATE_AFTER) this.log.warn(`feedback ${e.stage} busy, will retry next poll`,{ ...fields, failures: health.failures + 1 });
-            else if (e.transient) this.log.error("feedback feed failed", { ...fields, failures: health.failures + 1, reason: "transient failures persisted" });
-            else this.log.error("feedback feed failed", fields);
+            if (e.transient && health.failures + 1 < TRANSIENT_ESCALATE_AFTER) this.log.warn(`feedback ${e.stage} busy, will retry next poll`, { ...fields, failures: health.failures + 1 });
+            else if (e.transient) this.log.error(`feedback ${e.stage} failed`, { ...fields, failures: health.failures + 1, reason: "transient failures persisted" });
+            else this.log.error(`feedback ${e.stage} failed`, fields);
           } else {
             message = e instanceof Error && safeError.test(e.message) ? e.message : "feed or state error";
             this.log.error("feedback feed failed", { source: s.name, error: message });
