@@ -26,7 +26,7 @@ export interface Job {
   enabled: boolean;
   onlyIfOutput?: boolean;
   model?: string;
-  /** Command jobs: minutes before the run is killed (default 10, at most 240). */
+  /** Command jobs: minutes before the run is killed (default 10, at most Scheduler.MAX_COMMAND_MINUTES). */
   timeoutMinutes?: number;
   /**
    * Command jobs only, operator-set (the portal or schedules.json; the agent's schedule tool cannot set it): run outside
@@ -75,6 +75,10 @@ export class Scheduler {
   private stopping = false;
   private stopSignal = "restart";
   static readonly POST_ATTEMPTS = 5;
+  /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
+  static readonly MAX_COMMAND_MINUTES = 720;
+  /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "unsandboxed"] as const;
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -83,6 +87,11 @@ export class Scheduler {
   /** Ids this instance added. A passive instance (the CLI) writes only these from memory and keeps the file's version of every other job. */
   private readonly owned = new Set<string>();
   private readonly passive: boolean;
+  /** Per job id, each operator field's JSON as this instance last read or wrote it; a file value that differs is an outside edit. */
+  private seen = new Map<string, Record<string, string>>();
+  private snapshot(jobs: Job[]): void {
+    this.seen = new Map(jobs.map((j) => [j.id, Object.fromEntries(Scheduler.OPERATOR_FIELDS.map((k) => [k, JSON.stringify(j[k]) ?? ""]))]));
+  }
   private readonly file: string;
 
   private readonly log: Log;
@@ -108,6 +117,7 @@ export class Scheduler {
       const raw = JSON.parse(readFileSync(this.file, "utf8"));
       this.jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
       this.persisted = new Set(this.jobs.map((j) => j.id));
+      this.snapshot(this.jobs);
     } catch (e) {
       throw new Error(`${this.file} is not valid JSON: ${(e as Error).message}`);
     }
@@ -159,7 +169,24 @@ export class Scheduler {
       this.jobs.push(job);
       this.persisted.add(job.id); // it is in the file: a later removal by another process must be noticed, not undone
     }
-    if (this.passive) this.jobs = this.jobs.map((j) => (this.owned.has(j.id) ? j : (inFile.get(j.id) ?? j)));
+    if (this.passive) { this.jobs = this.jobs.map((j) => (this.owned.has(j.id) ? j : (inFile.get(j.id) ?? j))); return; }
+    // An operator's edit to an existing job's definition (a longer timeout, a new command) is taken, not overwritten by the next save.
+    for (const job of this.jobs) {
+      const f = inFile.get(job.id);
+      if (!f || job.post || f.post) continue;
+      const changed: string[] = [];
+      const last = this.seen.get(job.id);
+      for (const k of Scheduler.OPERATOR_FIELDS) {
+        const v = JSON.stringify(f[k]) ?? "";
+        if (v === (JSON.stringify(job[k]) ?? "") || !last || v === last[k]) continue; // unchanged outside, or our own pending change
+        if (f[k] === undefined) delete job[k]; else (job as any)[k] = f[k];
+        changed.push(k);
+      }
+      if (!changed.length) continue;
+      if (changed.includes("when")) { try { job.nextRunAt = this.next(job, Date.now()); } catch (e) { job.enabled = false; job.lastError = (e as Error).message; } }
+      this.log.info("schedule edited in schedules.json: taking the new definition", { id: job.id, fields: changed.join(",") });
+    }
+    this.snapshot(file);
   }
 
   private static readonly lockWaitBuf = new Int32Array(new SharedArrayBuffer(4));
@@ -187,6 +214,7 @@ export class Scheduler {
       writeFileSync(tmp, JSON.stringify({ jobs: this.jobs }, null, 2) + "\n", { mode: 0o600 });
       renameSync(tmp, this.file);
       this.persisted = new Set(this.jobs.map((j) => j.id));
+      this.snapshot(this.jobs);
     });
   }
 
@@ -397,7 +425,9 @@ export class Scheduler {
         output = await timed(run(job, { force }));
       } else if (job.command) {
         const sandbox = this.runners.commandSandbox?.();
-        output = await runCommand(job.command, Math.min(Math.max(job.timeoutMinutes ?? 10, 1), 240) * 60_000, this.children,
+        const minutes = Math.min(Math.max(job.timeoutMinutes ?? 10, 1), Scheduler.MAX_COMMAND_MINUTES);
+        if ((job.timeoutMinutes ?? 0) > Scheduler.MAX_COMMAND_MINUTES) this.log.warn("schedule timeout clamped", { id: job.id, asked: job.timeoutMinutes, applied: minutes });
+        output = await runCommand(job.command, minutes * 60_000, this.children,
           sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox);
       } else if (job.prompt) {
         output = await timed(this.runners.prompt(job));

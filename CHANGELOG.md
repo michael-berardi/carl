@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.4 (2026-12-06)
+
+- **Edits to an existing schedule in `schedules.json` now take effect while the gateway runs.** Before, the gateway kept its in-memory copy and its next save wrote the old definition back, so a longer `timeoutMinutes` or a changed `command` was silently lost. The gateway now takes the definition fields (`name`, `when`, `prompt`, `command`, `deliver`, `onlyIfOutput`, `model`, `timeoutMinutes`, `unsandboxed`) from the file when they changed there, logs which fields it took, and recomputes the next run when `when` changed. Run state and post jobs are never taken from the file.
+- **Command jobs may run up to 12 hours.** `timeoutMinutes` was silently capped at 240, so a longer job was killed early with a timeout error. A value above 720 is clamped and logged as a warning.
+
 ## 0.25.3 (2026-12-06)
 
 - **Feedback error codes read from nested error bodies (`src/feedback.ts`).** Feeds that answer `{"error": {"code": "D1_BUSY", "message": "..."}}` now have that code and message in the log. Previously only top-level `{code, message}` was read, so codes such as `D1_BUSY` never showed up. Flat bodies still work.
