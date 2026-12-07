@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.1 (2026-12-07)
+
+- **An update no longer deletes the release a running gateway is still using (`src/update.ts`).** After an update the gateway keeps running its old release until it is idle and restarts, but pruning kept only the folders a link named. `carl update` deleted the running 0.25.7 folder, so the gateway's next model run failed with "Extension path does not exist". Pruning, and retiring the rollback copy, now also keep every release a running process was started from. When the process list cannot be read in full (a sandboxed shell hides other processes), nothing is removed.
+
 ## 0.27.0 (2026-12-07)
 
 - **A prompt schedule can skip its model run when nothing changed (`skipUnless`, `src/scheduler.ts`).** A queue check that runs every 20 minutes spent about 4.3M tokens a day, mostly to find the same state again. A schedule can now name a gate command that prints a fingerprint of what it acts on. Carl runs it first, in the shell sandbox and with no model, and skips the model run when the fingerprint matches the last real run's. The job still runs at least every `maxSkipMinutes` (default 360), always runs when the gate fails, times out (60 s) or prints nothing (logged with the cause), and a portal Run always runs. Skips are recorded as `gate-skip` in the run history and never count as runs or waste. Operator-set in `schedules.json` only, validated live like the other fields.

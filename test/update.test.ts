@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlink
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checksEnabled, detectInstall, install, isNewer, latestRelease, prune, repoSlug, rollback, UpdateError } from "../src/update.ts";
+import { checksEnabled, detectInstall, install, isNewer, latestRelease, prune, repoSlug, rollback, runningReleases, UpdateError } from "../src/update.ts";
 import { PI_PRIVATE_ENV, CLAUDE_PRIVATE_ENV } from "../src/privacy.ts";
 import { VERSION } from "../src/version.ts";
 
@@ -363,4 +363,21 @@ test("git-checkout update fast-forwards cleanly even after an older tag on origi
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("prune keeps a release a running gateway was started from, and removes nothing when processes cannot be listed (2026-12-07)", () => {
+  const app = realpathSync(mkdtempSync(join(tmpdir(), "carl-prune-live-")));
+  try {
+    const live = "release-0.25.7-688e24171807", stale = "release-0.25.6-eb06132dae84", cur = "release-0.27.0-d5ebf4cdcc63";
+    for (const n of [live, stale, cur]) mkdirSync(join(app, n));
+    symlinkSync(join(app, cur), join(app, "current"));
+    const ps = (extra: string) => () => `    1 /sbin/launchd\n 1276 ${join(app, live)}/node --experimental-strip-types ${join(app, live)}/bin/../src/main.ts gateway\n${extra}`;
+    assert.deepEqual([...runningReleases(app, ps(""))!], [live]);
+    assert.equal(runningReleases(app, () => " 900 sh\n"), null, "a list without pid 1 proves nothing");
+    assert.deepEqual(prune(app, null), [], "unknown processes: nothing removed");
+    assert.ok(existsSync(join(app, stale)));
+    assert.deepEqual(prune(app, runningReleases(app, ps(""))), [stale], "only the unlinked, unused release goes");
+    assert.ok(existsSync(join(app, live)), "the live gateway's release stays");
+    assert.ok(existsSync(join(app, cur)));
+  } finally { rmSync(app, { recursive: true, force: true }); }
 });

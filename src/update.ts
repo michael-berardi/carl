@@ -338,13 +338,44 @@ function linkedTargets(appDir: string): Set<string> {
 
 const RELEASE_DIR = /^release-\d+\.\d+\.\d+-[0-9a-f]{12}$/;
 
-/** Remove Carl's own release folders that no link uses. Other folders (a host's bundled copies, say) are never touched. */
-export function prune(appDir: string): string[] {
+/**
+ * Release folders a running process was started from (its command line names `<appDir>/release-...`), or undefined when
+ * the process list cannot be read in full (null). A gateway re-executes itself on its own release path and keeps loading code
+ * from it until it restarts, while its link already names the new release: pruning by links alone deleted the folder of
+ * a live 0.25.7 gateway (2026-12-07), and its next model run failed with "Extension path does not exist". A list that
+ * does not show pid 1 (a sandboxed shell hides other processes) proves nothing.
+ */
+export function runningReleases(appDir: string, list: () => string = () =>
+  spawnSync("/bin/ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8", timeout: 5_000 }).stdout ?? ""): Set<string> | null {
+  let text: string;
+  try { text = list(); } catch { return null; }
+  if (!/^\s*1\s/m.test(text)) return null;
+  const found = new Set<string>();
+  const roots = new Set([appDir]);
+  try { roots.add(realpathSync(appDir)); } catch {}
+  for (const root of roots) {
+    const prefix = root.endsWith("/") ? root : `${root}/`;
+    let at = text.indexOf(prefix);
+    while (at !== -1) {
+      const name = /^release-\d+\.\d+\.\d+-[0-9a-f]{12}/.exec(text.slice(at + prefix.length))?.[0];
+      if (name) found.add(name);
+      at = text.indexOf(prefix, at + prefix.length);
+    }
+  }
+  return found;
+}
+
+/**
+ * Remove Carl's own release folders that no link and no running process uses. Other folders (a host's bundled copies,
+ * say) are never touched. When running processes cannot be listed, nothing is removed.
+ */
+export function prune(appDir: string, running: Set<string> | null = runningReleases(appDir)): string[] {
+  if (!running) return [];
   const keep = linkedTargets(appDir);
   const removed: string[] = [];
   for (const name of readdirSync(appDir)) {
     const path = join(appDir, name);
-    if (!RELEASE_DIR.test(name)) continue;
+    if (!RELEASE_DIR.test(name) || running.has(name)) continue;
     if (lstatSync(path).isSymbolicLink() || keep.has(realpathSync(path))) continue;
     rmSync(path, { recursive: true, force: true });
     removed.push(name);
@@ -370,6 +401,9 @@ export function cleanupPrevious(home: string, inst: Install = detectInstall(), n
     rmSync(prev, { force: true });
     writeState(home, { previousAt: undefined });
     if (!target || linkedTargets(appDir).has(target)) return [];
+    // A gateway still running from it (another bot on the same app folder) keeps it.
+    const running = runningReleases(appDir);
+    if (!running || running.has(basename(target))) return [];
     rmSync(target, { recursive: true, force: true });
     return [basename(target)];
   } catch { return []; }
