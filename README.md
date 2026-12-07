@@ -109,6 +109,7 @@ Downloads are checked against the release's SHA-256 sums and tested before Carl 
   - Shell-command schedules (created by the operator) deliver their output without a model call.
   - Housekeeping built-in schedules (Individuation and feedback) never message you about their own failures: the cause stays in the log and in `lastError`, which `carl status`, `/schedules` and `carl doctor` show. Their successful output is delivered as before, and failed scheduled posts as well as your own prompt and command schedules still report failures in chat.
   - They run in the shell sandbox. To run one of your own scripts outside it (one that needs a login the sandbox hides, such as `cf`'s), set `"unsandboxed": true` on that job in `~/.carl/schedules.json`. The agent cannot set it.
+  - When Carl restarts, a running command job gets 2 s to finish, then SIGTERM, then SIGKILL half a second later. A long job that needs time to save its work on SIGTERM can set `"stopGraceSeconds": <0-600>` on its entry in `~/.carl/schedules.json`: it gets SIGTERM at once and is killed only after that many seconds. The agent cannot set it.
 - **Models:**
   - A primary model, plus fallbacks used only when the primary provably cannot answer: out of quota or credits, a 5xx outage, or an OpenRouter route with no endpoints (see Routing).
   - Switch the model per conversation or globally.

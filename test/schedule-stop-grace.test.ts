@@ -1,0 +1,83 @@
+// A restart gives a long command schedule its own stop grace: SIGTERM at once, SIGKILL only after stopGraceSeconds.
+// Without the field the old behaviour stays (2 s to finish by itself, then SIGTERM, then SIGKILL 0.5 s later).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Scheduler } from "../src/scheduler.ts";
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Waits until the script has installed its TERM trap (it writes `<marker>.ready` right after), so a loaded machine cannot race it. */
+async function ready(marker: string): Promise<void> {
+  for (const end = Date.now() + 10_000; Date.now() < end; await wait(20)) if (existsSync(`${marker}.ready`)) return;
+  throw new Error("the test script never became ready");
+}
+const quiet = { info() {}, warn() {}, error() {}, debug() {} } as any;
+
+function make(home: string, log = quiet) {
+  return new Scheduler(home, log, {
+    prompt: async () => "", builtin: {}, deliver: async () => {},
+    commandSandbox: () => ({ wrap: (a: string[]) => a, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home }, cwd: home }),
+  } as any);
+}
+
+/** A long-running script that traps TERM, takes 1.5 s to write the marker, then exits cleanly. */
+function slowScript(home: string, marker: string): string {
+  const script = join(home, "slow.sh");
+  writeFileSync(script, `#!/bin/bash\ntrap 'sleep 1.5; echo done > "${marker}"; exit 0' TERM\necho ready > "${marker}.ready"\nsleep 30 &\nwait $!\n`, { mode: 0o755 });
+  return script;
+}
+
+test("stopGraceSeconds lets a command schedule finish its TERM handler before SIGKILL", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-grace-"));
+  const marker = join(home, "marker");
+  const s = make(home);
+  const job = s.add({ name: "scrape", when: "@daily", command: slowScript(home, marker), deliver: "none", stopGraceSeconds: 5 });
+  const run = s.runNow(job.id);
+  await ready(marker);
+  const started = Date.now();
+  await s.stop("SIGTERM");
+  await run;
+  assert.ok(existsSync(marker), "the TERM handler wrote its marker inside the 5 s grace");
+  assert.ok(Date.now() - started >= 1_400, "stop waited for the handler instead of killing it");
+});
+
+test("without stopGraceSeconds the default 2 s + 0.5 s still cuts a slow TERM handler short", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-grace-"));
+  const marker = join(home, "marker");
+  const s = make(home);
+  const job = s.add({ name: "scrape", when: "@daily", command: slowScript(home, marker), deliver: "none" });
+  const run = s.runNow(job.id);
+  await ready(marker);
+  await s.stop("SIGTERM");
+  await run;
+  assert.equal(existsSync(marker), false, "SIGKILL came 0.5 s after SIGTERM, before the marker");
+  assert.equal(s.get(job.id).lastStatus, "interrupted");
+});
+
+test("stopGraceSeconds is validated on a live schedules.json edit, with a warning naming the field", () => {
+  const warned: Array<Record<string, unknown> | undefined> = [];
+  const log = { info() {}, warn: (_m: string, data?: Record<string, unknown>) => warned.push(data), error() {}, debug() {} } as any;
+  const home = mkdtempSync(join(tmpdir(), "carl-grace-"));
+  const gw = make(home, log);
+  const job = gw.add({ name: "j", when: "every 1h", command: "true", deliver: "none" });
+  const edit = (patch: Record<string, unknown>) => {
+    const f = join(home, "schedules.json");
+    const d = JSON.parse(readFileSync(f, "utf8"));
+    Object.assign(d.jobs.find((j: any) => j.id === job.id), patch);
+    writeFileSync(f, JSON.stringify(d));
+  };
+
+  for (const bad of [601, -1, "5", null]) {
+    edit({ stopGraceSeconds: bad });
+    (gw as any).adoptExternal();
+    assert.equal(gw.get(job.id).stopGraceSeconds, undefined, `${JSON.stringify(bad)} is rejected`);
+  }
+  assert.equal(warned.length, 4);
+  for (const w of warned) assert.equal(w?.field, "stopGraceSeconds");
+
+  edit({ stopGraceSeconds: 600 });
+  assert.equal((gw as any).adoptExternal(), true);
+  assert.equal(gw.get(job.id).stopGraceSeconds, 600);
+});

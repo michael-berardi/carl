@@ -29,6 +29,12 @@ export interface Job {
   /** Command jobs: minutes before the run is killed (default 10, at most Scheduler.MAX_COMMAND_MINUTES). */
   timeoutMinutes?: number;
   /**
+   * Command jobs, operator-set (the portal or schedules.json; the agent's schedule tool cannot set it): seconds a
+   * restart waits after SIGTERM before SIGKILLing this job's process group (at most MAX_STOP_GRACE_SECONDS). Without
+   * it, the default applies: 2 s to finish by itself, then SIGTERM, then SIGKILL 0.5 s later.
+   */
+  stopGraceSeconds?: number;
+  /**
    * Command jobs only, operator-set (the portal or schedules.json; the agent's schedule tool cannot set it): run outside
    * the shell sandbox, still with the clean environment. For an operator's own script that needs a credential store the
    * sandbox denies, such as cf's login.
@@ -72,13 +78,17 @@ export class Scheduler {
   /** On stop, running command jobs get this long to finish by themselves, then SIGTERM, then SIGKILL after TERM_WAIT_MS. */
   static readonly STOP_GRACE_MS = 2_000;
   static readonly TERM_WAIT_MS = 500;
+  /** Longest per-job stop grace an operator may set (10 min). */
+  static readonly MAX_STOP_GRACE_SECONDS = 600;
+  /** Per process group: the job that started it and the shutdown grace it asked for (ms; undefined keeps the default). */
+  private readonly childGrace = new Map<number, { id: string; name: string; graceMs?: number }>();
   private stopping = false;
   private stopSignal = "restart";
   static readonly POST_ATTEMPTS = 5;
   /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
-  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "unsandboxed"] as const;
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed"] as const;
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -181,6 +191,10 @@ export class Scheduler {
         return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 1)
           ? { ok: true }
           : { ok: false, cause: "must be a finite number >= 1" };
+      case "stopGraceSeconds":
+        return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Scheduler.MAX_STOP_GRACE_SECONDS)
+          ? { ok: true }
+          : { ok: false, cause: `must be a finite number between 0 and ${Scheduler.MAX_STOP_GRACE_SECONDS}` };
     }
   }
 
@@ -285,22 +299,58 @@ export class Scheduler {
   }
 
   /**
-   * Stop ticking and wind down running jobs without failing them. Command jobs get `graceMs` to finish by themselves,
-   * then SIGTERM, then SIGKILL. Any job still running afterwards is recorded as interrupted (saved now, because the
-   * process exits right after) and runs once more at the next start.
+   * Stop ticking and wind down running jobs without failing them. Each command job's process group gets SIGTERM when
+   * its own grace says so, then SIGKILL: a job with `stopGraceSeconds` is told at once and has that long to exit; one
+   * without keeps the default (`graceMs` to finish by itself, then SIGTERM, then TERM_WAIT_MS more). The groups run
+   * side by side, so the total wait is the longest grace, never their sum. Any job still running afterwards is recorded
+   * as interrupted (saved now, because the process exits right after) and runs once more at the next start.
    */
   async stop(reason = "restart", graceMs = Scheduler.STOP_GRACE_MS): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.stopping = true;
     this.stopSignal = reason;
-    const settle = async (ms: number) => {
-      for (const end = Date.now() + ms; this.children.size && Date.now() < end;) await new Promise((r) => setTimeout(r, 25));
-    };
-    await settle(graceMs);
-    for (const pid of this.children) { try { process.kill(-pid, "SIGTERM"); } catch {} }
-    await settle(Scheduler.TERM_WAIT_MS);
-    for (const pid of this.children) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+    const started = Date.now();
+    // One plan per process group: when to send SIGTERM and when to give up and SIGKILL.
+    const plans = new Map<number, { termAt: number; killAt: number; id?: string; name?: string; graceMs?: number }>();
+    for (const pid of this.children) {
+      const meta = this.childGrace.get(pid);
+      const own = meta?.graceMs;
+      plans.set(pid, own !== undefined
+        ? { termAt: started, killAt: started + own, ...meta }
+        : { termAt: started + graceMs, killAt: started + graceMs + Scheduler.TERM_WAIT_MS, ...meta });
+    }
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const termed = new Set<number>();
+    const killed = new Map<number, { id?: string; name?: string; graceMs?: number }>();
+    while (this.children.size) {
+      const now = Date.now();
+      let waiting = false;
+      for (const pid of [...this.children]) {
+        const plan = plans.get(pid);
+        if (!plan) { // a group started after the plan was made: stop it now
+          try { process.kill(-pid, "SIGKILL"); killed.set(pid, {}); } catch {}
+          continue;
+        }
+        if (now >= plan.termAt && !termed.has(pid)) { try { process.kill(-pid, "SIGTERM"); } catch {} termed.add(pid); }
+        if (now >= plan.killAt) {
+          if (!killed.has(pid)) { try { process.kill(-pid, "SIGKILL"); killed.set(pid, plan); } catch {} }
+          continue;
+        }
+        waiting = true;
+      }
+      if (!waiting) {
+        // every remaining group has been SIGKILLed: give the exits a moment to land, then stop waiting
+        for (const end = Date.now() + 500; this.children.size && Date.now() < end;) await sleep(25);
+        break;
+      }
+      await sleep(25);
+    }
+    for (const plan of killed.values()) {
+      const grace = plan.graceMs !== undefined ? `${plan.graceMs / 1000}s` : `${(Scheduler.STOP_GRACE_MS + Scheduler.TERM_WAIT_MS) / 1000}s (default)`;
+      this.log.warn("schedule did not exit in its stop grace; killed", { id: plan.id, name: plan.name, grace });
+    }
     this.children.clear();
+    this.childGrace.clear();
     let changed = false;
     for (const job of this.jobs) {
       if (!this.running.has(job.id) || job.post) continue;
@@ -345,7 +395,7 @@ export class Scheduler {
     if (changed) this.save();
   }
 
-  add(spec: { name: string; when: string; prompt?: string; command?: string; builtin?: string; post?: Job["post"]; deliver: string; onlyIfOutput?: boolean; model?: string; timeoutMinutes?: number }): Job {
+  add(spec: { name: string; when: string; prompt?: string; command?: string; builtin?: string; post?: Job["post"]; deliver: string; onlyIfOutput?: boolean; model?: string; timeoutMinutes?: number; stopGraceSeconds?: number }): Job {
     if (!spec.name?.trim()) throw Object.assign(new Error("a schedule needs a name"), { status: 400 });
     if (!spec.prompt && !spec.command && !spec.builtin && !spec.post) throw Object.assign(new Error("a schedule needs a prompt or a command"), { status: 400 });
     if (spec.post && !/^once\s/i.test(spec.when)) throw Object.assign(new Error('a post schedule fires once: when is "once <ISO time>"'), { status: 400 });
@@ -482,8 +532,18 @@ export class Scheduler {
         } else if (validTimeout > Scheduler.MAX_COMMAND_MINUTES) {
           this.log.warn("schedule timeout clamped", { id: job.id, asked: rawTimeout, applied: minutes });
         }
+        const rawGrace = job.stopGraceSeconds;
+        const stopGraceMs = typeof rawGrace === "number" && Number.isFinite(rawGrace) && rawGrace >= 0
+          ? Math.min(rawGrace, Scheduler.MAX_STOP_GRACE_SECONDS) * 1000
+          : undefined;
+        if (rawGrace !== undefined && (typeof rawGrace !== "number" || !Number.isFinite(rawGrace) || rawGrace < 0)) {
+          this.log.warn("schedule stop grace invalid; using default", { id: job.id, asked: rawGrace });
+        } else if (rawGrace !== undefined && rawGrace > Scheduler.MAX_STOP_GRACE_SECONDS) {
+          this.log.warn("schedule stop grace clamped", { id: job.id, asked: rawGrace, applied: Scheduler.MAX_STOP_GRACE_SECONDS });
+        }
         output = await runCommand(job.command, minutes * 60_000, this.children,
-          sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox);
+          sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox,
+          (pid) => this.childGrace.set(pid, { id: job.id, name: job.name, graceMs: stopGraceMs }));
       } else if (job.prompt) {
         output = await timed(this.runners.prompt(job));
       } else {
@@ -510,6 +570,7 @@ export class Scheduler {
       }
     } finally {
       this.running.delete(job.id);
+      for (const pid of this.childGrace.keys()) if (!this.children.has(pid)) this.childGrace.delete(pid);
       try {
         job.nextRunAt = this.next(job, Date.now());
       } catch {
@@ -534,13 +595,13 @@ export class Scheduler {
   }
 }
 
-export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }): Promise<string> {
+export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }, onSpawn?: (pid: number) => void): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!sandbox) return reject(new Error("command schedules run only in the gateway, where they run inside the shell sandbox"));
     const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10 * 60_000;
     const argv = sandbox.wrap(["/bin/bash", "-lc", command]);
     const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], detached: true, env: sandbox.env, cwd: sandbox.cwd });
-    if (child.pid) groups?.add(child.pid);
+    if (child.pid) { groups?.add(child.pid); onSpawn?.(child.pid); }
     child.on("exit", () => child.pid && groups?.delete(child.pid));
     let out = "";
     const cap = (b: Buffer) => { if (out.length < 200_000) out += b.toString(); };

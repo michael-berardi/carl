@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.25.7 (2026-12-07)
+
+- **A restart no longer kills a long command schedule before it can save its work (`src/scheduler.ts`).** On stop, a running command job got 2 s, then SIGTERM, then SIGKILL 0.5 s later. A daily scraper that needs about 15 s after SIGTERM to close its runs was cut off, and two of its runs were left open and later marked failed. A command job can now set `stopGraceSeconds` (0 to 600) in `schedules.json`: it gets SIGTERM at once and is SIGKILLed only after that grace. Jobs wind down side by side, so a restart waits for the longest grace, not the sum. Jobs without the field behave as before. An invalid value is rejected with a warning naming the field, and a job that had to be killed is logged with its grace.
+
 ## 0.25.6 (2026-12-06)
 
 - **`carl schedules`, `carl ask` and `carl prompt` no longer act as a second gateway on `schedules.json`.** They loaded schedules as the gateway does, so a job the gateway was running showed as "interrupted by restart" and those commands could write that state back. They now open schedules read-only (passive), as the CLI's other paths already did.
