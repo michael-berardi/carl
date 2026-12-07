@@ -223,3 +223,31 @@ test("adoptExternal snapshots only reconciled jobs so skipped post rows keep the
   assert.deepEqual((gw as any).seen.get(forged.id), forgedSnapBefore);
   assert.equal((gw as any).seen.has("j-unadopted"), false);
 });
+
+test("a field this release does not know survives the gateway's saves and follows the file (2026-12-07: stopGraceSeconds lost)", () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-sched-edit-"));
+  const gw = new Scheduler(home, log, runners);
+  const job = gw.add({ name: "scrape", when: "0 4 * * *", command: "true", deliver: "none" });
+  edit(home, job.id, { futureGrace: 120 });
+  gw.add({ name: "other", when: "every 1h", prompt: "x", deliver: "none" }); // any save
+  const read = () => JSON.parse(readFileSync(join(home, "schedules.json"), "utf8")).jobs.find((j: any) => j.id === job.id);
+  assert.equal(read().futureGrace, 120);
+  edit(home, job.id, { futureGrace: 60 });
+  gw.add({ name: "third", when: "every 2h", prompt: "x", deliver: "none" });
+  assert.equal(read().futureGrace, 60);
+  edit(home, job.id, { futureGrace: undefined });
+  gw.add({ name: "fourth", when: "every 3h", prompt: "x", deliver: "none" });
+  assert.equal("futureGrace" in read(), false);
+  // Run state is still never adopted from the file.
+  edit(home, job.id, { lastStatus: "error" });
+  (gw as any).adoptExternal();
+  assert.equal(gw.get(job.id).lastStatus, undefined);
+});
+
+test("KNOWN_FIELDS lists every Job field, so no field of ours is ever treated as foreign", () => {
+  const src = readFileSync(new URL("../src/scheduler.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("export interface Job {"));
+  const fields = [...body.slice(0, body.indexOf("\n}\n")).matchAll(/^  ([a-zA-Z]+)\??:/gm)].map((m) => m[1]);
+  assert.ok(fields.length > 20);
+  for (const f of fields) assert.ok(Scheduler.KNOWN_FIELDS.has(f), f);
+});

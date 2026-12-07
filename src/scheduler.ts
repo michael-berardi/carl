@@ -96,6 +96,9 @@ export class Scheduler {
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed", "waste"] as const;
+  /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
+  static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "lastError", "nextRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -247,6 +250,15 @@ export class Scheduler {
     for (const job of this.jobs) {
       const f = inFile.get(job.id);
       if (!f || job.post || f.post) continue;
+      // A field this release does not know (one a newer Carl or the operator added) is kept, never erased by our save
+      // (2026-12-07: a 0.25.6 gateway dropped the `stopGraceSeconds` added for 0.25.7 before it restarted onto 0.25.7).
+      // The file is the only authority for them, so they mirror it exactly (added, changed or removed outside).
+      for (const k of new Set([...Object.keys(f), ...Object.keys(job)])) {
+        if (Scheduler.KNOWN_FIELDS.has(k) || JSON.stringify((f as any)[k]) === JSON.stringify((job as any)[k])) continue;
+        if (k in f) (job as any)[k] = (f as any)[k]; else delete (job as any)[k];
+        mutated = true;
+        this.log.info("schedule field this release does not know: kept as in schedules.json", { id: job.id, field: k });
+      }
       const changed: string[] = [];
       let whenChanged = false;
       let nextRunAt: number | undefined;

@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.26.1 (2026-12-07)
+
+- **A schedule field this release does not know is kept, not erased (`src/scheduler.ts`).** Each save rewrote `schedules.json` from the gateway's memory, which held only the fields that release knew. A field added for a newer Carl was dropped by the older gateway still running: the `stopGraceSeconds` set for 0.25.7 on the scraper and describe jobs was gone before the gateway restarted onto 0.25.7. Unknown fields now mirror the file (added, changed or removed outside), are logged once when taken, and run state is still never read from the file. A test fails if a Job field is missing from the known list.
+
 ## 0.26.0 (2026-12-07)
 
 - **A wasteful schedule is raised as a blocker instead of quietly burning runs and tokens (`src/schedule-waste.ts`, `src/scheduler.ts`).** Every run is now recorded in `CARL_HOME/state/schedule-runs.jsonl` (status, outcome, output hash, exit code, error, tokens and cost when the run reports them; never the output itself), bounded to its newest 4000 records under 2 MB. After each run Carl reads the last 7 days (no model call) and flags a schedule whose latest runs keep failing with the same cause (3 in a row), whose latest runs keep spending tokens with nothing to show (6 in a row that together spent 200k tokens), whose runs start before the previous one ended or pass their next slot in a quarter of runs or more, that duplicates another enabled schedule's work, or whose spend per day is above a floor (1M tokens or 2 in cost) that its useful runs do not justify (250k tokens or 0.5 per useful run). A quiet check that costs nothing is never waste, and a run a restart or stop cut short never counts. Each finding carries the run evidence and a concrete recommendation (lower the cadence, pause, fix the cause, merge), and goes to the home chat as one message per schedule and to the log. It is raised once and again only when it materially changes (a new cause, or spend per day doubled); a finding gone for a week is forgotten. A flagged schedule is never paused or removed automatically.
