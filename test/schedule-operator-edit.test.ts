@@ -88,6 +88,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     unsandboxed: 1,
     timeoutMinutes: "45",
     stopGraceSeconds: 601,
+    waste: { progressExitCodes: ["3"] },
   });
   assert.equal((gw as any).adoptExternal(), false);
 
@@ -104,6 +105,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
   assert.equal(afterBad.unsandboxed, undefined);
   assert.equal(afterBad.timeoutMinutes, 30);
   assert.equal(afterBad.stopGraceSeconds, undefined);
+  assert.equal(afterBad.waste, undefined);
 
   const warns = entries.filter((e) => e.level === "warn" && e.msg === "schedule edit in schedules.json ignored");
   assert.deepEqual(warns.map((w) => w.data?.field).sort(), [...Scheduler.OPERATOR_FIELDS].sort());
@@ -137,6 +139,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     unsandboxed: true,
     timeoutMinutes: 60,
     stopGraceSeconds: 30,
+    waste: { progressExitCodes: [3], dailyTokens: 2_000_000 },
   });
   assert.equal((gw as any).adoptExternal(), true);
   const fixed = gw.get(job.id);
@@ -150,6 +153,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
   assert.equal(fixed.unsandboxed, true);
   assert.equal(fixed.timeoutMinutes, 60);
   assert.equal(fixed.stopGraceSeconds, 30);
+  assert.deepEqual(fixed.waste, { progressExitCodes: [3], dailyTokens: 2_000_000 });
 });
 
 test("runCommand and command execution guard against non-numeric timeouts", async () => {

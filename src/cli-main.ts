@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { carlHome, ConfigError, ensureHome, loadConfig, mcpFile, secret } from "./config.ts";
 import { Log } from "./log.ts";
 import { COMMIT, VERSION } from "./version.ts";
+import type { Job } from "./scheduler.ts";
 import { GATEWAY_OPTIONS, ASK_OPTIONS, SEND_OPTIONS, USAGE, distance } from "./cli-help.ts";
 
 const HELP = `carl ${VERSION}: the minimal bot gateway
@@ -27,7 +28,8 @@ const HELP = `carl ${VERSION}: the minimal bot gateway
   carl reflect --approve <id>       approve a queued proposal into a standing procedure
   carl reflect --decline <id> [why] decline a queued proposal so it is not asked again
   carl reflect --revert <id>        undo a procedure the pass adopted
-  carl schedules                    list schedules
+  carl schedules [audit [--days N] [--json]]
+                                    list schedules, or flag the wasteful ones
   carl post <command>               draft posts: dry-run, now, schedule, approve, record-live, status (carl post help)
   carl prompt [--full]              the system prompt and tools a new conversation gets, with sizes
   carl app [--install]              open the web app in its own window; --install adds Carl.app (macOS)
@@ -72,7 +74,7 @@ async function main(argv: string[]): Promise<number> {
     case "reflect":
       return reflect(rest);
     case "schedules":
-      return schedules();
+      return schedules(rest);
     case "post":
       return (await import("./post/cli.ts")).postCommand(rest);
     case "prompt":
@@ -577,9 +579,38 @@ async function app(args: string[]): Promise<number> {
   return r.status ?? 1;
 }
 
-async function schedules(): Promise<number> {
+async function schedules(args: string[] = []): Promise<number> {
   const { Scheduler } = await import("./scheduler.ts");
   const cfg = loadConfig();
+  if (args[0] === "audit") {
+    const { values } = parseArgs({ args: args.slice(1), options: { days: { type: "string" }, json: { type: "boolean" } } });
+    const days = values.days === undefined ? 7 : Number(values.days);
+    if (!Number.isFinite(days) || days <= 0) {
+      console.error("carl schedules audit: --days takes a positive number of days");
+      return 64;
+    }
+    const { analyzeWaste, auditRows, collectRuns, formatWasteReport } = await import("./schedule-waste.ts");
+    const file = join(cfg.home, "schedules.json");
+    if (!existsSync(file)) console.error(`carl schedules audit: no ${file}; auditing the recorded run history only`);
+    const jobs: Job[] = (() => {
+      try {
+        const raw = JSON.parse(readFileSync(file, "utf8"));
+        return Array.isArray(raw.jobs) ? raw.jobs : [];
+      } catch (e) {
+        if (existsSync(file)) console.error(`carl schedules audit: cannot read ${file}: ${(e as Error).message}`);
+        return [];
+      }
+    })();
+    const now = Date.now();
+    // Recorded runs plus, for the time before the run file existed, runs derived from the gateway log.
+    const report = analyzeWaste(collectRuns(cfg.home, now - days * 86_400_000), jobs, { days, now });
+    console.log(values.json ? JSON.stringify({ ...report, rows: auditRows(report, jobs) }, null, 2) : formatWasteReport(report, jobs));
+    return 0;
+  }
+  if (args.length) {
+    console.error(`carl schedules: unknown subcommand "${args[0]}". Try: carl schedules audit [--days N] [--json]`);
+    return 64;
+  }
   const s = new Scheduler(cfg.home, new Log(undefined), { prompt: async () => "", builtin: {}, deliver: async () => {} }, { passive: true });
   console.log(s.describe());
   return 0;

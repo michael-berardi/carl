@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { nextRun, parseSchedule } from "./cron.ts";
 import type { Log } from "./log.ts";
 import { isSilentReply } from "./reply-text.ts";
+import { analyzeWaste, blockerText, exitCodeOf, outputHash, RunHistory, WasteJournal, wasteSettingsProblem, type RunRecord, type RunResult, type RunUsage, type ScheduleWasteSettings, type WasteFinding, type WasteReport } from "./schedule-waste.ts";
 
 export { isSilentReply };
 
@@ -41,6 +42,12 @@ export interface Job {
    */
   unsandboxed?: boolean;
   /**
+   * Operator-set (schedules.json; the agent's schedule tool cannot set it): how the waste check judges this schedule.
+   * `{"off": true}` never flags it; `{"progressExitCodes": [3]}` says exit 3 means "made progress, more left" (not a
+   * failure); any threshold of WasteThresholds (dailyTokens, failureStreak, ...) overrides the default for this job.
+   */
+  waste?: ScheduleWasteSettings;
+  /**
    * Post jobs only (the post primitive, src/post): fire this draft at `when` ("once <ISO>"). Set by the post service after
    * it checks the operator's approval, never by the agent's schedule tool or the portal's generic form. The runner checks
    * the approval again when the job fires. A run that fails before any click is retried up to POST_ATTEMPTS times; a failure
@@ -61,7 +68,7 @@ export interface Job {
   nextRunAt?: number;
 }
 
-export type JobRunner = (job: Job, opts?: { force?: boolean }) => Promise<string>;
+export type JobRunner = (job: Job, opts?: { force?: boolean }) => Promise<string | RunResult>;
 
 export class Scheduler {
   private jobs: Job[] = [];
@@ -88,7 +95,7 @@ export class Scheduler {
   /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
-  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed"] as const;
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed", "waste"] as const;
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -106,14 +113,21 @@ export class Scheduler {
     this.seen = new Map(jobs.map((j) => [j.id, this.snapshotJob(j)]));
   }
   private readonly file: string;
+  /** Recorded run history and the blockers already raised from it (never the schedules themselves). */
+  private readonly history: RunHistory;
+  private readonly wasteJournal: WasteJournal;
+  private wasteBusy = false;
 
   private readonly log: Log;
   private readonly runners: {
     prompt: JobRunner; builtin: Record<string, JobRunner>; deliver: (job: Job, text: string) => Promise<void>;
+    /** How a waste blocker reaches the operator (the home chat); without it blockers only reach the log. */
+    notify?: (text: string) => Promise<void>;
     commandSandbox?: () => { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string };
   };
   constructor(home: string, log: Log, runners: {
     prompt: JobRunner; builtin: Record<string, JobRunner>; deliver: (job: Job, text: string) => Promise<void>;
+    notify?: (text: string) => Promise<void>;
     /** How command jobs run: wrap the argv (the shell sandbox) and the environment they get. */
     commandSandbox?: () => { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string };
   }, opts: { passive?: boolean } = {}) {
@@ -121,6 +135,8 @@ export class Scheduler {
     this.log = log;
     this.runners = runners;
     this.file = join(home, "schedules.json");
+    this.history = new RunHistory(home);
+    this.wasteJournal = new WasteJournal(home);
     this.load();
   }
 
@@ -195,6 +211,10 @@ export class Scheduler {
         return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Scheduler.MAX_STOP_GRACE_SECONDS)
           ? { ok: true }
           : { ok: false, cause: `must be a finite number between 0 and ${Scheduler.MAX_STOP_GRACE_SECONDS}` };
+      case "waste": {
+        const problem = wasteSettingsProblem(value);
+        return problem ? { ok: false, cause: problem } : { ok: true };
+      }
     }
   }
 
@@ -469,6 +489,8 @@ export class Scheduler {
       if (!job.enabled || job.nextRunAt === undefined || job.nextRunAt > now) continue;
       if (this.running.has(job.id)) {
         if (job.post) continue; // a post keeps its slot: its retry rules read it
+        // The interval passed while the run was still going: recorded so the audit can see it.
+        this.recordOverlapSkip(job, now);
         // A run that outlasts its interval passes its next slot. That slot is skipped (a job never runs twice at once), so
         // the next run is the following slot, not a time in the past: UltraTerm reads a past slot as a dead scheduler.
         // Only a live scheduler moves it, so a scheduler that really stopped still shows as overdue.
@@ -493,6 +515,14 @@ export class Scheduler {
       if (!Number.isNaN(slot) && Date.now() < slot) { this.log.info("post job not run: its slot has not arrived", { id: job.id }); return; }
     }
     this.running.add(job.id);
+    const startedAt = Date.now();
+    let usage: RunUsage = {};
+    // A runner may report the usage of its model call along with its text; the text is what the job delivers.
+    const settle = (value: string | RunResult): string => {
+      if (typeof value === "string") return value;
+      usage = { ...(value.tokensIn !== undefined ? { tokensIn: value.tokensIn } : {}), ...(value.tokensOut !== undefined ? { tokensOut: value.tokensOut } : {}), ...(value.cost !== undefined ? { cost: value.cost } : {}) };
+      return value.text;
+    };
     let output = "";
     try {
       job.lastStatus = "running";
@@ -521,7 +551,7 @@ export class Scheduler {
       if (job.builtin) {
         const run = this.runners.builtin[job.builtin];
         if (!run) throw new Error(`unknown built-in job "${job.builtin}"`);
-        output = await timed(run(job, { force }));
+        output = settle(await timed(run(job, { force })));
       } else if (job.command) {
         const sandbox = this.runners.commandSandbox?.();
         const rawTimeout = job.timeoutMinutes;
@@ -545,7 +575,7 @@ export class Scheduler {
           sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox,
           (pid) => this.childGrace.set(pid, { id: job.id, name: job.name, graceMs: stopGraceMs }));
       } else if (job.prompt) {
-        output = await timed(this.runners.prompt(job));
+        output = settle(await timed(this.runners.prompt(job)));
       } else {
         throw new Error("job has neither prompt, command nor builtin");
       }
@@ -553,6 +583,9 @@ export class Scheduler {
       job.lastError = undefined;
       job.resumed = undefined;
     } catch (e) {
+      // A failed model run still spent tokens; its runner attaches the usage to the error.
+      const spent = (e as { usage?: unknown }).usage;
+      if (spent && typeof spent === "object") settle({ text: "", ...(spent as RunUsage) });
       if (this.stopping && !job.post) {
         // The gateway is shutting down: this run was cut short, it did not fail. No failure is delivered.
         this.markInterrupted(job);
@@ -591,6 +624,81 @@ export class Scheduler {
         this.log.error("schedule delivery failed", { id: job.id, error: (e as Error).message });
         try { this.save(); } catch {}
       });
+    }
+    this.recordRun(job, { startedAt, output, usage }); // on success `output` is the run's own text (a failure is not hashed)
+    // Cheap (reads the bounded history, no model call): a schedule that keeps wasting runs is raised as a blocker, once.
+    // Not while stopping: a run a restart cut short says nothing about its schedule, and the process is about to exit.
+    if (!this.stopping) this.checkWaste();
+  }
+
+  /** One history record per finished run: status, outcome, output hash, exit code and usage, never the output itself. */
+  private recordRun(job: Job, o: { startedAt: number; output: string; usage: RunUsage }): void {
+    try {
+      const status = job.lastStatus === "error" ? "error" : job.lastStatus === "interrupted" ? "interrupted" : "ok";
+      const text = o.output.trim();
+      // A model run that replied with nothing (or a silence marker) did nothing worth saying. A command or built-in that
+      // succeeds quietly may still have done its work (a sync prints only on failure): its usefulness is unknown. So is a
+      // reply delivered nowhere (deliver "none"): nobody reads it, the job's value is in what its tools did.
+      const outcome: RunRecord["outcome"] = status === "error" ? "failed"
+        : status === "interrupted" ? undefined
+        : isSilentReply(text) ? "no-op"
+        : !text ? (job.prompt && !job.builtin && !job.command ? "no-op" : undefined)
+        : job.deliver === "none" ? undefined
+        : "changed";
+      const error = status !== "ok" ? job.lastError : undefined;
+      const exitCode = job.command && status === "error" ? exitCodeOf(error) : undefined;
+      const rec: RunRecord = {
+        at: o.startedAt, endedAt: Date.now(), id: job.id, name: job.name, status,
+        ...(outcome ? { outcome } : {}),
+        ...(status === "ok" ? { outputHash: outputHash(text), outputChars: text.length } : {}),
+        ...(error ? { error } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(o.usage.tokensIn !== undefined ? { tokensIn: o.usage.tokensIn } : {}),
+        ...(o.usage.tokensOut !== undefined ? { tokensOut: o.usage.tokensOut } : {}),
+        ...(o.usage.cost !== undefined ? { cost: o.usage.cost } : {}),
+      };
+      this.history.append(rec);
+    } catch (e) {
+      this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
+    }
+  }
+
+  /** A slot that arrived while the previous run was still going: the schedule runs faster than its work finishes. */
+  private recordOverlapSkip(job: Job, at: number): void {
+    try {
+      this.history.append({ at, id: job.id, name: job.name, status: "ok", kind: "overlap-skip" });
+    } catch (e) {
+      this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
+    }
+  }
+
+  /**
+   * Flags wasteful schedules from the recorded history and raises each new finding as a blocker: one message per
+   * schedule in the home chat (runners.notify) and a log line. A finding already raised stays quiet until it materially
+   * changes (WasteJournal). It never pauses or removes a schedule: the blocker carries a recommendation.
+   */
+  checkWaste(opts: { days?: number; now?: number } = {}): WasteReport | undefined {
+    if (this.passive || this.wasteBusy) return undefined;
+    this.wasteBusy = true;
+    try {
+      const now = opts.now ?? Date.now();
+      const days = opts.days ?? 7;
+      const runs = this.history.read(now - days * 86_400_000);
+      const report = analyzeWaste(runs, this.jobs, { ...opts, now, days });
+      const bySchedule = new Map<string, WasteFinding[]>();
+      for (const f of this.wasteJournal.fresh(report.findings, { now })) bySchedule.set(f.scheduleId, [...(bySchedule.get(f.scheduleId) ?? []), f]);
+      for (const [id, found] of bySchedule) {
+        this.log.warn("schedule waste blocker", { id, rules: found.map((f) => f.rule).join(","), evidence: found.map((f) => f.evidence).join(" | ") });
+        // A Telegram hiccup is queued and retried by the outbox; a rejection here is a setup problem (no home chat), so
+        // the blocker stays in the log rather than being raised again after every run.
+        this.runners.notify?.(blockerText(found)).catch((e) => this.log.warn("schedule waste blocker not delivered", { id, error: (e as Error).message }));
+      }
+      return report;
+    } catch (e) {
+      this.log.warn("schedule waste check failed", { error: (e as Error).message });
+      return undefined;
+    } finally {
+      this.wasteBusy = false;
     }
   }
 }

@@ -14,6 +14,7 @@ import { Asks, moduleAskTools } from "./asks.ts";
 import { adoptionReport, individuationPrompt, parseIndividuation, Psyche, readJsonl } from "./psyche.ts";
 import { isSilentReply } from "./reply-text.ts";
 import { type Job, Scheduler } from "./scheduler.ts";
+import type { RunResult } from "./schedule-waste.ts";
 import { cleanEnv, sandboxArgv } from "./sandbox.ts";
 import { ApiServer, json } from "./server.ts";
 import { carlTools, type FileOutput, type Outbox } from "./tools.ts";
@@ -112,6 +113,10 @@ export class Gateway {
       // Failures already name the job.
       deliver: async (job, text) => {
         await this.send(job.deliver, text);
+      },
+      // A schedule waste blocker is an operator notice: it goes to the home chat, never to the job's own target.
+      notify: async (text) => {
+        await this.send("home", text);
       },
       // Command jobs run under the shell sandbox too: the scripts and tools they call are ones the agent can change.
       commandSandbox: () => ({ wrap: (argv) => sandboxArgv(this.brain.shellSandbox, argv), env: cleanEnv(cfg), cwd: cfg.workspace }),
@@ -390,15 +395,17 @@ export class Gateway {
     await this.telegram.sendMarkdown(chatId, text);
   }
 
-  private async runPromptJob(job: Job): Promise<string> {
+  private async runPromptJob(job: Job): Promise<string | RunResult> {
     const key = `schedule:${job.id}`;
     await this.brain.reset(key); // every run starts fresh; storage sweep retains only the latest transcript per schedule
     if (job.model) await this.brain.setModel(key, job.model);
     const limit = setTimeout(() => void this.brain.stop(key), Scheduler.RUN_TIMEOUT_MS - 5_000);
     limit.unref();
     const result = await this.brain.ask(key, { text: job.prompt!, source: "schedule" }).finally(() => clearTimeout(limit));
-    if (!result.ok) throw new Error(result.error ?? "stopped");
-    return result.text;
+    const usage = { tokensIn: result.usage?.input, tokensOut: result.usage?.output, cost: result.usage?.cost };
+    // A failed run spent tokens too: the waste check counts them (the scheduler reads `usage` off the error).
+    if (!result.ok) throw Object.assign(new Error(result.error ?? "stopped"), { usage });
+    return { text: result.text, ...usage };
   }
 
   /** Daily individuation: Self against behaviour; rewrites integrated.md and reports contradictions and proposals. */

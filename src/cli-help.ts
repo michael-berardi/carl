@@ -26,7 +26,7 @@ export const USAGE: Record<string, string> = {
   send: "-t telegram:<chat> [--json] <text>  send a message",
   "ask-post": "<id>  post an ask's questions",
   reflect: "[--pending|--approve <id>|--decline <id> [reason]|--revert <id>]  run or inspect the individuation pass",
-  schedules: "  list schedules",
+  schedules: "[audit [--days N] [--json]]  list schedules, or flag the wasteful ones",
   post: "<command>  draft posts",
   prompt: "[--full]  inspect the system prompt",
   app: "[--install]  open or install the web app",
