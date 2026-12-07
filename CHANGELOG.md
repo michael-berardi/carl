@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.0 (2026-12-07)
+
+- **A prompt schedule can skip its model run when nothing changed (`skipUnless`, `src/scheduler.ts`).** A queue check that runs every 20 minutes spent about 4.3M tokens a day, mostly to find the same state again. A schedule can now name a gate command that prints a fingerprint of what it acts on. Carl runs it first, in the shell sandbox and with no model, and skips the model run when the fingerprint matches the last real run's. The job still runs at least every `maxSkipMinutes` (default 360), always runs when the gate fails, times out (60 s) or prints nothing (logged with the cause), and a portal Run always runs. Skips are recorded as `gate-skip` in the run history and never count as runs or waste. Operator-set in `schedules.json` only, validated live like the other fields.
+- **The waste check's advice names the gate.** A schedule flagged for spend now recommends a `skipUnless` gate alongside a lower cadence.
+
 ## 0.26.1 (2026-12-07)
 
 - **A schedule field this release does not know is kept, not erased (`src/scheduler.ts`).** Each save rewrote `schedules.json` from the gateway's memory, which held only the fields that release knew. A field added for a newer Carl was dropped by the older gateway still running: the `stopGraceSeconds` set for 0.25.7 on the scraper and describe jobs was gone before the gateway restarted onto 0.25.7. Unknown fields now mirror the file (added, changed or removed outside), are logged once when taken, and run state is still never read from the file. A test fails if a Job field is missing from the known list.

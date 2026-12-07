@@ -89,6 +89,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     timeoutMinutes: "45",
     stopGraceSeconds: 601,
     waste: { progressExitCodes: ["3"] },
+    skipUnless: { command: "" },
   });
   assert.equal((gw as any).adoptExternal(), false);
 
@@ -106,6 +107,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
   assert.equal(afterBad.timeoutMinutes, 30);
   assert.equal(afterBad.stopGraceSeconds, undefined);
   assert.equal(afterBad.waste, undefined);
+  assert.equal(afterBad.skipUnless, undefined);
 
   const warns = entries.filter((e) => e.level === "warn" && e.msg === "schedule edit in schedules.json ignored");
   assert.deepEqual(warns.map((w) => w.data?.field).sort(), [...Scheduler.OPERATOR_FIELDS].sort());

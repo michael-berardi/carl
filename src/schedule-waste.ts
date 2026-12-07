@@ -23,8 +23,11 @@ export interface RunRecord {
   id: string;
   name?: string;
   status: RunStatus;
-  /** "run" (default) or "overlap-skip": a slot that arrived while the previous run was still going. */
-  kind?: "run" | "overlap-skip";
+  /**
+   * "run" (default); "overlap-skip": a slot that arrived while the previous run was still going; "gate-skip": the
+   * schedule's skipUnless gate found nothing changed, so no model ran (free, never waste).
+   */
+  kind?: "run" | "overlap-skip" | "gate-skip";
   /** Unset when the run's usefulness cannot be told (a command that succeeds quietly, a log line without output). */
   outcome?: RunOutcome;
   /** Hash of the run's output, so identical output is recognised across runs. */
@@ -73,6 +76,9 @@ export function exitCodeOf(error: string | undefined): number | undefined {
 export const INTERRUPTED_ERROR = /^(?:stopped|aborted|interrupted by (?:a )?restart\b)/i;
 
 /** One record, validated: a damaged line is dropped (never guessed at), and a partial one keeps what it has. */
+/** A record that is not a run: a passed-over slot or a gate skip. */
+const isSkip = (r: RunRecord): boolean => r.kind === "overlap-skip" || r.kind === "gate-skip";
+
 function parseRecord(raw: unknown): RunRecord | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const r = raw as Record<string, unknown>;
@@ -80,7 +86,7 @@ function parseRecord(raw: unknown): RunRecord | undefined {
   const status: RunStatus = r.status === "error" || r.status === "interrupted" ? r.status : "ok";
   const rec: RunRecord = { at: r.at, id: r.id, status };
   if (typeof r.name === "string" && r.name) rec.name = r.name;
-  if (r.kind === "overlap-skip") rec.kind = "overlap-skip";
+  if (r.kind === "overlap-skip" || r.kind === "gate-skip") rec.kind = r.kind;
   if (isCount(r.endedAt)) rec.endedAt = r.endedAt;
   if (r.outcome === "changed" || r.outcome === "no-op" || r.outcome === "failed") rec.outcome = r.outcome;
   if (typeof r.outputHash === "string" && /^[0-9a-f]{4,64}$/.test(r.outputHash)) rec.outputHash = r.outputHash;
@@ -252,7 +258,7 @@ const SAME_RUN_MS = 15_000;
 export function collectRuns(home: string, sinceMs: number, history = new RunHistory(home)): RunRecord[] {
   const recorded = history.read(sinceMs);
   const starts = new Map<string, number[]>();
-  for (const rec of recorded) if (rec.kind !== "overlap-skip") starts.set(rec.id, [...(starts.get(rec.id) ?? []), rec.at]);
+  for (const rec of recorded) if (!isSkip(rec)) starts.set(rec.id, [...(starts.get(rec.id) ?? []), rec.at]);
   const all = [...recorded];
   for (const file of gatewayLogFiles(home)) {
     for (const rec of runsFromGatewayLog(file, sinceMs)) {
@@ -442,7 +448,7 @@ export function analyzeWaste(runs: RunRecord[], jobs: Job[], opts: WasteOptions 
     all.sort((a, b) => a.at - b.at);
     const job = jobById.get(id);
     // History outlives a schedule: a removed one is not judged, and not raised as a blocker either.
-    if (!job && jobs.length) { ignored.push({ id, runs: all.filter((r) => r.kind !== "overlap-skip").length }); continue; }
+    if (!job && jobs.length) { ignored.push({ id, runs: all.filter((r) => !isSkip(r)).length }); continue; }
     const name = job?.name ?? all.find((r) => r.name)?.name;
     const raw = (job as { waste?: unknown } | undefined)?.waste;
     const problem = wasteSettingsProblem(raw);
@@ -452,7 +458,7 @@ export function analyzeWaste(runs: RunRecord[], jobs: Job[], opts: WasteOptions 
     for (const k of THRESHOLD_KEYS) if (typeof own[k] === "number") o[k] = own[k]!;
     const progress = new Set(own.progressExitCodes ?? []);
     const skips = all.filter((r) => r.kind === "overlap-skip");
-    const list = all.filter((r) => r.kind !== "overlap-skip").map((r) => normalise(r, progress));
+    const list = all.filter((r) => !isSkip(r)).map((r) => normalise(r, progress));
     const outcomes = outcomeSeries(list);
     // A run a restart cut short is not the schedule's waste: it is left out of the spend as well as the streaks.
     const counted = list.filter((r) => r.status !== "interrupted");
@@ -567,7 +573,7 @@ export function analyzeWaste(runs: RunRecord[], jobs: Job[], opts: WasteOptions 
         findings.push({
           scheduleId: id, name, rule: "cost", key: `${id}|cost`, level: overTokens ? perDay / o.dailyTokens : costPerDay / o.dailyCost, tokens, cost,
           evidence: `${fmt(perDay)} tokens/day${cost > 0 ? ` (${costPerDay.toFixed(2)} cost/day)` : ""}: ${fmt(tokens)} tokens over ${counted.length} runs in ${spanDays.toFixed(1)} days, ${runsPerDay.toFixed(1)} runs/day at a median ${fmt(median)} tokens each; ${unknown ? "no run records whether it was useful" : `${useful} useful run(s)${useful ? `, ${fmt(perUseful)} tokens each` : ""}`} (floor ${fmt(o.dailyTokens)}/day${unknown ? "" : `, ${fmt(o.tokensPerUseful)} per useful run`})`,
-          recommendation: `Lower the cadence toward how often a run is useful${!unknown && useful ? ` (about ${(useful / spanDays).toFixed(1)}/day against ${runsPerDay.toFixed(1)} runs/day)` : ""}, use a cheaper model or a shorter prompt, or trigger it on the event it waits for.${unknown ? " Have it reply with a silence marker such as [SILENT] when a run changes nothing, so its useful runs can be counted." : ""} If the spend is worth it, raise its "waste": {"dailyTokens": ...}.`,
+          recommendation: `Lower the cadence toward how often a run is useful${!unknown && useful ? ` (about ${(useful / spanDays).toFixed(1)}/day against ${runsPerDay.toFixed(1)} runs/day)` : ""}, use a cheaper model or a shorter prompt, or give it a "skipUnless" gate (a free command printing a fingerprint of what it acts on) so unchanged runs skip the model.${unknown ? " Have it reply with a silence marker such as [SILENT] when a run changes nothing, so its useful runs can be counted." : ""} If the spend is worth it, raise its "waste": {"dailyTokens": ...}.`,
         });
       }
     } else if (job?.prompt) {
@@ -596,7 +602,7 @@ export function analyzeWaste(runs: RunRecord[], jobs: Job[], opts: WasteOptions 
   }
 
   findings.sort((a, b) => a.scheduleId.localeCompare(b.scheduleId) || a.rule.localeCompare(b.rule));
-  return { windowDays, since, now, schedules: jobs.length, runs: inWindow.filter((r) => r.kind !== "overlap-skip").length, findings, skipped, stats, ignored };
+  return { windowDays, since, now, schedules: jobs.length, runs: inWindow.filter((r) => !isSkip(r)).length, findings, skipped, stats, ignored };
 }
 
 /** One blocker message per schedule: what was seen, what to do, and that nothing was changed. */

@@ -48,6 +48,17 @@ export interface Job {
    */
   waste?: ScheduleWasteSettings;
   /**
+   * Prompt jobs, operator-set (schedules.json; the agent's schedule tool cannot set it): a cheap gate that runs before the
+   * model. `command` runs in the same shell sandbox as command schedules and prints a fingerprint of the state the job
+   * acts on (job ids and statuses, a file's hash). When the fingerprint matches the last run's, the model run is skipped
+   * (no tokens) and recorded as a skip. The job still runs at least every `maxSkipMinutes` (default 360), and runs as
+   * usual when the gate fails or prints nothing, so a broken gate never silences the job.
+   */
+  skipUnless?: { command: string; maxSkipMinutes?: number; unsandboxed?: boolean };
+  /** Run state: the gate's fingerprint at the last real run, and when that run started. */
+  gateFingerprint?: string;
+  gateRunAt?: number;
+  /**
    * Post jobs only (the post primitive, src/post): fire this draft at `when` ("once <ISO>"). Set by the post service after
    * it checks the operator's approval, never by the agent's schedule tool or the portal's generic form. The runner checks
    * the approval again when the job fires. A run that fails before any click is retried up to POST_ATTEMPTS times; a failure
@@ -87,6 +98,10 @@ export class Scheduler {
   static readonly TERM_WAIT_MS = 500;
   /** Longest per-job stop grace an operator may set (10 min). */
   static readonly MAX_STOP_GRACE_SECONDS = 600;
+  /** A `skipUnless` gate must answer within this long; a slower gate runs the job. */
+  static readonly GATE_TIMEOUT_MS = 60_000;
+  /** Without its own maxSkipMinutes, a gated job still runs at least this often. */
+  static readonly GATE_MAX_SKIP_MINUTES = 360;
   /** Per process group: the job that started it and the shutdown grace it asked for (ms; undefined keeps the default). */
   private readonly childGrace = new Map<number, { id: string; name: string; graceMs?: number }>();
   private stopping = false;
@@ -95,10 +110,10 @@ export class Scheduler {
   /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
-  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed", "waste"] as const;
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "lastError", "nextRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -214,6 +229,16 @@ export class Scheduler {
         return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Scheduler.MAX_STOP_GRACE_SECONDS)
           ? { ok: true }
           : { ok: false, cause: `must be a finite number between 0 and ${Scheduler.MAX_STOP_GRACE_SECONDS}` };
+      case "skipUnless": {
+        if (value === undefined) return { ok: true };
+        const v = value as Record<string, unknown>;
+        if (!v || typeof v !== "object" || Array.isArray(v)) return { ok: false, cause: "must be an object {command, maxSkipMinutes?, unsandboxed?}" };
+        if (typeof v.command !== "string" || !v.command.trim()) return { ok: false, cause: "command must be a non-empty string" };
+        if (v.maxSkipMinutes !== undefined && !(typeof v.maxSkipMinutes === "number" && Number.isFinite(v.maxSkipMinutes) && v.maxSkipMinutes >= 1)) return { ok: false, cause: "maxSkipMinutes must be a finite number >= 1" };
+        if (v.unsandboxed !== undefined && typeof v.unsandboxed !== "boolean") return { ok: false, cause: "unsandboxed must be a boolean" };
+        const extra = Object.keys(v).filter((k) => !["command", "maxSkipMinutes", "unsandboxed"].includes(k));
+        return extra.length ? { ok: false, cause: `unknown keys: ${extra.join(", ")}` } : { ok: true };
+      }
       case "waste": {
         const problem = wasteSettingsProblem(value);
         return problem ? { ok: false, cause: problem } : { ok: true };
@@ -536,6 +561,7 @@ export class Scheduler {
       return value.text;
     };
     let output = "";
+    let skipped = false;
     try {
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
@@ -587,7 +613,14 @@ export class Scheduler {
           sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox,
           (pid) => this.childGrace.set(pid, { id: job.id, name: job.name, graceMs: stopGraceMs }));
       } else if (job.prompt) {
-        output = settle(await timed(this.runners.prompt(job)));
+        const gate = force ? undefined : await this.checkGate(job);
+        if (gate?.skip) {
+          skipped = true;
+          output = "";
+        } else {
+          output = settle(await timed(this.runners.prompt(job)));
+          if (gate?.fingerprint !== undefined) { job.gateFingerprint = gate.fingerprint; job.gateRunAt = startedAt; }
+        }
       } else {
         throw new Error("job has neither prompt, command nor builtin");
       }
@@ -637,6 +670,7 @@ export class Scheduler {
         try { this.save(); } catch {}
       });
     }
+    if (skipped) { this.recordGateSkip(job, startedAt); return; }
     this.recordRun(job, { startedAt, output, usage }); // on success `output` is the run's own text (a failure is not hashed)
     // Cheap (reads the bounded history, no model call): a schedule that keeps wasting runs is raised as a blocker, once.
     // Not while stopping: a run a restart cut short says nothing about its schedule, and the process is about to exit.
@@ -670,6 +704,42 @@ export class Scheduler {
         ...(o.usage.cost !== undefined ? { cost: o.usage.cost } : {}),
       };
       this.history.append(rec);
+    } catch (e) {
+      this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
+    }
+  }
+
+  /**
+   * The schedule's `skipUnless` gate: skip when the fingerprint is unchanged since the last real run and that run is
+   * younger than maxSkipMinutes. A gate that fails, times out or prints nothing never skips (logged with its cause).
+   */
+  private async checkGate(job: Job): Promise<{ skip: boolean; fingerprint?: string } | undefined> {
+    const gate = job.skipUnless;
+    if (!gate || typeof gate.command !== "string" || !gate.command.trim()) return undefined;
+    const sandbox = this.runners.commandSandbox?.();
+    let printed: string;
+    try {
+      printed = await runCommand(gate.command, Scheduler.GATE_TIMEOUT_MS, this.children,
+        sandbox && gate.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox);
+    } catch (e) {
+      this.log.warn("schedule gate failed; running the job", { id: job.id, error: (e as Error).message.slice(0, 300) });
+      return undefined;
+    }
+    if (!printed.trim()) {
+      this.log.warn("schedule gate printed nothing; running the job", { id: job.id });
+      return undefined;
+    }
+    const fingerprint = outputHash(printed.trim());
+    const maxMs = (typeof gate.maxSkipMinutes === "number" && Number.isFinite(gate.maxSkipMinutes) && gate.maxSkipMinutes >= 1 ? gate.maxSkipMinutes : Scheduler.GATE_MAX_SKIP_MINUTES) * 60_000;
+    const fresh = job.gateRunAt !== undefined && Date.now() - job.gateRunAt < maxMs;
+    const skip = fresh && job.gateFingerprint === fingerprint;
+    if (skip) this.log.info("schedule skipped: nothing changed since its last run", { id: job.id, name: job.name });
+    return { skip, fingerprint };
+  }
+
+  private recordGateSkip(job: Job, at: number): void {
+    try {
+      this.history.append({ at, endedAt: Date.now(), id: job.id, name: job.name, status: "ok", kind: "gate-skip" });
     } catch (e) {
       this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
     }
