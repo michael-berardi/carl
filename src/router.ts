@@ -12,7 +12,7 @@ import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|resource_exhausted|rate.?limit|usage limit|session limit|weekly limit|limit reached|hit your limit|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i;
 // 5xx only when the message names a status: "HTTP 503", "status 502", "code 500", "5xx". A bare number in a reset
 // hint ("resets in 500 seconds") is not an outage.
-const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|service unavailable|gateway time-?out|internal server error|overloaded/i;
+const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|(?:service|temporarily) unavailable|gateway time-?out|internal server error|overloaded|\b(?:upstream_error|model_backend_error)\b/i;
 const NO_ENDPOINTS = /no endpoints? (?:available|found)|no available (?:endpoints?|providers?)|no provider (?:available|found)/i;
 // The signed-in account's plan cannot run this model, or the provider retired/removed it (410 ModelDeprecated,
 // "Model X isn't included in ..."). Like a quota refusal it is the provider saying no before any output, so the next
@@ -55,6 +55,24 @@ export function nameLocalCause(message: string, baseUrl?: string): string {
 /** True when the message is an HTTP 400 that names a content-inspection, moderation or safety-filter code or type. */
 export function isContentFilter(message: string | undefined): boolean {
   return typeof message === "string" && /\b400\b/.test(message) && CONTENT_FILTER_CODE.test(message);
+}
+
+/**
+ * True when an assistant message emitted visible output or a tool call.
+ * Streaming providers can open an empty thinking or text block before failing with an outage;
+ * a message with no visible text and no tool calls produced nothing for the caller and can move to a fallback.
+ */
+export function hasAssistantOutput(message: Pick<AssistantMessage, "content"> | undefined): boolean {
+  if (!message?.content?.length) return false;
+  for (const block of message.content as Array<{ type?: string; text?: string }>) {
+    if (block.type === "thinking") continue;
+    if (block.type === "text") {
+      if (typeof block.text === "string" && block.text.trim().length > 0) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function isExhaustion(message: Pick<AssistantMessage, "stopReason" | "errorMessage"> | undefined): boolean {
@@ -133,7 +151,7 @@ export function createRouter(opts: { primary: string | (() => string); fallbacks
         const named = nameLocalCause(request.failed.message.errorMessage ?? "", request.failed.model.baseUrl);
         // Move the work only when the failure produced nothing: a partial answer or a started tool call belongs to
         // the model that wrote it. A failed retry arrives here with the failed message stripped from `messages`.
-        const silent = !(request.failed.message.content?.length);
+        const silent = !hasAssistantOutput(request.failed.message);
         const ms = cooldownMs(named);
         exhaustedUntil.set(failed, Date.now() + ms);
         const next = silent ? chain.find((r) => r !== failed && available(r)) : undefined;

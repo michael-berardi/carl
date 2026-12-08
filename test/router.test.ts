@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cooldownMs, createRouter, isContentFilter, isExhaustion, isOutage } from "../src/router.ts";
+import { cooldownMs, createRouter, hasAssistantOutput, isContentFilter, isExhaustion, isOutage } from "../src/router.ts";
 
 const err = (errorMessage: string) => ({ stopReason: "error" as const, errorMessage, content: [] });
 
@@ -166,4 +166,33 @@ test("router: a content-filter refusal after output never switches models mid-tu
   const partial = { ...err('400 {"code":"content_policy_violation"}'), content: [{ type: "text", text: "partial answer" }] };
   assert.equal(r.route({ reason: "retry", thinkingLevel: "low", failed: { model: models["a/p"], message: partial } }).model.id, "p");
   assert.deepEqual(fell, []);
+});
+
+test("router: temporarily unavailable and upstream/backend errors are outages, and empty thinking blocks count as silent", () => {
+  for (const msg of [
+    "upstream_error: The model is temporarily unavailable. Please try again later.",
+    "model_backend_error: The model is temporarily unavailable. Please try again later.",
+    "The service is temporarily unavailable",
+  ]) {
+    assert.ok(isExhaustion(err(msg)), msg);
+    assert.ok(isOutage(err(msg)), msg);
+    assert.equal(cooldownMs(msg), 2 * 60_000, msg);
+  }
+  assert.equal(hasAssistantOutput({ content: [] }), false);
+  assert.equal(hasAssistantOutput({ content: [{ type: "thinking", thinking: "" }] as any }), false);
+  assert.equal(hasAssistantOutput({ content: [{ type: "thinking", thinking: "pondering" }] as any }), false);
+  assert.equal(hasAssistantOutput({ content: [{ type: "text", text: "   " }] as any }), false);
+  assert.equal(hasAssistantOutput({ content: [{ type: "text", text: "hi" }] as any }), true);
+  assert.equal(hasAssistantOutput({ content: [{ type: "toolCall", id: "c1", name: "ls", arguments: {} }] as any }), true);
+
+  const models: Record<string, any> = { "a/p": { provider: "a", id: "p" }, "b/f": { provider: "b", id: "f" } };
+  const fell: string[] = [];
+  const r = createRouter({ primary: "a/p", fallbacks: ["b/f"], resolve: (x) => models[x], events: { onFallback: (from, to) => fell.push(`${from}->${to}`) } });
+  const emptyThinking = {
+    ...err("upstream_error: The model is temporarily unavailable. Please try again later."),
+    content: [{ type: "thinking", thinking: "" }],
+  };
+  assert.equal(r.route({ reason: "retry", thinkingLevel: "medium", failed: { model: models["a/p"], message: emptyThinking } }).model.id, "f");
+  assert.deepEqual(fell, ["a/p->b/f"]);
+  assert.ok((r.exhaustedUntil.get("a/p") ?? 0) > Date.now());
 });

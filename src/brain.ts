@@ -32,7 +32,7 @@ import { readOnlyCache, writeReadOnlyCache } from "./post/safety.ts";
 import { adoptTrustedPath, executableChain, installProfile, NO_EXEC, operatorPath, operatorPathDirs, readSandboxed, CREDENTIAL_NAME, sandboxMcpServer, secretEnvNames, sandboxSpawnHook, secretDirs, secretFiles, writablePaths } from "./sandbox.ts";
 import { resolveClaude } from "./providers/claude-code.ts";
 import { isProviderAccessFailure } from "./provider-failure.ts";
-import { cooldownMs, isExhaustion, nameLocalCause } from "./router.ts";
+import { cooldownMs, hasAssistantOutput, isExhaustion, nameLocalCause } from "./router.ts";
 import { claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
 import { agyProviderConfig, closeAgySessions, PROVIDER as AGY_PROVIDER, resolveAgy } from "./providers/agy.ts";
 import { createRouter } from "./router.ts";
@@ -111,6 +111,8 @@ interface Conversation {
   stopRequested?: boolean;
   /** Increments per run, so a caller can stop its own run and nobody else's. */
   runId?: number;
+  /** Number of fallback model hops already taken in the running turn (caps recovery retries). */
+  fallbackHops?: number;
   /**
    * Verified senders of the running turn: who started it, then everyone whose message was steered into it. A turn
    * carries the permission of its least-permitted sender (work.allowFrom), so it is never only the first one's.
@@ -606,6 +608,7 @@ export class Brain extends EventEmitter {
         { ...this.guardRules(), operatorText: () => this.conversations.get(key)?.operatorText }),
       resultBudget(join(this.cfg.home, "spill"), this.cfg.toolResultMaxChars),
       modelGuidance(this.cfg.modelGuidance, (m) => this.physicalModel(m)),
+      this.fallbackContinuation(key),
     ];
     if (this.cfg.mcp && existsSync(mcpFile(this.cfg)) && this.mcpLoader) {
       // MCP servers reach the model through codemode: one tool, scripts call servers in parallel and
@@ -785,10 +788,51 @@ export class Brain extends EventEmitter {
     return run;
   }
 
+  /**
+   * When a provider fails with a benchable outage or exhaustion that Pi did not retry (for example an HTTP 402/404
+   * refusal, or a mid-turn `upstream_error: The model is temporarily unavailable` after earlier tool calls finished),
+   * bench the failed link, omit the empty error response from context, and continue on the next fallback model
+   * without repeating the prompt or any already-completed tool calls.
+   */
+  private fallbackContinuation(key: string): InlineExtension {
+    return (pi) => {
+      pi.on("agent_before_settle", (event) => {
+        if (event.outcome !== "error" || !this.routerReady) return;
+        const convo = this.conversations.get(key);
+        if (!convo || convo.stopRequested || this.modelRef(convo) !== "carl/auto") return;
+        const last = [...event.context.contextEntries].reverse().find((e) => e.messages.length > 0);
+        if (!last || last.sourceEntry.type !== "message") return;
+        const msg = last.messages.at(-1) as any;
+        if (!msg || msg.role !== "assistant" || msg.stopReason !== "error") return;
+        const named = this.namedFailure(msg);
+        if (!isExhaustion({ stopReason: "error", errorMessage: named })) return;
+        const failedRef = this.failedRef(msg);
+        if (!failedRef) return;
+        const ms = cooldownMs(named);
+        const until = Date.now() + ms;
+        if (ms > 0) this.routerState.set(failedRef, until);
+        // Only continue when this failed response produced no visible text and no tool calls:
+        // a partial answer or started tool call belongs to the model that wrote it.
+        if (hasAssistantOutput(msg) || ms <= 0) return;
+        const hops: number = convo.fallbackHops ?? 0;
+        const next = hops < this.fallbackRefs.length ? this.nextFallback(failedRef) : undefined;
+        if (!next) return;
+        convo.fallbackHops = hops + 1;
+        const reason = named.slice(0, 200);
+        this.noteFallback(failedRef, next, reason, until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
+        return {
+          entries: [{ type: "context_edit", targetId: last.sourceEntry.id, replacement: null }],
+          continue: true,
+        };
+      });
+    };
+  }
+
   private async run(convo: Conversation, text: string, images: ImageContent[] | undefined, sink: ReplySink): Promise<RunResult> {
     const started = Date.now();
     convo.stopRequested = false;
     convo.runId = (convo.runId ?? 0) + 1;
+    convo.fallbackHops = 0;
     sink.onRunStart?.(convo.runId);
     let live = "";
     let toolCalls = 0;
@@ -841,11 +885,9 @@ export class Brain extends EventEmitter {
     let withhold = false;
     const check = (reply: string) => this.replyCheck?.(convo.key, reply, completedTools);
     try {
-      // Pi retries the failures it classifies as transient. A refusal it does not retry (OpenRouter's 402
-      // "insufficient credits" and its 404 "no endpoints available" are not in that set) would end the turn as a
-      // stall, so Carl benches the failed model and runs the same turn again on the next link of the chain. Only
-      // while nothing was written and no tool ran: a partial answer or a started tool call belongs to its model.
-      let attempt = 0;
+      // Pi retries the failures it classifies as transient, and fallbackContinuation handles persisted exhaustion/outage
+      // errors in place (including mid-turn after completed tool calls). This outer loop remains as a safety net if a
+      // refusal ends before any entry is persisted and before any output or tool call ran.
       for (;;) {
         thrown = undefined;
         lastAssistant = undefined;
@@ -857,23 +899,25 @@ export class Brain extends EventEmitter {
         } catch (e) {
           thrown = e as Error;
         }
-        if (convo.stopRequested || !this.routerReady) break;
+        if (convo.stopRequested || !this.routerReady || this.modelRef(convo) !== "carl/auto") break;
         const failed = lastAssistant?.stopReason === "error"
           ? { stopReason: "error" as const, errorMessage: this.namedFailure(lastAssistant) }
           : undefined;
         if (!failed || !isExhaustion(failed)) break;
         const failedRef = this.failedRef(lastAssistant);
         if (!failedRef) break;
-        const until = Date.now() + cooldownMs(failed.errorMessage ?? "");
-        this.routerState.set(failedRef, until); // benched either way: the next turn starts elsewhere
+        const ms = cooldownMs(failed.errorMessage ?? "");
+        const until = Date.now() + ms;
+        if (ms > 0) this.routerState.set(failedRef, until); // benched either way: the next turn starts elsewhere
         // The failure came after output or after a tool ran: finish this turn on its own model (its words and tool
         // calls belong to it), never switch mid-turn and duplicate them. The next turn moves on.
-        if (assistantText(lastAssistant).trim() || attemptTools > 0) break;
-        const next = attempt < this.fallbackRefs.length ? this.nextFallback(failedRef) : undefined;
+        if (hasAssistantOutput(lastAssistant) || attemptTools > 0 || ms <= 0) break;
+        const hops: number = convo.fallbackHops ?? 0;
+        const next = hops < this.fallbackRefs.length ? this.nextFallback(failedRef) : undefined;
         if (!next) break;
+        convo.fallbackHops = hops + 1;
         const reason = (failed.errorMessage ?? "").slice(0, 200);
         this.noteFallback(failedRef, next, reason, until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
-        attempt++;
       }
       const correction = !workQueueFailed && !convo.stopRequested && !thrown && lastAssistant && !["error", "aborted"].includes(lastAssistant.stopReason)
         ? check(assistantText(lastAssistant)) : undefined;
@@ -1247,7 +1291,7 @@ export class Brain extends EventEmitter {
       const messages = session.messages as any[];
       const last = [...messages].reverse().find((m: any) => m.role === "assistant");
       if (last?.stopReason === "error") {
-        const wrote = !!assistantText(last).trim() || messages.some((m) => m.role === "toolResult");
+        const wrote = hasAssistantOutput(last) || messages.some((m) => m.role === "toolResult");
         return { ok: false, error: last.errorMessage ?? "model error", wrote };
       }
       return { ok: true, text: last ? assistantText(last) : "" };

@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { Brain } from "../src/brain.ts";
 import { ensureHome, loadConfig } from "../src/config.ts";
@@ -125,4 +126,105 @@ test("a refusal after output is not retried on another model, but its route stay
   assert.equal(fallbacks.length, 0, "no silent mid-turn model switch");
   assert.ok((brain.routerState.get("router-a/vendor/model-x:variant") ?? 0) > Date.now(),
     "the failed route is benched for the next turn");
+});
+
+test("a mid-turn upstream outage after completed tool calls continues on the fallback without re-running tools", async (t) => {
+  const carl = home();
+  t.after(() => rmSync(join(carl, ".."), { recursive: true, force: true }));
+  const cfg = loadConfig(carl);
+  ensureHome(cfg);
+  const psyche = new Psyche(cfg.home);
+  psyche.seed();
+  const log = { info: () => {}, debug: () => {}, error: () => {}, warn: () => {} };
+  let toolRuns = 0;
+  const pingTool = {
+    name: "ping",
+    label: "Ping",
+    description: "Test tool",
+    parameters: Type.Object({}),
+    async execute() {
+      toolRuns++;
+      return { content: [{ type: "text" as const, text: "pong" }], details: {} };
+    },
+  };
+  const brain = new Brain(cfg, psyche, log as any, () => [pingTool]);
+  const fallbacks: any[] = [];
+  brain.on("fallback", (e) => fallbacks.push(e));
+  await brain.init();
+  t.after(() => brain.shutdown());
+
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("ping", {})),
+    fauxAssistantMessage([{ type: "thinking", thinking: "" } as any], {
+      stopReason: "error",
+      errorMessage: "upstream_error: The model is temporarily unavailable. Please try again later.",
+    }),
+    fauxAssistantMessage(fauxText("FINISHED-AFTER-TOOL")),
+  ]);
+  const result = await brain.ask("cli:midturn", { text: "Run ping and report", source: "cli" });
+  assert.ok(result.ok, result.error);
+  assert.equal(result.model, "faux/model-y", "the fallback finished the turn after the completed tool call");
+  assert.match(result.text, /FINISHED-AFTER-TOOL/);
+  assert.equal(toolRuns, 1, "the completed tool call was not duplicated");
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].from, "router-a/vendor/model-x:variant");
+  assert.equal(fallbacks[0].to, "plan-b/model-y");
+  assert.match(fallbacks[0].reason, /temporarily unavailable/);
+  assert.ok((brain.routerState.get("router-a/vendor/model-x:variant") ?? 0) > Date.now(), "the failed model is benched");
+});
+
+test("when every fallback in the chain also fails mid-turn, the run settles cleanly without looping", async (t) => {
+  const carl = home();
+  t.after(() => rmSync(join(carl, ".."), { recursive: true, force: true }));
+  const cfg = loadConfig(carl);
+  ensureHome(cfg);
+  const psyche = new Psyche(cfg.home);
+  psyche.seed();
+  const log = { info: () => {}, debug: () => {}, error: () => {}, warn: () => {} };
+  const brain = new Brain(cfg, psyche, log as any, () => []);
+  const fallbacks: any[] = [];
+  brain.on("fallback", (e) => fallbacks.push(e));
+  await brain.init();
+  t.after(() => brain.shutdown());
+
+  faux.setResponses([
+    fauxAssistantMessage([{ type: "thinking", thinking: "" } as any], {
+      stopReason: "error",
+      errorMessage: "upstream_error: The model is temporarily unavailable. Please try again later.",
+    }),
+    fauxAssistantMessage([{ type: "thinking", thinking: "" } as any], {
+      stopReason: "error",
+      errorMessage: "model_backend_error: The model is temporarily unavailable. Please try again later.",
+    }),
+  ]);
+  const result = await brain.ask("cli:exhausted", { text: "hello", source: "cli" });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /model_backend_error/);
+  assert.equal(fallbacks.length, 1);
+});
+
+test("a conversation explicitly pinned off carl/auto does not silently fall back", async (t) => {
+  const carl = home();
+  t.after(() => rmSync(join(carl, ".."), { recursive: true, force: true }));
+  const cfg = loadConfig(carl);
+  ensureHome(cfg);
+  const psyche = new Psyche(cfg.home);
+  psyche.seed();
+  const log = { info: () => {}, debug: () => {}, error: () => {}, warn: () => {} };
+  const brain = new Brain(cfg, psyche, log as any, () => []);
+  const fallbacks: any[] = [];
+  brain.on("fallback", (e) => fallbacks.push(e));
+  await brain.init();
+  t.after(() => brain.shutdown());
+
+  await brain.setModel("cli:pinned", "router-a/vendor/model-x:variant");
+  faux.setResponses([
+    fauxAssistantMessage("", {
+      stopReason: "error",
+      errorMessage: "upstream_error: The model is temporarily unavailable. Please try again later.",
+    }),
+  ]);
+  const result = await brain.ask("cli:pinned", { text: "hello", source: "cli" });
+  assert.equal(result.ok, false);
+  assert.equal(fallbacks.length, 0);
 });

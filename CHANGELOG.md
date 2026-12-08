@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.2 (2026-12-08)
+
+- **Transient upstream outages and mid-turn empty errors now fail over cleanly (`src/router.ts`, `src/brain.ts`).** Providers that report `temporarily unavailable`, `upstream_error`, or `model_backend_error` — or open an empty thinking block before aborting with an error — were not classified as silent outages, so scheduled and interactive runs failed instead of moving to the next model in `fallbackModels`. Outage detection now recognises those messages (2-minute cooldown), empty thinking or whitespace-only text blocks count as no output, and an `agent_before_settle` hook omits the failed empty response and continues mid-turn on the next fallback model without duplicating the prompt or already-completed tool calls. Conversations explicitly pinned off `carl/auto` never silently fall back.
+
 ## 0.27.1 (2026-12-07)
 
 - **An update no longer deletes the release a running gateway is still using (`src/update.ts`).** After an update the gateway keeps running its old release until it is idle and restarts, but pruning kept only the folders a link named. `carl update` deleted the running 0.25.7 folder, so the gateway's next model run failed with "Extension path does not exist". Pruning, and retiring the rollback copy, now also keep every release a running process was started from. When the process list cannot be read in full (a sandboxed shell hides other processes), nothing is removed.
