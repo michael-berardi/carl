@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scheduler } from "../src/scheduler.ts";
+import { shutdownHardTimeoutMs } from "../src/cli-main.ts";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Waits until the script has installed its TERM trap (it writes `<marker>.ready` right after), so a loaded machine cannot race it. */
@@ -80,4 +81,23 @@ test("stopGraceSeconds is validated on a live schedules.json edit, with a warnin
   edit({ stopGraceSeconds: 600 });
   assert.equal((gw as any).adoptExternal(), true);
   assert.equal(gw.get(job.id).stopGraceSeconds, 600);
+});
+
+test("maxStopGraceMs tracks active stopGraceSeconds and shutdownHardTimeoutMs extends the gateway exit ceiling", async () => {
+  assert.equal(shutdownHardTimeoutMs(0), 8_000, "idle/default stays at 8 s");
+  assert.equal(shutdownHardTimeoutMs(2_000), 8_000, "short grace stays at 8 s floor");
+  assert.equal(shutdownHardTimeoutMs(120_000), 125_000, "120 s stopGraceSeconds extends hard exit past the grace");
+
+  const home = mkdtempSync(join(tmpdir(), "carl-grace-"));
+  const marker = join(home, "marker");
+  const s = make(home);
+  assert.equal(s.maxStopGraceMs(), 0);
+  const job = s.add({ name: "scrape", when: "@daily", command: slowScript(home, marker), deliver: "none", stopGraceSeconds: 15 });
+  const run = s.runNow(job.id);
+  await ready(marker);
+  assert.equal(s.maxStopGraceMs(), 15_000);
+  assert.equal(shutdownHardTimeoutMs(s.maxStopGraceMs()), 20_000);
+  await s.stop("SIGTERM");
+  await run;
+  assert.equal(s.maxStopGraceMs(), 0);
 });

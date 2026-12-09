@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.3 (2026-12-09)
+
+- **Gateway shutdown now honours `stopGraceSeconds` (`src/cli-main.ts`, `src/scheduler.ts`).** The gateway's hardcoded 8-second exit timer cut off `Scheduler.stop()` before a long command job's `stopGraceSeconds` could finish and save its interrupted state. Shutdown now extends the hard exit ceiling to `max(8 s, longestActiveStopGrace + 5 s)`, while keeping the 8-second ceiling when no running job asks for a longer grace.
+- **Per-schedule `maxResumes` and no alternating restart stalls (`src/scheduler.ts`).** Restart recovery previously cleared `resumed` whenever a second restart declined to rerun a job, so a third restart flipped it back on — alternating between running and sitting idle across restarts. Exhausted jobs now stay paused until their next slot (tracked via `resumeCount`), and checkpointed command jobs can set operator-only `maxResumes` (`0` to `50`, default `1`) in `schedules.json` so they resume cleanly across repeated restarts and reset their budget once a fresh slot runs or completes.
+
 ## 0.27.2 (2026-12-08)
 
 - **Transient upstream outages and mid-turn empty errors now fail over cleanly (`src/router.ts`, `src/brain.ts`).** Providers that report `temporarily unavailable`, `upstream_error`, or `model_backend_error` — or open an empty thinking block before aborting with an error — were not classified as silent outages, so scheduled and interactive runs failed instead of moving to the next model in `fallbackModels`. Outage detection now recognises those messages (2-minute cooldown), empty thinking or whitespace-only text blocks count as no output, and an `agent_before_settle` hook omits the failed empty response and continues mid-turn on the next fallback model without duplicating the prompt or already-completed tool calls. Conversations explicitly pinned off `carl/auto` never silently fall back.

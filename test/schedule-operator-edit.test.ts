@@ -88,6 +88,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     unsandboxed: 1,
     timeoutMinutes: "45",
     stopGraceSeconds: 601,
+    maxResumes: 51,
     waste: { progressExitCodes: ["3"] },
     skipUnless: { command: "" },
   });
@@ -106,6 +107,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
   assert.equal(afterBad.unsandboxed, undefined);
   assert.equal(afterBad.timeoutMinutes, 30);
   assert.equal(afterBad.stopGraceSeconds, undefined);
+  assert.equal(afterBad.maxResumes, undefined);
   assert.equal(afterBad.waste, undefined);
   assert.equal(afterBad.skipUnless, undefined);
 
@@ -141,6 +143,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     unsandboxed: true,
     timeoutMinutes: 60,
     stopGraceSeconds: 30,
+    maxResumes: 10,
     waste: { progressExitCodes: [3], dailyTokens: 2_000_000 },
   });
   assert.equal((gw as any).adoptExternal(), true);
@@ -155,6 +158,7 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
   assert.equal(fixed.unsandboxed, true);
   assert.equal(fixed.timeoutMinutes, 60);
   assert.equal(fixed.stopGraceSeconds, 30);
+  assert.equal(fixed.maxResumes, 10);
   assert.deepEqual(fixed.waste, { progressExitCodes: [3], dailyTokens: 2_000_000 });
 });
 

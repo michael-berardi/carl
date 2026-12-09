@@ -36,6 +36,12 @@ export interface Job {
    */
   stopGraceSeconds?: number;
   /**
+   * Operator-set (schedules.json; the agent's schedule tool cannot set it): how many restarts may rerun an interrupted
+   * job within RESUME_WINDOW_MS before it waits for its next slot (integer 0 to MAX_RESUMES; default 1). Useful for
+   * checkpointed long-running command jobs that may span multiple restarts.
+   */
+  maxResumes?: number;
+  /**
    * Command jobs only, operator-set (the portal or schedules.json; the agent's schedule tool cannot set it): run outside
    * the shell sandbox, still with the clean environment. For an operator's own script that needs a credential store the
    * sandbox denies, such as cf's login.
@@ -73,8 +79,10 @@ export interface Job {
   lastRunAt?: number;
   /** "interrupted": a restart or stop cut the run short. It is not a failure; the job runs once more at the next start. */
   lastStatus?: "ok" | "error" | "running" | "interrupted";
-  /** Set when the rerun of an interrupted run was scheduled; a second interruption waits for the next slot instead of looping. */
+  /** Set when the rerun of an interrupted run was scheduled; cleared when a fresh run starts or finishes. */
   resumed?: boolean;
+  /** Run state: how many restart reruns have been used for the current interrupted run (bounded by maxResumes). */
+  resumeCount?: number;
   lastError?: string;
   nextRunAt?: number;
 }
@@ -98,22 +106,26 @@ export class Scheduler {
   static readonly TERM_WAIT_MS = 500;
   /** Longest per-job stop grace an operator may set (10 min). */
   static readonly MAX_STOP_GRACE_SECONDS = 600;
+  /** Highest per-job restart-resume budget an operator may set. */
+  static readonly MAX_RESUMES = 50;
   /** A `skipUnless` gate must answer within this long; a slower gate runs the job. */
   static readonly GATE_TIMEOUT_MS = 60_000;
   /** Without its own maxSkipMinutes, a gated job still runs at least this often. */
   static readonly GATE_MAX_SKIP_MINUTES = 360;
   /** Per process group: the job that started it and the shutdown grace it asked for (ms; undefined keeps the default). */
   private readonly childGrace = new Map<number, { id: string; name: string; graceMs?: number }>();
+  /** Jobs whose next start is a restart rerun scheduled by `load()` (so `run()` keeps their resumeCount). */
+  private readonly pendingResume = new Set<string>();
   private stopping = false;
   private stopSignal = "restart";
   static readonly POST_ATTEMPTS = 5;
   /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
-  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "unsandboxed", "waste", "skipUnless"] as const;
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
@@ -179,13 +191,29 @@ export class Scheduler {
       }
       let rerun = false;
       if (!job.post && (wasRunning || job.lastStatus === "interrupted")) {
-        // A restart (or a hard kill) is not the job's failure: it runs once more now if the run began recently and it was
-        // not already a rerun; otherwise it waits for its next slot. The job's own lock files decide whether it may start.
+        // A restart (or a hard kill) is not the job's failure: rerun now while within RESUME_WINDOW_MS and below the
+        // job's resume budget (default 1; operator-set `maxResumes` up to MAX_RESUMES for checkpointed long jobs).
+        // Once exhausted, keep `resumeCount` and `resumed` intact instead of clearing them, so a subsequent restart
+        // never toggles an exhausted job back to running. The job's own lock files still decide whether it may start.
         job.lastStatus = "interrupted";
         job.lastError ||= "interrupted by restart";
-        rerun = job.enabled && !job.resumed && Date.now() - (job.lastRunAt ?? 0) < Scheduler.RESUME_WINDOW_MS;
-        job.resumed = rerun;
-        if (rerun) this.log.info("schedule interrupted by a restart: running it again", { id: job.id, name: job.name });
+        const limit = typeof job.maxResumes === "number" && Number.isInteger(job.maxResumes) && job.maxResumes >= 0
+          ? Math.min(job.maxResumes, Scheduler.MAX_RESUMES)
+          : 1;
+        const used = typeof job.resumeCount === "number" && Number.isInteger(job.resumeCount) && job.resumeCount >= 0
+          ? job.resumeCount
+          : (job.resumed ? 1 : 0);
+        const withinWindow = Date.now() - (job.lastRunAt ?? 0) < Scheduler.RESUME_WINDOW_MS;
+        rerun = job.enabled && used < limit && withinWindow;
+        if (rerun) {
+          job.resumeCount = used + 1;
+          job.resumed = true;
+          this.pendingResume.add(job.id);
+          this.log.info("schedule interrupted by a restart: running it again", { id: job.id, name: job.name });
+        } else if (used > 0) {
+          job.resumeCount = used;
+          job.resumed = true;
+        }
       }
       try {
         if (rerun) job.nextRunAt = Date.now();
@@ -229,6 +257,10 @@ export class Scheduler {
         return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Scheduler.MAX_STOP_GRACE_SECONDS)
           ? { ok: true }
           : { ok: false, cause: `must be a finite number between 0 and ${Scheduler.MAX_STOP_GRACE_SECONDS}` };
+      case "maxResumes":
+        return value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= Scheduler.MAX_RESUMES)
+          ? { ok: true }
+          : { ok: false, cause: `must be an integer between 0 and ${Scheduler.MAX_RESUMES}` };
       case "skipUnless": {
         if (value === undefined) return { ok: true };
         const v = value as Record<string, unknown>;
@@ -355,6 +387,16 @@ export class Scheduler {
     void this.tick();
   }
 
+  /** Longest shutdown grace (ms) requested by any currently running command job, or 0 when none set stopGraceSeconds. */
+  maxStopGraceMs(): number {
+    let max = 0;
+    for (const pid of this.children) {
+      const grace = this.childGrace.get(pid)?.graceMs ?? 0;
+      if (grace > max) max = grace;
+    }
+    return max;
+  }
+
   /**
    * Stop ticking and wind down running jobs without failing them. Each command job's process group gets SIGTERM when
    * its own grace says so, then SIGKILL: a job with `stopGraceSeconds` is told at once and has that long to exit; one
@@ -452,7 +494,7 @@ export class Scheduler {
     if (changed) this.save();
   }
 
-  add(spec: { name: string; when: string; prompt?: string; command?: string; builtin?: string; post?: Job["post"]; deliver: string; onlyIfOutput?: boolean; model?: string; timeoutMinutes?: number; stopGraceSeconds?: number }): Job {
+  add(spec: { name: string; when: string; prompt?: string; command?: string; builtin?: string; post?: Job["post"]; deliver: string; onlyIfOutput?: boolean; model?: string; timeoutMinutes?: number; stopGraceSeconds?: number; maxResumes?: number }): Job {
     if (!spec.name?.trim()) throw Object.assign(new Error("a schedule needs a name"), { status: 400 });
     if (!spec.prompt && !spec.command && !spec.builtin && !spec.post) throw Object.assign(new Error("a schedule needs a prompt or a command"), { status: 400 });
     if (spec.post && !/^once\s/i.test(spec.when)) throw Object.assign(new Error('a post schedule fires once: when is "once <ISO time>"'), { status: 400 });
@@ -563,6 +605,11 @@ export class Scheduler {
     let output = "";
     let skipped = false;
     try {
+      const isResume = this.pendingResume.delete(job.id);
+      if (!job.post && !isResume) {
+        job.resumed = undefined;
+        job.resumeCount = undefined;
+      }
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
       if (!job.post) job.lastError = undefined;
@@ -627,6 +674,7 @@ export class Scheduler {
       job.lastStatus = "ok";
       job.lastError = undefined;
       job.resumed = undefined;
+      job.resumeCount = undefined;
     } catch (e) {
       // A failed model run still spent tokens; its runner attaches the usage to the error.
       const spent = (e as { usage?: unknown }).usage;
@@ -640,6 +688,7 @@ export class Scheduler {
         job.lastStatus = "error";
         job.lastError = (e as Error).message.slice(0, 500);
         job.resumed = undefined;
+        job.resumeCount = undefined;
         if (job.post && (e as { final?: boolean }).final) job.noRetry = true;
         // Housekeeping built-ins (not scheduled posts, whose failure the operator must see): a failure stays in the log, lastStatus and lastError for status, /schedules
         // and doctor, but it is never pushed into the operator's chat. A built-in's successful output is unchanged.

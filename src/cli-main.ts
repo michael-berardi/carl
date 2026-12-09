@@ -91,6 +91,11 @@ async function main(argv: string[]): Promise<number> {
   return 64;
 }
 
+/** Hard exit ceiling on shutdown: 8 s by default (below a 10 s supervisor SIGKILL), or 5 s past the longest active job's stopGraceSeconds. */
+export function shutdownHardTimeoutMs(maxJobGraceMs: number): number {
+  return Math.max(8_000, Math.max(0, Number.isFinite(maxJobGraceMs) ? maxJobGraceMs : 0) + 5_000);
+}
+
 async function gateway(args: string[]): Promise<number> {
   const { values } = parseArgs({ args, options: GATEWAY_OPTIONS });
   const [{ Gateway }, { loadPlugins }] = await Promise.all([import("./gateway.ts"), import("./plugins.ts")]);
@@ -102,8 +107,7 @@ async function gateway(args: string[]): Promise<number> {
   const shutdown = async (signal: string) => {
     if (exiting) return;
     exiting = true;
-    // UltraTerm sends SIGKILL 10 s after SIGTERM: finish inside 8 s.
-    const hard = setTimeout(() => process.exit(gw.exitCode || 1), 8_000);
+    const hard = setTimeout(() => process.exit(gw.exitCode || 1), shutdownHardTimeoutMs(gw.scheduler.maxStopGraceMs()));
     hard.unref();
     await gw.stop(signal).catch((e) => console.error(`carl: stop failed: ${(e as Error).message}`));
     process.exit(gw.exitCode);

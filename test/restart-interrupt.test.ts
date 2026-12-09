@@ -104,7 +104,7 @@ test("a command killed by a signal names the signal, never 'exit null'", async (
   assert.doesNotMatch(j.lastError ?? "", /null/);
 });
 
-test("an interrupted job that is interrupted again on its rerun is not rerun forever", () => {
+test("an interrupted job that is interrupted again on its rerun is not rerun forever, and stays off across later restarts", () => {
   const home = mkdtempSync(join(tmpdir(), "carl-int-"));
   const s = make(home, []);
   const job = s.add({ name: "render", when: "30 8 * * *", command: "true", deliver: "home" });
@@ -114,6 +114,48 @@ test("an interrupted job that is interrupted again on its rerun is not rerun for
   writeFileSync(file, JSON.stringify(raw));
   const again = make(home, []);
   assert.ok(again.get(job.id).nextRunAt! > Date.now() + 60_000);
+  // Regression (2026-12-09): saving and restarting a third time must not flip `resumed` back to false and rerun it.
+  (again as any).save();
+  const third = make(home, []);
+  assert.ok(third.get(job.id).nextRunAt! > Date.now() + 60_000);
+});
+
+test("maxResumes lets a checkpointed schedule survive multiple restarts without alternating idle stalls", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-int-"));
+  const s = make(home, []);
+  const job = s.add({ name: "long-job", when: "0 4 * * *", command: "true", deliver: "none", maxResumes: 3 });
+  const file = join(home, "schedules.json");
+  const setInterrupted = (patch: Record<string, unknown>) => {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    Object.assign(raw.jobs[0], { lastStatus: "interrupted", lastRunAt: Date.now() - 60_000, ...patch });
+    writeFileSync(file, JSON.stringify(raw));
+  };
+
+  setInterrupted({});
+  const r1 = make(home, []);
+  assert.ok(r1.get(job.id).nextRunAt! <= Date.now() + 1_000, "restart 1/3 resumes immediately");
+  assert.equal(r1.get(job.id).resumeCount, 1);
+  (r1 as any).save();
+
+  const r2 = make(home, []);
+  assert.ok(r2.get(job.id).nextRunAt! <= Date.now() + 1_000, "restart 2/3 resumes immediately (no alternating stall)");
+  assert.equal(r2.get(job.id).resumeCount, 2);
+  (r2 as any).save();
+
+  const r3 = make(home, []);
+  assert.ok(r3.get(job.id).nextRunAt! <= Date.now() + 1_000, "restart 3/3 resumes immediately");
+  assert.equal(r3.get(job.id).resumeCount, 3);
+  (r3 as any).save();
+
+  const r4 = make(home, []);
+  assert.ok(r4.get(job.id).nextRunAt! > Date.now() + 60_000, "restart 4/3 stops resuming until the next slot");
+  assert.equal(r4.get(job.id).resumeCount, 3);
+
+  // When a fresh scheduled run later completes cleanly, the resume budget resets.
+  await r4.runNow(job.id);
+  assert.equal(r4.get(job.id).lastStatus, "ok");
+  assert.equal(r4.get(job.id).resumeCount, undefined);
+  assert.equal(r4.get(job.id).resumed, undefined);
 });
 
 test("a restart note is not a failure: the rerun clears it, and only an error carries last_error to UltraTerm", async () => {
