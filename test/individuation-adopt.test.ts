@@ -149,8 +149,7 @@ test("send-time check: a work status claim in a work group needs a job id or a w
 });
 
 test("reply path: a failed send-time check runs the turn once more and delivers the corrected reply", async (t) => {
-  const { fauxAssistantMessage, fauxText } = await import("@earendil-works/pi-ai");
-  const { registerFauxProvider } = await import("@earendil-works/pi-ai/compat");
+  const { fauxAssistantMessage, fauxText, registerFauxProvider } = await import("./faux-provider.ts");
   const { Brain } = await import("../src/brain.ts");
   const { Log } = await import("../src/log.ts");
   const faux = registerFauxProvider({ models: [{ id: "faux-check", contextWindow: 200_000, maxTokens: 8_000 }] });

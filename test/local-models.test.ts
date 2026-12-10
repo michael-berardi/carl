@@ -6,8 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxText, registerFauxProvider } from "./faux-provider.ts";
 import { Brain } from "../src/brain.ts";
 import { ensureHome, loadConfig } from "../src/config.ts";
 import { Psyche } from "../src/psyche.ts";
@@ -47,7 +46,7 @@ function home(opts: { link?: boolean } = {}): { carl: string; root: string } {
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "manager", type: "module" }));
   writeFileSync(join(pkg, "src", "marker.ts"), `export const mark = (n: string): string => "loaded:" + n;\n`);
   writeFileSync(join(pkg, "extensions", "local", "index.ts"), [
-    `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";`,
+    `import type { ExtensionAPI } from "${new URL("../src/tool-types.ts", import.meta.url).pathname}";`,
     `import { writeFileSync } from "node:fs";`,
     `import { mark } from "../../src/marker.ts";`,
     `export default function (pi: ExtensionAPI): void {`,

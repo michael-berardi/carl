@@ -6,9 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "./faux-provider.ts";
 import { Brain } from "../src/brain.ts";
 import { ensureHome, loadConfig } from "../src/config.ts";
 import { Log } from "../src/log.ts";
@@ -63,7 +61,7 @@ test("an OpenRouter 402 before output moves the turn to the next tier and names 
   const result = await brain.ask("cli:openrouter", { text: "Reply with exactly: CARL-OR-OK", source: "cli" });
   assert.ok(result.ok, result.error);
   // The scripted api stamps its own provider id on messages; the model id shows which route answered.
-  assert.equal(result.model, "faux/model-y", "the next model answered the turn");
+  assert.equal(result.model, "plan-b/model-y", "the next model answered the turn");
   assert.match(result.text, /CARL-OR-OK/);
   assert.equal(fallbacks.length, 1, "one fallback event");
   assert.equal(fallbacks[0].from, "router-a/vendor/model-x:variant");
@@ -76,7 +74,7 @@ test("an OpenRouter 402 before output moves the turn to the next tier and names 
   faux.setResponses([fauxAssistantMessage(fauxText("second"))]);
   const second = await brain.ask("cli:openrouter", { text: "again", source: "cli" });
   assert.ok(second.ok, second.error);
-  assert.equal(second.model, "faux/model-y");
+  assert.equal(second.model, "plan-b/model-y");
   assert.equal(faux.state.callCount - callsBefore, 1, "the benched route was not called again");
 });
 
@@ -99,7 +97,7 @@ test("an OpenRouter 404 \"no endpoints available\" also moves to the next tier",
   ]);
   const result = await brain.ask("cli:openrouter", { text: "Reply with exactly: CARL-OR-OK", source: "cli" });
   assert.ok(result.ok, result.error);
-  assert.equal(result.model, "faux/model-y");
+  assert.equal(result.model, "plan-b/model-y");
   assert.equal(fallbacks.length, 1);
   assert.match(fallbacks[0].reason, /no endpoints available/);
 });
@@ -141,7 +139,7 @@ test("a mid-turn upstream outage after completed tool calls continues on the fal
     name: "ping",
     label: "Ping",
     description: "Test tool",
-    parameters: Type.Object({}),
+    parameters: { type: "object", properties: {} },
     async execute() {
       toolRuns++;
       return { content: [{ type: "text" as const, text: "pong" }], details: {} };
@@ -163,7 +161,7 @@ test("a mid-turn upstream outage after completed tool calls continues on the fal
   ]);
   const result = await brain.ask("cli:midturn", { text: "Run ping and report", source: "cli" });
   assert.ok(result.ok, result.error);
-  assert.equal(result.model, "faux/model-y", "the fallback finished the turn after the completed tool call");
+  assert.equal(result.model, "plan-b/model-y", "the fallback finished the turn after the completed tool call");
   assert.match(result.text, /FINISHED-AFTER-TOOL/);
   assert.equal(toolRuns, 1, "the completed tool call was not duplicated");
   assert.equal(fallbacks.length, 1);

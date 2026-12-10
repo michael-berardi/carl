@@ -13,8 +13,7 @@ import { Brain, latestSessionActivityAt, sessionDir } from "../src/brain.ts";
 import { ensureHome, loadConfig } from "../src/config.ts";
 import { Log } from "../src/log.ts";
 import { Psyche } from "../src/psyche.ts";
-import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxText, registerFauxProvider } from "./faux-provider.ts";
 
 function hasLoneSurrogate(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -328,20 +327,18 @@ test("disposeIdle releases RAM at 30m even with long idleResetMinutes, and non-m
   assert.equal((await brain1.status("cli:idle-test")).sessionId, firstSessionId);
   await brain1.shutdown();
 
-  // Simulate an old transcript (3 hours ago) where a non-message custom entry was written just now (fresh file mtime):
-  // latestSessionActivityAt must read the last user/assistant message timestamp, not the fresh file mtime.
+  // Simulate an old transcript (3 hours ago) where transcript.json was touched just now (fresh file mtime):
+  // latestSessionActivityAt must read meta.json's last turn timestamp, not the fresh file mtime.
   const dir = sessionDir(home, "cli:idle-test");
-  const file = join(dir, readdirSync(dir).find((f) => f.endsWith(".jsonl"))!);
+  const metaFile = join(dir, "meta.json");
   const threeHoursAgo = Date.now() - 180 * 60_000;
   const oldIso = new Date(threeHoursAgo).toISOString();
-  const rewritten = readFileSync(file, "utf8").trim().split("\n").map((line) => {
-    const obj = JSON.parse(line);
-    obj.timestamp = oldIso;
-    if (obj.message && typeof obj.message.timestamp === "number") obj.message.timestamp = threeHoursAgo;
-    return JSON.stringify(obj);
-  });
-  rewritten.push(JSON.stringify({ type: "custom", id: "meta01", parentId: null, timestamp: new Date().toISOString(), customType: "housekeeping", data: {} }));
-  writeFileSync(file, rewritten.join("\n") + "\n");
+  const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+  meta.updatedAt = oldIso;
+  writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+  // Touch transcript.json with fresh mtime to prove housekeeping writes do not reset idleResetMinutes.
+  const transcriptFile = join(dir, "transcript.json");
+  writeFileSync(transcriptFile, readFileSync(transcriptFile, "utf8"));
 
   const recordedAt = latestSessionActivityAt(home, "cli:idle-test");
   assert.ok(recordedAt !== undefined && Math.abs(recordedAt - threeHoursAgo) < 1_000);
@@ -386,7 +383,7 @@ test("Brain context hook strips orphaned toolResult entries persisted in a sessi
   let seenMessages: any[] = [];
   faux.setResponses([
     () => fauxAssistantMessage(fauxText("seed ok")),
-    (ctx) => {
+    (ctx: any) => {
       seenMessages = ctx.messages;
       return fauxAssistantMessage(fauxText("recovered ok"));
     },
@@ -403,25 +400,18 @@ test("Brain context hook strips orphaned toolResult entries persisted in a sessi
   assert.equal(r1.ok, true);
   await brain1.shutdown();
 
-  // Inject an orphaned toolResult directly into the persisted session JSONL.
+  // Inject an orphaned tool result directly into the persisted Gauss transcript.json.
   const dir = sessionDir(home, "cli:orphan-e2e");
-  const file = join(dir, readdirSync(dir).find((f) => f.endsWith(".jsonl"))!);
-  const entries = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const leafId = entries[entries.length - 1].id;
-  appendFileSync(file, JSON.stringify({
-    type: "message",
-    id: "orphan01",
-    parentId: leafId,
-    timestamp: new Date().toISOString(),
-    message: {
-      role: "toolResult",
-      toolCallId: "call_missing_xyz",
-      toolName: "read",
-      content: [{ type: "text", text: "stale orphan" }],
-      isError: false,
-      timestamp: Date.now(),
-    },
-  }) + "\n");
+  const file = join(dir, "transcript.json");
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  doc.messages.push({
+    role: "tool",
+    tool_use_id: "call_missing_xyz",
+    name: "read",
+    content: "stale orphan",
+    is_error: false,
+  });
+  writeFileSync(file, JSON.stringify(doc, null, 2));
 
   const brain2 = new Brain(cfg, psyche, log, () => []);
   await brain2.init();
@@ -429,5 +419,5 @@ test("Brain context hook strips orphaned toolResult entries persisted in a sessi
   const r2 = await brain2.ask("cli:orphan-e2e", { text: "continue", source: "cli" });
   assert.equal(r2.ok, true);
   assert.equal(r2.text, "recovered ok");
-  assert.equal(seenMessages.some((m) => m.role === "toolResult" && m.toolCallId === "call_missing_xyz"), false);
+  assert.equal(seenMessages.some((m) => (m.role === "tool" || m.role === "toolResult") && (m.tool_use_id === "call_missing_xyz" || m.toolCallId === "call_missing_xyz")), false);
 });

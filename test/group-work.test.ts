@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "./faux-provider.ts";
 import { Gateway } from "../src/gateway.ts";
 import { TelegramChannel } from "../src/channels/telegram.ts";
 import { loadConfig, ConfigError } from "../src/config.ts";
@@ -264,7 +263,7 @@ exit 4
   assert.ok(homeNotice.includes(stderr) && homeNotice.includes(stdout), "the operator sees the full command output without truncation");
   assert.deepEqual(new WorkLedger(home).jobs(GROUP), []);
   const session = join(home, "sessions", `telegram_group_${GROUP}`);
-  const history = readdirSync(session).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(session, f), "utf8")).join("");
+  const history = readdirSync(session).filter((f) => f === "transcript.json" || f.endsWith(".jsonl")).map((f) => readFileSync(join(session, f), "utf8")).join("");
   assert.match(history, /The request was not queued.*operator has been sent the cause/);
   assert.doesNotMatch(history, /private diagnostic|private command stdout/);
   faux.setResponses([
@@ -505,11 +504,10 @@ test("work.allowFrom end to end: listed members and the operator queue and stop;
   const lines = (f: string) => { try { return readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   const history = (chat: number) => {
     const dir = join(home, "sessions", `telegram_group_${chat}`);
-    return readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(dir, f), "utf8")).join("");
+    return readdirSync(dir).filter((f) => f === "transcript.json" || f.endsWith(".jsonl")).map((f) => readFileSync(join(dir, f), "utf8")).join("");
   };
-  // What the model was sent (the system prompt travels as the transcript's system messages).
   const sent = new Map<number, string>();
-  const seen = (chat: number) => (context: any) => { sent.set(chat, JSON.stringify((context?.messages ?? []).filter((m: any) => m?.role === "system"))); };
+  const seen = (chat: number) => (context: any) => { sent.set(chat, String(context?.systemPrompt ?? "")); };
   const systemPrompt = (chat: number): string => (gw.brain as any).conversations.get(`telegram:group:${chat}`)?.session?.systemPrompt ?? "";
   const ask = async (chat: number, from: number, name: string, say: string, responses: any[]) => {
     faux.setResponses(responses);

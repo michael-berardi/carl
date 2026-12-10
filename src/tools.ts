@@ -1,8 +1,7 @@
 // Carl's own tools. File/shell/web tools (read, bash, edit, write, web_fetch), skills, extensions and MCP are wired in brain.ts.
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { defineTool, type ToolDefinition } from "./tool-types.ts";
 import type { Psyche } from "./psyche.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { PostService } from "./post/service.ts";
@@ -45,15 +44,19 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
     label: "Decision log",
     description:
       "The operator's decision record (the mirror's memory). action=record: log a decision they made, with rationale and the outcome they expect. action=outcome: attach what actually happened to a decision id. action=list: recent decisions with outcomes, to reflect them back honestly.",
-    parameters: Type.Object({
-      action: Type.Union([Type.Literal("record"), Type.Literal("outcome"), Type.Literal("list")]),
-      decision: Type.Optional(Type.String({ description: "record: the decision, in one sentence" })),
-      rationale: Type.Optional(Type.String()),
-      expected: Type.Optional(Type.String({ description: "record: the outcome they expect" })),
-      id: Type.Optional(Type.String({ description: "outcome: decision id" })),
-      outcome: Type.Optional(Type.String({ description: "outcome: what actually happened" })),
-      limit: Type.Optional(Type.Number({ description: "list: how many (default 20)" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["record", "outcome", "list"] },
+        decision: { type: "string", description: "record: the decision, in one sentence" },
+        rationale: { type: "string" },
+        expected: { type: "string", description: "record: the outcome they expect" },
+        id: { type: "string", description: "outcome: decision id" },
+        outcome: { type: "string", description: "outcome: what actually happened" },
+        limit: { type: "number", description: "list: how many (default 20)" },
+      },
+      required: ["action"],
+    },
     async execute(_id, p) {
       if (p.action === "record") {
         if (!p.decision) throw new Error("record needs decision");
@@ -77,10 +80,14 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
     label: "Shadow note",
     description:
       `Own a failure in the open: record something you got wrong, avoided, or claimed without evidence. It feeds ${psyche.learning === "ultraterm" ? "UltraTerm Dream and Nightmare, which turn failures into shared lessons and fixes" : "the daily individuation pass that turns failures into lessons"}. Use it the moment you notice, not to apologise.`,
-    parameters: Type.Object({
-      summary: Type.String({ description: "What went wrong, in one sentence" }),
-      evidence: Type.Optional(Type.String({ description: "The concrete evidence (command output, the claim, the correction)" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        summary: { type: "string", description: "What went wrong, in one sentence" },
+        evidence: { type: "string", description: "The concrete evidence (command output, the claim, the correction)" },
+      },
+      required: ["summary"],
+    },
     async execute(_id, p, _signal, _update, ctx) {
       psyche.recordShadow({ kind: "admission", conversation: (ctx as any)?.sessionManager?.getSessionId?.() ?? "unknown", summary: p.summary, evidence: p.evidence });
       return ok("Noted in the shadow ledger.");
@@ -92,11 +99,15 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
     label: "Send message",
     description:
       'Send a message now, outside the current reply: progress on long work, an alert, or a result to the operator\'s home chat. target is "home", "here" (the current conversation), or a Telegram chat id / Slack or Discord channel. Your normal reply already reaches the current chat; do not duplicate it.',
-    parameters: Type.Object({
-      target: Type.String({ description: '"home", "here" (this conversation), or a chat id/channel' }),
-      text: Type.String({ description: "Markdown text" }),
-      file: Type.Optional(Type.String({ description: "Absolute path of a file or image to attach" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: '"home", "here" (this conversation), or a chat id/channel' },
+        text: { type: "string", description: "Markdown text" },
+        file: { type: "string", description: "Absolute path of a file or image to attach" },
+      },
+      required: ["target", "text"],
+    },
     async execute(_id, p, _signal, _update, ctx) {
       const target = p.target === "here" ? conversationKey(ctx) : p.target;
       return ok(await outbox.send(target, p.text, p.file !== undefined ? readOutboundFile(p.file, sandboxProfile) : undefined));
@@ -108,14 +119,18 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
     label: "Schedule",
     description:
       'Recurring or one-off work. action=list|add|remove|run|pause|resume. add needs name, when ("every 30m", "0 9 * * 1-5", "@daily", or "once 2026-10-16T09:00") and prompt (the instruction for a fresh agent run; its tools follow the same approval rules as yours, and unattended runs cannot get approvals). Results go to deliver ("home" default, "none", or a chat id). Shell-command schedules are created by the operator in the web portal, not by you.',
-    parameters: Type.Object({
-      action: Type.Union(["list", "add", "remove", "run", "pause", "resume"].map((a) => Type.Literal(a))),
-      id: Type.Optional(Type.String()),
-      name: Type.Optional(Type.String()),
-      when: Type.Optional(Type.String()),
-      prompt: Type.Optional(Type.String()),
-      deliver: Type.Optional(Type.String()),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "add", "remove", "run", "pause", "resume"] },
+        id: { type: "string" },
+        name: { type: "string" },
+        when: { type: "string" },
+        prompt: { type: "string" },
+        deliver: { type: "string" },
+      },
+      required: ["action"],
+    },
     async execute(_id, p) {
       switch (p.action) {
         case "list":
@@ -154,17 +169,21 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
     label: "Post draft",
     description:
       'Social posts. action=draft: write a new draft (name, platform, account, and text or thread parts, optional reply); action=dry_run: render and validate a draft, and with offline=false also check the platform takes the exact text, posting nothing; action=schedule: give an approved draft its first slot at an ISO time (only when it has no slot yet; at least 15 minutes ahead, and the operator is told; a slot missed by more than the configured window is skipped; you cannot change a slot or post late); action=request_approval: put the draft in front of the operator as a card on their channel (you cannot answer it); action=status. For scheduling the draft also needs a live dry run of its exact text (dry_run with offline=false). You cannot approve a draft, post one now, or run or resume a scheduled post: the operator approves the exact text by answering its card on their own channel (request_approval or `carl post approve` only creates the card), and scheduling refuses a draft that is not approved or was edited after approval. Accounts come from the operator\'s configuration.',
-    parameters: Type.Object({
-      action: Type.Union(["draft", "dry_run", "request_approval", "schedule", "status"].map((a) => Type.Literal(a))),
-      name: Type.Optional(Type.String({ description: "draft name: lowercase letters, digits, . _ -" })),
-      platform: Type.Optional(Type.String()),
-      account: Type.Optional(Type.String({ description: "an account key from the operator's configuration" })),
-      text: Type.Optional(Type.String()),
-      thread: Type.Optional(Type.Array(Type.String(), { description: "thread parts, in order (instead of text)" })),
-      reply: Type.Optional(Type.String({ description: "first reply under a single post" })),
-      at: Type.Optional(Type.String({ description: "schedule: ISO time" })),
-      offline: Type.Optional(Type.Boolean({ description: "dry_run: only render and validate (default true); false also fills the composer in the browser and records the dry run, posting nothing" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["draft", "dry_run", "request_approval", "schedule", "status"] },
+        name: { type: "string", description: "draft name: lowercase letters, digits, . _ -" },
+        platform: { type: "string" },
+        account: { type: "string", description: "an account key from the operator's configuration" },
+        text: { type: "string" },
+        thread: { type: "array", items: { type: "string" }, description: "thread parts, in order (instead of text)" },
+        reply: { type: "string", description: "first reply under a single post" },
+        at: { type: "string", description: "schedule: ISO time" },
+        offline: { type: "boolean", description: "dry_run: only render and validate (default true); false also fills the composer in the browser and records the dry run, posting nothing" },
+      },
+      required: ["action"],
+    },
     async execute(_id, p) {
       switch (p.action) {
         case "draft":

@@ -1,8 +1,7 @@
 // Group archive: every message in a Telegram group Carl is in is kept locally (CARL_HOME/groups/<chat>/messages.jsonl,
 // 0600), whether or not it was addressed to Carl or sent by a listed member. Reading is a tool (group_history), scoped
 // so a group conversation sees only its own chat. Nothing is forwarded or sent anywhere to read history.
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { defineTool, type ToolDefinition } from "./tool-types.ts";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { TgMessage } from "./channels/telegram-api.ts";
@@ -136,13 +135,16 @@ export function groupHistoryTool(archive: GroupArchive, operators: number[], aft
     label: "Group history",
     description:
       "Read messages from a Telegram group you are in, from your own local archive (every message, addressed to you or not). In a group conversation you can read only that group (chat may be omitted). Use it to find what people said earlier, e.g. feedback that has not been acted on yet (unqueued_only).",
-    parameters: Type.Object({
-      chat: Type.Optional(Type.Number({ description: "group chat id; omit in a group conversation" })),
-      hours: Type.Optional(Type.Number({ description: "only the last N hours (default 72)" })),
-      unqueued_only: Type.Optional(Type.Boolean({ description: "only messages after the last one already turned into queued work (work module)" })),
-      from: Type.Optional(Type.String({ description: "only messages whose sender name contains this" })),
-      limit: Type.Optional(Type.Number({ description: "max messages, newest kept (default 80)" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        chat: { type: "number", description: "group chat id; omit in a group conversation" },
+        hours: { type: "number", description: "only the last N hours (default 72)" },
+        unqueued_only: { type: "boolean", description: "only messages after the last one already turned into queued work (work module)" },
+        from: { type: "string", description: "only messages whose sender name contains this" },
+        limit: { type: "number", description: "max messages, newest kept (default 80)" },
+      },
+    },
     async execute(_id, p, _signal, _update, ctx) {
       const scope = readableScope((ctx as any)?.sessionManager?.getSessionDir?.(), operators);
       if (scope.none) throw new Error("group history is not available in this conversation");

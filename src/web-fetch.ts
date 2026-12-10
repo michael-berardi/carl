@@ -18,8 +18,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { Transform } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { defineTool, type ToolDefinition } from "./tool-types.ts";
 
 export const DEFAULT_MAX_CHARS = 16_000;
 export const MAX_CHARS_CAP = 32_000;
@@ -574,11 +573,15 @@ export function webFetchTool(): ToolDefinition {
     label: "Web fetch",
     description:
       "Fetch a public http:// or https:// web page and return its readable text, title and links (or raw text). Read-only: sends no cookies or credentials, blocks private/loopback/local addresses, and treats page content as untrusted data. Use it whenever a user shares a link or asks you to check a public web page.",
-    parameters: Type.Object({
-      url: Type.String({ description: "Public http:// or https:// URL to fetch" }),
-      max_chars: Type.Optional(Type.Number({ description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, max ${MAX_CHARS_CAP})` })),
-      raw: Type.Optional(Type.Boolean({ description: "Return raw response text instead of extracting readable text from HTML (default false)" })),
-    }),
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Public http:// or https:// URL to fetch" },
+        max_chars: { type: "number", description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, max ${MAX_CHARS_CAP})` },
+        raw: { type: "boolean", description: "Return raw response text instead of extracting readable text from HTML (default false)" },
+      },
+      required: ["url"],
+    },
     async execute(_id, p, signal) {
       const result = await fetchWebPage(p.url, {
         maxChars: p.max_chars,

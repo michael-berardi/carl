@@ -12,7 +12,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, open
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import type { BashSpawnContext } from "@earendil-works/pi-coding-agent";
+import type { BashSpawnContext } from "./tool-types.ts";
 import { type CarlConfig, secret as secret_ } from "./config.ts";
 import { browserControlDirs } from "./post/key.ts";
 
@@ -304,7 +304,7 @@ export function buildProfile(cfg: CarlConfig, input: ProfileInput = { controlPla
     // CARL_HOME stays closed even when it sits inside one of those folders; then its working areas open again.
     `(deny file-write* (subpath ${sbString(cfg.home)}))`,
     `(allow file-write* ${writablePaths(cfg).map((p) => `(subpath ${sbString(p)})`).join(" ")})`,
-    // Code Carl itself runs or loads, wherever it lives; the workspace never holds Pi extensions.
+    // Code Carl itself runs or loads, wherever it lives; the workspace never holds agent extensions.
     `(deny file-write* (subpath ${sbString(join(cfg.workspace, ".pi"))}) ${input.controlPlane.map((p) => `(subpath ${sbString(p)})`).join(" ")})`,
     // A protected path that is itself a link: the link cannot be repointed either.
     ...(input.controlPlane.length ? [`(deny file-write* ${input.controlPlane.map(sbLiterals).join(" ")})`] : []),
@@ -359,11 +359,11 @@ export function secretEnvNames(cfg: CarlConfig): string[] {
 
 const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** A Pi bash spawn hook: allowlisted environment, then (on macOS) run the command inside the profile. */
+/** The bash tool's spawn hook: allowlisted environment, then (on macOS) run the command inside the profile. */
 export function sandboxSpawnHook(cfg: CarlConfig, profilePath: string | undefined): (ctx: BashSpawnContext) => BashSpawnContext {
   return (ctx) => {
-    // Variables Pi itself set for the command are kept; everything inherited from Carl goes through the allowlist.
-    // PATH is the operator's (Pi prefixes its own tool folder to Carl's trusted PATH, which the agent should not get).
+    // Variables set for this command alone are kept; everything inherited from Carl goes through the allowlist.
+    // PATH is the operator's, not Carl's own trusted one.
     const own = Object.fromEntries(Object.entries(ctx.env ?? {}).filter(([k, v]) => k !== "PATH" && v !== undefined && process.env[k] !== v && !secretEnvNames(cfg).includes(k))) as Record<string, string>;
     const env = cleanEnv(cfg, ctx.env, own);
     if (!profilePath) return { ...ctx, env };

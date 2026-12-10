@@ -5,8 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxText, registerFauxProvider } from "./faux-provider.ts";
 import { Brain } from "../src/brain.ts";
 import { ensureHome, loadConfig } from "../src/config.ts";
 import { Log } from "../src/log.ts";
@@ -42,14 +41,8 @@ test("guidance reaches the routed model's prompt next to the MCP server list", a
   t.after(() => brain.shutdown());
   assert.equal(brain.sessionModelRef(), "carl/auto", "sessions select the router model");
   const prompts: string[] = [];
-  const capture = (context: any) => {
-    const system = (context.messages ?? []).filter((m: any) => m.role === "system");
-    // Replay the system messages the way Pi does: later messages replace named sections, null removes one.
-    const sections: Record<string, string> = {};
-    for (const m of system) for (const [k, v] of Object.entries(m.sections ?? {})) {
-      if (v === null) delete sections[k]; else sections[k] = String(v);
-    }
-    prompts.push(Object.values(sections).join("\n\n"));
+  const capture = (req: any) => {
+    prompts.push(String(req.systemPrompt ?? ""));
     return fauxAssistantMessage(fauxText("ok"));
   };
   faux.setResponses([capture]);

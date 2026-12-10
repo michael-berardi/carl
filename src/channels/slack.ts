@@ -6,7 +6,7 @@ import type { Brain } from "../brain.ts";
 import { visibleControls } from "./format.ts";
 import type { Log } from "../log.ts";
 import { MIRROR_INSTRUCTION } from "../psyche.ts";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { ImageContent } from "../tool-types.ts";
 import { couldBeSilentReply, isSilentReply, safeSliceTail } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
 import { downloadCapped, MAX_FILE_BYTES, saveMedia } from "./attachment.ts";

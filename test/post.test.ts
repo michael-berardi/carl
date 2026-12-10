@@ -886,7 +886,9 @@ test("the agent's tool can draft, dry-run and schedule, and has no way to approv
   assert.ok(tool);
   const props = JSON.stringify(tool.parameters);
   assert.doesNotMatch(props, /approved|approved_hash/i);
-  assert.deepEqual((tool.parameters.properties.action.anyOf as { const: string }[]).map((a) => a.const).sort(), ["draft", "dry_run", "request_approval", "schedule", "status"]);
+  const actionSchema = tool.parameters.properties.action;
+  const actions = Array.isArray(actionSchema.enum) ? [...actionSchema.enum] : (actionSchema.anyOf as { const: string }[]).map((a) => a.const);
+  assert.deepEqual(actions.sort(), ["draft", "dry_run", "request_approval", "schedule", "status"]);
   const run = (p: object) => tool.execute("id", p);
   const made = await run({ action: "draft", name: "agent-one", platform: "x", account: "main", text: "Drafted by the agent", approved: "mallory 2026-03-10T00:00:00Z", approved_hash: "x" });
   assert.match(made.content[0].text, /needs the operator's approval/);

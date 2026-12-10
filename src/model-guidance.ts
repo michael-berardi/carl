@@ -3,7 +3,7 @@
 // The lines are added per turn for the model the turn starts on: with fallbacks configured, sessions select the router
 // ("carl/auto") and `resolve` names the chain link it would start on now (a benched primary's fallback included). A switch
 // to a fallback in the middle of a turn keeps that turn's prompt; the next turn gets the new model's lines.
-import type { ExtensionAPI, InlineExtension } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, InlineExtension } from "./tool-types.ts";
 
 export interface ModelGuidanceRule { match: string; text: string }
 

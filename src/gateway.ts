@@ -1,10 +1,10 @@
 // The gateway process: wires config, psyche, brain, channels, API and schedules; owns status and shutdown.
 import { refuseUnconfiguredChat } from "./send-target.ts";
 import { execFileSync } from "node:child_process";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "./tool-types.ts";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { assistantText, Brain, listSessionFiles } from "./brain.ts";
+import { assistantText, Brain, listSessionFiles, transcriptEntries } from "./brain.ts";
 import { chunkMarkdown } from "./channels/format.ts";
 import { TelegramChannel } from "./channels/telegram.ts";
 import { TelegramError } from "./channels/telegram-api.ts";
@@ -422,7 +422,7 @@ export class Gateway {
     const replies: string[] = [];
     for (const s of listSessionFiles(this.cfg.home).filter((f) => f.mtime > sinceMs && !f.key.startsWith("schedule:") && f.key !== "inspect").slice(0, 12)) {
       const withheld = shadow.filter((e) => e.kind === "unverified_claim" && e.conversation === s.key && e.evidence).map((e) => e.evidence!);
-      replies.push(...collectBehaviourReplies(readJsonl<any>(s.file).slice(-80), s.key, sinceMs, withheld));
+      replies.push(...collectBehaviourReplies((s.file.endsWith(".json") ? transcriptEntries(s.file) : readJsonl<any>(s.file)).slice(-80), s.key, sinceMs, withheld));
     }
     if (!shadow.length && !replies.length) return "";
     const pending = this.psyche.queuedProposals().filter((q) => q.status === "pending").map((q) => q.text);

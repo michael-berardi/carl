@@ -1,46 +1,47 @@
-// The brain: one Pi AgentSession per conversation, created lazily, persisted as Pi JSONL, disposed when idle.
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+// The brain: one GaussAgent per conversation, persisted as Gauss transcript.json, disposed when idle.
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  type AgentSession,
-  type AgentSessionEvent,
-  createAgentSession,
+  estimateTokens,
+  GaussAgent,
+  newSessionId,
+} from "gauss-harness";
+import {
   createBashToolDefinition,
-  createCodemodeExtension,
   createEditToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
-  createMcpExtension,
-  createToolSearchExtension,
-  DefaultResourceLoader,
-  type InlineExtension,
-  ModelRuntime,
-  SessionManager,
-  SettingsManager,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import type { ImageContent } from "@earendil-works/pi-ai";
+} from "./builtin-tools.ts";
 import { type CarlConfig, mcpFile, ConfigError, MODEL_REQUIRED } from "./config.ts";
 import type { Log } from "./log.ts";
-import { resultBudget, sweepSpillDir } from "./budget.ts";
-import { modelGuidance, withGuidance } from "./model-guidance.ts";
+import { capText, pruneOrphanToolResults, sweepSpillDir } from "./budget.ts";
+import { guidanceFor, modelGuidance, withGuidance } from "./model-guidance.ts";
 import { sessionPrograms } from "./post/key.ts";
 import { readOnlyCache, writeReadOnlyCache } from "./post/safety.ts";
 import { adoptTrustedPath, executableChain, installProfile, NO_EXEC, operatorPath, operatorPathDirs, readSandboxed, CREDENTIAL_NAME, sandboxMcpServer, secretEnvNames, sandboxSpawnHook, secretDirs, secretFiles, writablePaths } from "./sandbox.ts";
-import { resolveClaude } from "./providers/claude-code.ts";
-import { isProviderAccessFailure } from "./provider-failure.ts";
-import { cooldownMs, hasAssistantOutput, isExhaustion, nameLocalCause } from "./router.ts";
-import { claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
+import { resolveClaude, claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
 import { agyProviderConfig, closeAgySessions, PROVIDER as AGY_PROVIDER, resolveAgy } from "./providers/agy.ts";
-import { createRouter } from "./router.ts";
+import { isProviderAccessFailure } from "./provider-failure.ts";
+import { cooldownMs, createRouter, isExhaustion, isTransientFailure, nameLocalCause, providerErrorText } from "./router.ts";
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
 import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
 import { isSilentReply, SILENT_TOKEN, stripReasoningTags } from "./reply-text.ts";
+import { checkToolArgs } from "./tool-args.ts";
 import { webFetchTool } from "./web-fetch.ts";
+import { CarlModelRegistry } from "./model-registry.ts";
+import { loadMcpConfigFile, McpHub } from "./mcp-client.ts";
+import type {
+  ExtensionAPI,
+  ImageContent,
+  InlineExtension,
+  ModelSpec,
+  SessionManagerShim,
+  ToolDefinition,
+} from "./tool-types.ts";
 
 export interface Inbound {
   text: string;
@@ -96,9 +97,91 @@ export interface TranscriptEvent {
   at: number;
 }
 
+class ExtensionHost {
+  private readonly handlers = new Map<string, Array<(...args: any[]) => any>>();
+  readonly extraTools: ToolDefinition[] = [];
+  private readonly onError: (event: string, error: Error) => void;
+
+  constructor(onError: (event: string, error: Error) => void = () => {}) {
+    this.onError = onError;
+  }
+
+  readonly api: ExtensionAPI = {
+    on: (event: string, handler: (...args: any[]) => any) => {
+      const list = this.handlers.get(event) ?? [];
+      list.push(handler);
+      this.handlers.set(event, list);
+    },
+    registerTool: (tool: ToolDefinition) => {
+      this.extraTools.push(tool);
+    },
+  };
+
+  add(ext: InlineExtension): void {
+    const fn = typeof ext === "function" ? ext : ext.factory;
+    fn(this.api);
+  }
+
+  has(event: string): boolean {
+    return (this.handlers.get(event)?.length ?? 0) > 0;
+  }
+
+  /** The first answer. A handler that fails fails the caller: a tool call whose check broke must not run. */
+  async emitFirst(event: string, payload: any, ctx?: any): Promise<any> {
+    for (const fn of this.handlers.get(event) ?? []) {
+      const res = await fn(payload, ctx);
+      if (res !== undefined) return res;
+    }
+    return undefined;
+  }
+
+  /** Every answer. One extension's mistake is logged and costs neither the turn nor the other extensions. */
+  async emitAll(event: string, payload: any, ctx?: any): Promise<any[]> {
+    const results: any[] = [];
+    for (const fn of this.handlers.get(event) ?? []) {
+      try {
+        const res = await fn(payload, ctx);
+        if (res !== undefined) results.push(res);
+      } catch (e) {
+        this.onError(event, e as Error);
+      }
+    }
+    return results;
+  }
+}
+
+interface SessionAdapter {
+  readonly sessionId: string;
+  readonly sessionFile: string;
+  readonly messages: any[];
+  readonly systemPrompt: string;
+  model: ModelSpec;
+  thinkingLevel: string;
+  getActiveToolNames(): string[];
+  getAllTools(): ToolDefinition[];
+  getLastAssistantText(): string | undefined;
+  getContextUsage(): { tokens: number; contextWindow: number } | undefined;
+  getSessionStats(): { sessionId: string; totalMessages: number; toolCalls: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } };
+  setModel(model: ModelSpec): Promise<void>;
+  abort(): Promise<void>;
+  steer(text: string, images?: ImageContent[]): Promise<void>;
+  compact(): Promise<void>;
+  dispose(): void;
+}
+
 interface Conversation {
   key: string;
-  session: AgentSession;
+  dir: string;
+  agent: GaussAgent;
+  session: SessionAdapter;
+  extensions: ExtensionHost;
+  mcpHub?: McpHub;
+  providers: Map<string, any>;
+  activeTools: ToolDefinition[];
+  baseSystemPrompt: string;
+  modelRef: string;
+  thinkingLevel: string;
+  inMemory: boolean;
   busy: boolean;
   /** A compaction is running: there is no turn to steer into, so every caller waits. */
   compacting?: boolean;
@@ -113,6 +196,10 @@ interface Conversation {
   runId?: number;
   /** Number of fallback model hops already taken in the running turn (caps recovery retries). */
   fallbackHops?: number;
+  /** The model answering the running turn (a fallback included), or that answered the last one. */
+  active: ModelSpec;
+  /** Current per-run listener attached by run(). */
+  runListener?: (ev: any) => void;
   /**
    * Verified senders of the running turn: who started it, then everyone whose message was steered into it. A turn
    * carries the permission of its least-permitted sender (work.allowFrom), so it is never only the first one's.
@@ -121,6 +208,12 @@ interface Conversation {
 }
 
 const IDLE_DISPOSE_MS = 30 * 60_000;
+/** Model calls one message may take. A long job needs far more than a chat; this only ends one that will never finish. */
+const MAX_STEPS = 500;
+/** How often a call is repeated on the same model after a passing failure (an outage, a dropped connection). */
+const MAX_RETRIES = 3;
+/** The transcript in use, transcripts a reset put aside, and the sessions of releases before 0.28. */
+const SESSION_FILE = /^transcript(?:-[\w-]+)?\.json$|\.jsonl$/;
 
 /** The nearest folder above `file` that holds a package.json, when it is not the home folder or a filesystem root. */
 function packageRoot(file: string): string | undefined {
@@ -132,21 +225,107 @@ function packageRoot(file: string): string | undefined {
   return undefined;
 }
 
+function discoverSkills(dirs: string[], allow: string[]): { name: string; description: string; filePath: string }[] {
+  const out: { name: string; description: string; filePath: string }[] = [];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    let entries: string[];
+    try { entries = readdirSync(dir); } catch { continue; }
+    for (const entry of entries) {
+      const file = join(dir, entry, "SKILL.md");
+      if (!existsSync(file)) continue;
+      let raw: string;
+      try { raw = readFileSync(file, "utf8"); } catch { continue; }
+      const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+      let name = entry;
+      let desc = "";
+      if (fm) {
+        const n = fm[1].match(/^name:\s*(.+)$/m)?.[1]?.trim().replace(/^["']|["']$/g, "");
+        // A long description is often a YAML block ("description: >" with the text indented below it).
+        const block = fm[1].match(/^description:[ \t]*[>|][+-]?[ \t]*\r?\n((?:[ \t]+.*(?:\r?\n|$)|[ \t]*\r?\n)+)/m)?.[1];
+        const d = block ? block.replace(/\s+/g, " ").trim() : fm[1].match(/^description:\s*(.+)$/m)?.[1]?.trim().replace(/^["']|["']$/g, "");
+        if (/^disable-model-invocation:\s*true\s*$/m.test(fm[1])) continue; // the operator runs it by name; the model is not offered it
+        if (n) name = n;
+        if (d) desc = d;
+      }
+      if (allow.length && !allow.includes(name)) continue;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      out.push({ name, description: desc, filePath: file });
+    }
+  }
+  return out;
+}
+
+function toGaussImages(images?: ImageContent[]): Array<{ type: "image"; mime: string; data: string }> {
+  return (images ?? []).map((img) => ({
+    type: "image" as const,
+    mime: img.mimeType || "image/png",
+    data: img.data,
+  }));
+}
+
+/** Messages for a model that takes no images: each image is named in words, or the provider would refuse the conversation from then on. */
+function withoutImages(messages: any[]): any[] {
+  return messages.map((m) => {
+    const parts = Array.isArray(m?.content) && m.content.some((p: any) => p?.type === "image");
+    if (!parts && !m?.images?.length) return m;
+    const { images, ...rest } = m;
+    if (parts) rest.content = m.content.map((p: any) => p?.type === "image" ? { type: "text", text: "(image omitted: this model cannot see images)" } : p);
+    if (images?.length && typeof rest.content === "string") rest.content += "\n(image omitted: this model cannot see images)";
+    return rest;
+  });
+}
+
+/** What a model call cost: the provider's own figure, else the model's prices in models.json (per million tokens). */
+function callCost(u: any, spec: ModelSpec | undefined): number {
+  if (typeof u?.cost === "number" && u.cost > 0) return u.cost;
+  const c = spec?.cost;
+  if (!c) return 0;
+  return ((u?.input ?? 0) * (c.input ?? 0) + (u?.output ?? 0) * (c.output ?? 0) + (u?.cacheRead ?? 0) * (c.cacheRead ?? 0) + (u?.cacheWrite ?? 0) * (c.cacheWrite ?? 0)) / 1e6;
+}
+
+function canonicalMessageToTranscriptView(m: any): any {
+  if (!m) return m;
+  if (m.role === "tool") {
+    return {
+      role: "toolResult",
+      toolCallId: m.tool_use_id,
+      toolName: m.name,
+      content: [{ type: "text", text: String(m.content ?? "") }],
+      isError: Boolean(m.is_error),
+    };
+  }
+  if (m.role === "assistant" && Array.isArray(m.content)) {
+    return {
+      ...m,
+      content: m.content.map((b: any) =>
+        b?.type === "tool_use" ? { type: "toolCall", id: b.id, name: b.name, arguments: b.input || {} } : b,
+      ),
+    };
+  }
+  return m;
+}
+
 export class Brain extends EventEmitter {
-  private runtime!: ModelRuntime;
+  private runtime!: CarlModelRegistry;
   private readonly conversations = new Map<string, Conversation>();
   private readonly creating = new Map<string, Promise<Conversation>>();
+  /** Reusable warm provider pool (e.g. claude-code relays + pre-warmed workers) for instant turn startup across conversations. */
+  private readonly providerPool = new Map<string, any[]>();
   /** Last user/turn activity timestamp remembered after an idle conversation is disposed from RAM. */
   private readonly closedActivity = new Map<string, number>();
   private sweeper?: NodeJS.Timeout;
   readonly startedAt = Date.now();
-  readonly piDir: string;
+  readonly engineDir: string;
+  /** Back-compat alias for engineDir. */
+  get piDir(): string { return this.engineDir; }
   /** Claude login order. A host plugin (UltraTerm) may replace this to balance accounts by live usage. */
   claudeAccounts: () => string[] = () => this.cfg.claude.configDirs;
   /** Models currently cooling down after a quota refusal (ref -> until epoch ms). */
   routerState = new Map<string, number>();
-  /** Fallbacks that resolve in this runtime. One that does not (its provider is off or unregistered) is skipped with
-   *  a named warning instead of blocking startup: a configured Claude link is skipped when claude.enabled is false. */
+  /** Fallbacks that resolve in this runtime. */
   private fallbackRefs: string[] = [];
   /** Per benched model: when its pay-per-use fallback notice was last logged. One notice per bench window. */
   private meteredNotice = new Map<string, number>();
@@ -154,43 +333,44 @@ export class Brain extends EventEmitter {
   private routerReady = false;
   /** The chain link the router would start a new turn on (set when the router is registered). */
   private routerCurrent?: () => string;
-  /** The physical model behind a selection: the router's current pick for the virtual "carl/auto", else the model itself. */
+
+  /** The first pause before a failed model call is repeated; it doubles each time. */
+  retryBaseMs = 2_000;
+
+  /** A failed model call in words the router knows: the status and cause spelled out, a local server that is down named. */
+  private namedFailure(error: unknown, spec: ModelSpec): string {
+    const raw = String((error as Error)?.message ?? error ?? "");
+    const local = nameLocalCause(raw, spec.baseUrl);
+    return local !== raw ? local : providerErrorText(error);
+  }
+
   private physicalModel(model: { provider?: string; id?: string } | undefined): { provider?: string; id?: string } | undefined {
     if (model?.provider === "carl" && model.id === "auto" && this.routerCurrent) {
       try { return this.model(this.routerCurrent()); } catch { return undefined; }
     }
     return model;
   }
+
   /** Set when carl.json's primary does not resolve and a configured fallback starts instead (the gateway alerts the owner once). */
   primaryUnavailable?: { primary: string; start: string; error: string };
-  /** The first link of the chain: the configured primary, or the fallback it was replaced with at startup. */
+
   private effectivePrimary(): string {
     return this.primaryUnavailable ? this.primaryUnavailable.start : this.cfg.model;
   }
+
   /** The model sessions select: the router when fallbacks are configured and resolvable, else the primary. */
   sessionModelRef(): string {
     return this.routerReady ? "carl/auto" : this.effectivePrimary();
   }
+
   /** Whether a model can be called at all: its provider has a login. Claude Code and agy logins live in their CLIs. */
-  private usableModel(ref: string): boolean {
+  usableModel(ref: string): boolean {
     const provider = this.model(ref).provider;
     if (provider === CLAUDE_PROVIDER) return this.cfg.claude.enabled && !!(this.claudeBin ?? resolveClaude(this.cfg.claude.command, process.env));
     if (provider === AGY_PROVIDER) return this.cfg.agy.enabled && !!(this.agyBin ?? resolveAgy(this.cfg.agy.command, process.env));
     return this.runtime.hasConfiguredAuth(provider);
   }
-  /** Which chain link a failed message came from. A provider that reports another id in its message (a proxy, a
-   *  test double) is matched on the model id alone; undefined when no link matches. */
-  private failedRef(m: any): string | undefined {
-    const chain = [this.effectivePrimary(), ...this.fallbackRefs];
-    const exact = chain.find((r) => { const x = this.model(r); return x.provider === m?.provider && x.id === m?.model; });
-    return exact ?? chain.find((r) => this.model(r).id === m?.model);
-  }
-  /** The failure text of a message; a bare connection error from a loopback model names the local server as its cause. */
-  private namedFailure(m: any): string {
-    const ref = this.failedRef(m);
-    return nameLocalCause(m?.errorMessage ?? "", ref ? (this.model(ref) as { baseUrl?: string }).baseUrl : undefined);
-  }
-  /** The next chain link after `failed` that is not benched and has a login; undefined when none is left. */
+
   private nextFallback(failed: string): string | undefined {
     for (const ref of [this.effectivePrimary(), ...this.fallbackRefs]) {
       if (ref === failed) continue;
@@ -200,6 +380,7 @@ export class Brain extends EventEmitter {
     }
     return undefined;
   }
+
   /**
    * Send-time check on a finished reply (key, reply text, tools the turn ran). A returned instruction runs the turn once more
    * with it, and that reply is the one delivered; a reply that still fails is recorded in the shadow.
@@ -213,10 +394,15 @@ export class Brain extends EventEmitter {
   readonly log: Log;
   private readonly tools: () => ToolDefinition[];
   private trustedMcpList?: { server: string; prefix: string }[];
-  /**
-   * `shared`: this is the gateway, which owns CARL_HOME/state/bin and state/sandbox.sb. Other commands (ask, doctor,
-   * prompt) keep theirs in state/run/<pid>, removed at shutdown, so they never rewrite a running gateway's.
-   */
+  private sandboxProfile?: string;
+  private claudeBin?: string;
+  private agyBin?: string;
+  private trusted: Record<string, string> = {};
+  get resolvedPrograms(): Record<string, string> { return this.trusted; }
+  private readonly opts: { shared?: boolean };
+  private get stateDir(): string { return this.opts.shared ? join(this.cfg.home, "state") : join(this.cfg.home, "state", "run", String(process.pid)); }
+  get shellSandbox(): string | undefined { return this.sandboxProfile; }
+
   constructor(cfg: CarlConfig, psyche: Psyche, log: Log, tools: () => ToolDefinition[], opts: { shared?: boolean } = {}) {
     super();
     this.opts = opts;
@@ -224,8 +410,7 @@ export class Brain extends EventEmitter {
     this.psyche = psyche;
     this.log = log;
     this.tools = tools;
-    // The SDK's own folder (settings it may write); Carl's MCP servers live in CARL_HOME/mcp.json.
-    this.piDir = join(cfg.home, "engine");
+    this.engineDir = join(cfg.home, "engine");
   }
 
   /** Everything Carl executes or loads, outside the agent's working areas: the agent must not be able to change it. */
@@ -235,6 +420,7 @@ export class Brain extends EventEmitter {
     const realOf = (p: string) => { try { return realpathSync(p); } catch { return p; } };
     add(fileURLToPath(new URL("..", import.meta.url))); // Carl's own code and node_modules
     add(this.cfg.agentDir);
+    add(this.cfg.modelsPath); // names the endpoints logins are sent to
     add(dirname(dirname(realOf(process.execPath)))); // the Node install running Carl
     if (this.claudeBin) add(dirname(dirname(realOf(this.claudeBin))));
     if (this.agyBin) add(dirname(dirname(realOf(this.agyBin))));
@@ -243,22 +429,17 @@ export class Brain extends EventEmitter {
     for (const p of this.cfg.extensions) {
       if (p.includes(":")) continue;
       add(p);
-      // A file extension imports its package's other modules (a .ts extension reaches ../../src/*.ts): the package that
-      // holds it is code Carl loads too, so the agent must not be able to rewrite it.
-      // Resolve links first: an extension listed through a symlink lives in the package its target sits in.
       const roots = new Set([packageRoot(p), packageRoot(realOf(p))].filter((r): r is string => !!r));
       add(realOf(p));
       for (const root of roots) { add(root); add(realOf(root)); }
       if (!roots.size && /\.[cm]?ts$/.test(p)) this.log.warn("a TypeScript extension has no package folder (package.json) within 8 levels; only the file itself is protected from the agent, not the modules it imports", { extension: p });
     }
-    for (const p of this.cfg.skills) add(p); // skills reach the prompt
+    for (const p of this.cfg.skills) add(p);
     if (this.cfg.ultraterm) {
-      // UltraTerm's helpers (the control binary and its sibling helpers) run outside the sandbox: their whole folder is protected.
       const bin = this.cfg.ultraterm.controlBin;
       if (bin) {
         add(dirname(bin));
         add(dirname(realOf(bin)));
-        // ...and the Python runtime they run on.
         const runtime = join(dirname(dirname(bin)), "runtime");
         add(runtime);
         add(realOf(runtime));
@@ -266,14 +447,9 @@ export class Brain extends EventEmitter {
       for (const f of ["gateway_state.json", "state.db", "state.db-wal", "state.db-shm"]) add(join(this.cfg.ultraterm.home, f));
     }
     add(join(homedir(), "Applications", "Carl.app"));
-    // Context files are protected too, except the agent's own notes inside its working areas.
     const free = writablePaths(this.cfg).map((w) => w.replace(/\/+$/, "") + "/");
     for (const p of this.cfg.contextFiles) if (!free.some((w) => (p + "/").startsWith(w))) add(p);
-    // A protected folder that holds a working area would lock the agent out of it (denies come after the allows):
-    // such folders are left out, and the programs in them are still pinned one by one (pinnedPaths).
-    // Compared as given and resolved: /var and /private/var (or a linked home) name the same folder.
     const freeReal = writablePaths(this.cfg).map((w) => realOf(w).replace(/\/+$/, "") + "/");
-    // The file-tool guard gets every folder: there, working areas already win over protected paths.
     if (!forSandbox) return [...out];
     return [...out].filter((p) => {
       const inside = free.some((w) => w.startsWith(p.replace(/\/+$/, "") + "/")) || freeReal.some((w) => w.startsWith(realOf(p).replace(/\/+$/, "") + "/"));
@@ -282,10 +458,6 @@ export class Brain extends EventEmitter {
     });
   }
 
-  /**
-   * Program paths Carl starts outside the sandbox: they, every link on the way and every folder above them cannot be
-   * replaced. Also `node` in each folder of the operator's PATH, which Carl's launcher resolves at the next start.
-   */
   private pinnedPaths(): string[] {
     const ut = this.cfg.ultraterm?.controlBin;
     const bins = [...Object.values(this.trusted), ut, ut && join(dirname(ut), "ut-provider-accounts"), process.argv[1]];
@@ -295,7 +467,6 @@ export class Brain extends EventEmitter {
     ])];
   }
 
-  /** Path rules for the file tools: Carl's control plane (CARL_HOME minus working areas, plus what it loads) and secrets. */
   private guardRules() {
     return {
       ...this.cfg.guard,
@@ -313,7 +484,6 @@ export class Brain extends EventEmitter {
     };
   }
 
-  /** Whenever post.browser.commandPattern is set (or accounts name session commands): shell commands that name the browser tooling are refused (post.browser.commandPattern, else the session commands' names). */
   private browserCommandPattern(): string | undefined {
     const accounts = Object.values(this.cfg.post.accounts);
     if (this.cfg.post.browser.commandPattern) return this.cfg.post.browser.commandPattern;
@@ -325,127 +495,86 @@ export class Brain extends EventEmitter {
   private fileTools(): ToolDefinition[] {
     const cwd = this.cfg.workspace;
     const make: Record<string, () => ToolDefinition> = {
-      read: () => createReadToolDefinition(cwd, { operations: guardedReadOps(this.guardRules()) }) as ToolDefinition,
-      // A fixed outer shell: a login shell like zsh would source startup files outside the sandbox first.
-      bash: () => createBashToolDefinition(cwd, { shellPath: "/bin/bash", spawnHook: sandboxSpawnHook(this.cfg, this.sandboxProfile) }) as ToolDefinition,
-      edit: () => createEditToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }) as ToolDefinition,
-      write: () => createWriteToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }) as ToolDefinition,
+      read: () => createReadToolDefinition(cwd, { operations: guardedReadOps(this.guardRules()) }),
+      bash: () => createBashToolDefinition(cwd, { shellPath: "/bin/bash", spawnHook: sandboxSpawnHook(this.cfg, this.sandboxProfile) }),
+      edit: () => createEditToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }),
+      write: () => createWriteToolDefinition(cwd, { operations: guardedFileOps(this.guardRules()) }),
       web_fetch: () => webFetchTool(),
     };
     for (const t of this.cfg.tools) if (!make[t]) throw new Error(`tools: "${t}" is not one of read, bash, edit, write, web_fetch`);
     return this.cfg.tools.map((t) => make[t]());
   }
 
-  /** Seatbelt profile for shell commands (macOS); undefined where the kernel sandbox is unavailable. */
-  private sandboxProfile?: string;
-  private claudeBin?: string;
-  private agyBin?: string;
-  private trusted: Record<string, string> = {};
-  /** Programs the gateway resolved from the operator's PATH at init (for the post primitive's session-command check). */
-  get resolvedPrograms(): Record<string, string> { return this.trusted; }
-  private readonly opts: { shared?: boolean };
-  private get stateDir(): string { return this.opts.shared ? join(this.cfg.home, "state") : join(this.cfg.home, "state", "run", String(process.pid)); }
-  /** The shell sandbox profile, for helpers that run agent-influenced programs (undefined without Seatbelt). */
-  get shellSandbox(): string | undefined { return this.sandboxProfile; }
-
-  /** The vendored UltraCompress adapter, when its engine binary is installed (resolved once at init). */
-  private ultracompressExt?: string;
-
-  /** Pi's own validated mcp.json reader (not a public export; pinned SDK version). */
-  private mcpLoader?: (o: { agentDir: string; cwd: string; projectTrusted: boolean }) => any;
-
   async init(): Promise<void> {
-    // Offline (src/privacy.ts), the SDK skips a package extension that is not installed yet without a word: say so.
-    for (const p of this.cfg.extensions) if (/^(npm|git):/.test(p) && process.env.PI_OFFLINE)
-      this.log.warn("a package extension is not downloaded while Carl runs offline; install it once with PI_OFFLINE=0", { extension: p });
-    mkdirSync(this.piDir, { recursive: true, mode: 0o700 });
-    // Carl itself runs from a folder only it can write: its unsandboxed children (UltraTerm helpers, trusted MCP
-    // servers, UltraCompress) never start in the agent's workspace, where a planted config file would be read.
-    // Sessions, tools and sandboxed MCP servers get the workspace explicitly.
+    mkdirSync(this.engineDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.cfg.workspace, { recursive: true, mode: 0o700 });
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
     process.chdir(this.stateDir);
-    // Programs Carl (or its unsandboxed helpers) start by name are resolved once, now, from the operator's PATH;
-    // from here on those children see only a private bin folder of links to them plus system folders, so a program
-    // the agent plants later in a user-writable folder (~/.local/bin, Homebrew) is never picked up.
+
     const opEnv = { ...process.env, PATH: operatorPath() };
     this.claudeBin = this.cfg.claude.enabled ? resolveClaude(this.cfg.claude.command, opEnv) : undefined;
     this.agyBin = this.cfg.agy.enabled ? resolveAgy(this.cfg.agy.command, opEnv) : undefined;
     const uc = findUltraCompress(opEnv);
-    if (uc) process.env.ULTRACOMPRESS_BIN = uc; // the UltraCompress adapter's first candidate: no second lookup
-    process.env.ULTRACOMPRESS_STATE_ROOT = join(this.cfg.home, "state", "ultracompress");
-    process.env.ULTRACOMPRESS_SESSION_ROOT = join(this.cfg.home, "sessions");
-    mkdirSync(process.env.ULTRACOMPRESS_SESSION_ROOT, { recursive: true, mode: 0o700 });
     const ut = this.cfg.ultraterm?.controlBin;
-    this.trusted = adoptTrustedPath(join(this.stateDir, "bin"),
-      { node: process.execPath, claude: this.claudeBin, agy: this.agyBin, ultracompress: uc, tmux: undefined, git: undefined, ...sessionPrograms(this.cfg.post.accounts) }, ut ? [dirname(ut)] : []);
+    this.trusted = adoptTrustedPath(
+      join(this.stateDir, "bin"),
+      { node: process.execPath, claude: this.claudeBin, agy: this.agyBin, ultracompress: uc, tmux: undefined, git: undefined, ...sessionPrograms(this.cfg.post.accounts) },
+      ut ? [dirname(ut)] : [],
+    );
+
     const leaked = Object.keys(process.env).filter((n) => secretEnvNames(this.cfg).includes(n) || CREDENTIAL_NAME.test(n));
     if (leaked.length) this.log.warn("credentials are in Carl's process environment; on macOS any program of this user can read another's startup environment, so keep them in files (CARL_HOME/.env) instead", { names: leaked.join(",") });
-    this.sandboxProfile = installProfile(this.cfg, { controlPlane: this.controlPlane(), pinned: this.pinnedPaths(), apiPorts: this.cfg.api.enabled ? [this.cfg.api.port] : [] }, join(this.stateDir, "sandbox.sb"));
+
+    this.sandboxProfile = installProfile(
+      this.cfg,
+      { controlPlane: this.controlPlane(), pinned: this.pinnedPaths(), apiPorts: this.cfg.api.enabled ? [this.cfg.api.port] : [] },
+      join(this.stateDir, "sandbox.sb"),
+    );
     if (this.sandboxProfile) this.log.info("shell sandbox: Seatbelt", { profile: this.sandboxProfile });
     else this.log.warn("shell sandbox unavailable on this platform: the pattern guard and secret scrubbing still apply, but Carl's own files are not kernel-protected");
-    if (this.cfg.ultracompress !== "off") {
-      const bin = findUltraCompress();
-      const ext = fileURLToPath(new URL("../vendor/ultracompress/index.ts", import.meta.url));
-      if (bin && existsSync(ext)) {
-        this.ultracompressExt = ext;
-        this.log.info("compaction: UltraCompress", { bin });
-        // UltraCompress keeps up to ~25k tokens of the newest turns verbatim, so a small contextBudget may leave
-        // little for it to condense and the context can still grow past the budget.
-        if (this.cfg.contextBudget < 40_000)
-          this.log.warn("contextBudget is below 40k tokens: UltraCompress keeps up to 25k tokens of recent turns verbatim and may find nothing to compact", { contextBudget: this.cfg.contextBudget });
-      } else {
-        this.log.info("compaction: Pi built-in summary (no ultracompress binary found)");
-      }
-    }
-    if (this.cfg.mcp && existsSync(mcpFile(this.cfg))) {
-      try {
-        const url = new URL("./extensions/mcp/config.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
-        this.mcpLoader = (await import(url.href)).loadMcpConfig;
-        if (typeof this.mcpLoader !== "function") throw new Error("loadMcpConfig is not exported by this Pi SDK version");
-      } catch (e) {
-        this.mcpLoader = undefined;
-        this.log.error("MCP disabled: cannot load Pi's MCP config reader", { error: (e as Error).message });
-      }
-    }
-    this.runtime = await ModelRuntime.create({
+    this.log.info("engine: Gauss (deterministic zero-LLM compaction)");
+
+    this.runtime = await CarlModelRegistry.create({
       authPath: join(this.cfg.agentDir, "auth.json"),
       modelsPath: this.cfg.modelsPath,
     });
+
     if (this.cfg.claude.enabled) {
       const swept = sweepCallFolders(join(this.cfg.home, "state", "claude-tmp"));
       if (swept) this.log.info("removed per-call Claude folders left by an earlier process", { count: swept });
       this.runtime.registerProvider(CLAUDE_PROVIDER, claudeCodeProviderConfig({
         command: this.claudeBin ?? this.cfg.claude.command,
-        // Carl-only folders: the sandboxed agent cannot plant a CLAUDE.md or swap the per-call settings file.
         workdir: join(this.cfg.home, "state", "claude-cwd"),
         tmpRoot: join(this.cfg.home, "state", "claude-tmp"),
         configDirs: () => this.claudeAccounts(),
         log: (level, msg, data) => this.log[level](msg, data),
-      }) as any);
+      }));
     }
+
     if (this.cfg.agy.enabled) {
       const configuredAgy = [this.cfg.model, ...this.cfg.fallbackModels, this.cfg.sideModel]
         .filter((r): r is string => typeof r === "string" && r.startsWith(`${AGY_PROVIDER}/`));
-      if (this.agyBin || configuredAgy.length) {
+      // Only run the synchronous `agy models` CLI probe when an agy/* model is actually configured.
+      if (configuredAgy.length) {
         this.runtime.registerProvider(AGY_PROVIDER, agyProviderConfig({
           command: this.agyBin ?? this.cfg.agy.command,
           workdir: join(this.cfg.home, "state", "agy-cwd"),
           stateDir: join(this.cfg.home, "state"),
           configuredModelIds: configuredAgy,
           log: (level, msg, data) => this.log[level](msg, data),
-        }) as any);
+        }));
       }
     }
-    if (!this.cfg.model) throw new ConfigError(MODEL_REQUIRED); // Carl ships no model choice: the operator names one
-    // An unknown primary is named and skipped when a configured fallback resolves: a stale or missing registry entry
-    // must not keep the gateway down (exit 78) while the fallbacks could answer. Only when nothing resolves does it stop.
+
+    if (!this.cfg.model) throw new ConfigError(MODEL_REQUIRED);
+
     let primaryError: string | undefined;
     try {
       this.model(this.cfg.model);
     } catch (e) {
       primaryError = (e as Error).message;
     }
+
     this.fallbackRefs = this.cfg.fallbackModels.filter((f) => {
       try {
         this.model(f);
@@ -464,15 +593,17 @@ export class Brain extends EventEmitter {
         return false;
       }
     });
+
     if (primaryError) {
       const start = this.fallbackRefs[0];
       if (!start) throw new Error(primaryError);
-      this.log.error(`primary model "${this.cfg.model}" is not in Pi's registry (${primaryError}); starting on the fallback "${start}" until it is fixed in carl.json`, { primary: this.cfg.model, start, error: primaryError });
+      this.log.error(`primary model "${this.cfg.model}" is not in Carl's registry (${primaryError}); starting on the fallback "${start}" until it is fixed in carl.json`, { primary: this.cfg.model, start, error: primaryError });
       this.primaryUnavailable = { primary: this.cfg.model, start, error: primaryError };
     }
+
     if (this.fallbackRefs.length) {
       const router = createRouter({
-        primary: () => this.effectivePrimary(), // read per request: a model switch (portal, UltraTerm picker) takes effect at once
+        primary: () => this.effectivePrimary(),
         fallbacks: () => this.fallbackRefs,
         resolve: (ref) => this.model(ref),
         usable: (ref) => this.usableModel(ref),
@@ -493,9 +624,10 @@ export class Brain extends EventEmitter {
         thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh"],
         contextWindow: primary.contextWindow,
         maxTokens: primary.maxTokens,
-        route: (request) => router.route(request) as any,
+        route: (request) => router.route(request),
       });
     }
+
     this.sweeper = setInterval(() => this.disposeIdle(), 60_000);
     this.sweeper.unref();
     this.sweepStorage();
@@ -503,27 +635,31 @@ export class Brain extends EventEmitter {
     this.storageSweeper.unref();
   }
 
-  /** Resolve "provider/model" through Pi's registry. */
-  model(ref: string) {
+  /** Resolve "provider/model" through Carl's Gauss model registry. */
+  model(ref: string): ModelSpec {
     const at = ref.indexOf("/");
+    if (at <= 0 || at === ref.length - 1) {
+      throw new Error(`model "${ref}" must be formatted as "provider/model"`);
+    }
     const provider = ref.slice(0, at);
     const id = ref.slice(at + 1);
     const m = this.runtime.getModel(provider, id);
     if (!m) {
       const known = this.runtime.getModels(provider).map((x) => x.id).slice(0, 12).join(", ");
-      throw new Error(`model "${ref}" is not in Pi's registry${known ? ` (provider ${provider} has: ${known})` : ` (unknown provider ${provider})`}`);
+      throw new Error(`model "${ref}" is not in Carl's model registry${known ? ` (provider ${provider} has: ${known})` : ` (unknown provider ${provider})`}`);
     }
     return m;
   }
 
   listModels(): string[] {
-    return this.runtime.getAvailableSnapshot().map((m) => `${m.provider}/${m.id}`);
+    const out = new Set(this.runtime.getAvailableSnapshot().map((m) => `${m.provider}/${m.id}`));
+    // A public provider's models need no models.json entry: the ones carl.json names count once the provider is signed in.
+    for (const ref of [this.cfg.model, ...this.cfg.fallbackModels, this.cfg.sideModel]) {
+      try { if (ref && this.usableModel(ref)) out.add(ref); } catch { /* not a model Carl knows */ }
+    }
+    return [...out];
   }
 
-  /**
-   * The work policy of the one group a conversation belongs to, when that group's work has `allowFrom`: the operator and the
-   * names of that group's own listed members. Built from that group's config only, so no other group's ids or names appear.
-   */
   private groupWorkNote(key: string): string | undefined {
     const chat = key.match(/^telegram:group:(-\d+)(?::\d+)?$/)?.[1];
     if (chat === undefined || !isWorkGroup(this.cfg, key)) return undefined;
@@ -540,15 +676,27 @@ export class Brain extends EventEmitter {
     const parts = this.psyche.promptSections();
     parts.push(`# Operating rules
 
-- You run inside ${this.cfg.name}, a gateway: replies go to chat (Telegram or an API client). Keep them short; long output goes in a file you name.
+- You run inside ${this.cfg.name}, a gateway powered by Gauss: replies go to chat (Telegram or an API client). Keep them short; long output goes in a file you name.
+- Multiple independent tool calls in one turn execute in parallel.
 - When a message needs no reply (group chatter, a thank-you to someone else, or a message not meant for you), reply with only \`${SILENT_TOKEN}\` — no explanation and no narrated silence. ${this.cfg.name} sends nothing when you output \`${SILENT_TOKEN}\`.
 - You cannot see the operator's screen. Never claim you did something you did not do in a tool call.
 - Delegate long or parallel work instead of doing it all in this conversation, when a delegation tool or CLI is available.
 - Load a skill (read its SKILL.md) before specialised work that matches its description.
 - Record operator decisions with decision_log when they make one that matters; record your own failures with shadow_note.${this.cfg.asks ? `\n- You have open asks (ask_open) when people owe answers. While an ask is open, ${this.cfg.name} forwards the askee's group messages without needing a mention; if a message is unrelated to the ask and not for you, reply with only \`${SILENT_TOKEN}\`. When a message answers an ask, record each answer with ask_answer, ask a short follow-up for anything unclear or missing, and once all are answered run ask_finish and tell them the work is starting.` : ""}
 - Current date: ${new Date().toISOString().slice(0, 10)}.${this.cfg.skills.length ? `\n- More skills than those listed live in ${this.cfg.skills.join(", ")} (one directory per skill, SKILL.md inside); look there when a task needs specialised know-how.` : ""}`);
+
     const workNote = key === undefined ? undefined : this.groupWorkNote(key);
     if (workNote) parts.push(workNote);
+
+    const skills = discoverSkills(this.cfg.skills, this.cfg.skillAllow);
+    if (skills.length > 0) {
+      parts.push("# Skills\n" + skills.map((s) => `- ${s.name}${s.description ? `: ${s.description}` : ""} (${s.filePath})`).join("\n"));
+    }
+
+    for (const f of this.contextFiles()) {
+      parts.push(`# Context: ${f.path}\n\n${f.content}`);
+    }
+
     return parts.join("\n\n");
   }
 
@@ -559,8 +707,6 @@ export class Brain extends EventEmitter {
         this.log.warn("context file missing", { path });
         continue;
       }
-      // Every context file is read the way the agent would read it (inside the sandbox): a link planted in the
-      // agent's areas, or anywhere on the way to the file, cannot pull a secret into the system prompt.
       try {
         out.push({ path, content: this.sandboxProfile ? readSandboxed(this.sandboxProfile, path) : readFileSync(path, "utf8") });
       } catch (e) {
@@ -574,14 +720,110 @@ export class Brain extends EventEmitter {
   async inspect(): Promise<{ systemPrompt: string; tools: { name: string; chars: number }[] }> {
     const convo = await this.createConversation("inspect", "cli", true, true);
     try {
-      const all = (convo.session as any).agent?.state?.tools ?? [];
-      const active = new Set(convo.session.getActiveToolNames());
-      const tools = all
-        .filter((t: any) => active.has(t.name))
-        .map((t: any) => ({ name: t.name, chars: JSON.stringify({ n: t.name, d: t.description, p: t.parameters }).length }));
-      return { systemPrompt: convo.session.systemPrompt, tools };
+      const tools = convo.activeTools.map((t) => ({
+        name: t.name,
+        chars: JSON.stringify({ n: t.name, d: t.description, p: t.parameters }).length,
+      }));
+      return { systemPrompt: convo.baseSystemPrompt, tools };
     } finally {
-      await this.closeSession(convo.session);
+      await this.closeConversation(convo);
+    }
+  }
+
+  private async loadExtensions(extHost: ExtensionHost): Promise<void> {
+    for (const extPath of this.cfg.extensions) {
+      if (/^(npm|git):/.test(extPath)) {
+        this.log.warn("package extensions (npm:/git:) are not auto-downloaded; point extensions at a local JS/TS file", { extension: extPath });
+        continue;
+      }
+      try {
+        const real = realpathSync(extPath);
+        const mod = await import(pathToFileURL(real).href);
+        const fn = typeof mod.default === "function" ? mod.default : typeof mod.factory === "function" ? mod.factory : null;
+        if (!fn) throw new Error("extension module has no default export function");
+        await fn(extHost.api); // may be async: an unawaited rejection would end the gateway
+      } catch (e) {
+        this.log.error("extension failed to load", { error: (e as Error).message, path: extPath });
+      }
+    }
+  }
+
+  private acquireClaudeProvider(spec: ModelSpec): any {
+    const k = `${spec.provider}/${spec.id}`;
+    const list = this.providerPool.get(k);
+    if (list && list.length > 0) return list.pop();
+    return this.runtime.createGaussProviderFor(spec);
+  }
+
+  private releaseClaudeProvider(spec: ModelSpec, provider: any): void {
+    if (!provider) return;
+    const k = `${spec.provider}/${spec.id}`;
+    const list = this.providerPool.get(k) ?? [];
+    if (list.length < 2) {
+      list.push(provider);
+      this.providerPool.set(k, list);
+    } else {
+      void provider.close?.().catch(() => {});
+    }
+  }
+
+  private getProviderInstance(convo: Conversation, spec: ModelSpec): any {
+    if (spec.provider === CLAUDE_PROVIDER) {
+      return this.acquireClaudeProvider(spec);
+    }
+    const cacheKey = `${spec.provider}/${spec.id}`;
+    let p = convo.providers.get(cacheKey);
+    if (!p) {
+      p = this.runtime.createGaussProviderFor(spec);
+      convo.providers.set(cacheKey, p);
+    }
+    return p;
+  }
+
+  private releaseConversationProviders(convo: Conversation): Promise<void> {
+    const closers: Promise<unknown>[] = [];
+    for (const p of convo.providers.values()) {
+      if (p?.close) closers.push(Promise.resolve().then(() => p.close()));
+    }
+    convo.providers.clear();
+    return Promise.allSettled(closers).then(() => {});
+  }
+
+  /** How much context a model may hold here: the configured budget, or its own window when that is smaller. */
+  private budgetFor(spec: ModelSpec): number {
+    return Math.min(this.cfg.contextBudget, spec.contextWindow || this.cfg.contextBudget);
+  }
+
+  /** A model that does not reason is sent no thinking level: many endpoints refuse one. */
+  private effortFor(convo: Conversation, spec: ModelSpec): string {
+    return spec.reasoning === false ? "off" : convo.thinkingLevel;
+  }
+
+  /** Put a conversation's transcript aside when it starts afresh, under the time it was last written; the storage sweep removes old ones. */
+  private archiveTranscript(dir: string): void {
+    const file = join(dir, "transcript.json");
+    try {
+      const st = statSync(file);
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      const items = Array.isArray(parsed) ? parsed : parsed?.messages;
+      rmSync(join(dir, "meta.json"), { force: true });
+      if (Array.isArray(items) && !items.length) return; // nothing was said in it
+      renameSync(file, join(dir, `transcript-${new Date(st.mtimeMs).toISOString().replace(/[^0-9]/g, "")}.json`));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.log.warn("could not put the previous transcript aside", { file, error: (e as Error).message });
+    }
+  }
+
+  /** Wait a little for a stopped turn to wind down, so its tools have ended before what follows. */
+  private async settle(convo: Conversation, timeoutMs = 3_000): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        convo.session.abort().then(() => convo.pending?.catch(() => {})),
+        new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); timer.unref(); }),
+      ]);
+    } catch { /* it is being closed either way */ } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -589,106 +831,295 @@ export class Brain extends EventEmitter {
     const dir = sessionDir(this.cfg.home, key);
     if (!inMemory) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(dir, "key"), key, { mode: 0o600 }); // the original key, for listings (the dir name is sanitised)
+      writeFileSync(join(dir, "key"), key, { mode: 0o600 });
     }
-    const model = this.model(this.sessionModelRef());
-    const budget = Math.min(this.cfg.contextBudget, model.contextWindow || this.cfg.contextBudget);
-    const settingsManager = SettingsManager.inMemory({ enableInstallTelemetry: false,
-      compaction: {
-        enabled: true,
-        // Pi compacts when context > window - reserve. Reserve the gap so Carl compacts at its own budget.
-        reserveTokens: Math.max((model.contextWindow || budget * 2) - budget, 8_000),
-        keepRecentTokens: this.cfg.keepRecentTokens,
+
+    const modelRef = this.sessionModelRef();
+    const initialModel = this.model(modelRef);
+    const activeRef = modelRef === "carl/auto" && this.routerCurrent ? this.routerCurrent() : modelRef;
+    const physical = this.model(activeRef);
+
+    const extHost = new ExtensionHost((event, e) => this.log.error("extension handler failed", { event, key, error: e?.message ?? String(e) }));
+    extHost.add(shellGuard(
+      this.approver(key),
+      (command, why) => this.psyche.recordShadow({ kind: "tool_error", conversation: key, summary: `blocked: ${why}`, evidence: command.slice(0, 500) }),
+      { ...this.guardRules(), operatorText: () => this.conversations.get(key)?.operatorText },
+    ));
+    extHost.add(modelGuidance(this.cfg.modelGuidance, (m) => this.physicalModel(m)));
+    await this.loadExtensions(extHost);
+
+    const baseTools: ToolDefinition[] = [...this.fileTools(), ...this.tools(), ...extHost.extraTools];
+    let mcpHub: McpHub | undefined;
+    const mcpServerNames: string[] = [];
+    if (this.cfg.mcp && existsSync(mcpFile(this.cfg))) {
+      let loaded: ReturnType<typeof loadMcpConfigFile> = [];
+      try { loaded = loadMcpConfigFile(mcpFile(this.cfg)); } catch (e) {
+        // A typo in mcp.json costs the MCP tools, not every conversation.
+        this.log.error("mcp.json cannot be read; no MCP tools are available", { file: mcpFile(this.cfg), error: (e as Error).message });
+      }
+      loaded = loaded.filter((s) => {
+        if (!s.config.command) this.log.warn("MCP server skipped: only servers started by a command (stdio) are supported", { server: s.name });
+        return !!s.config.command;
+      });
+      for (const s of loaded) {
+        mcpServerNames.push(s.name);
+        const cmd = s.config.command!;
+        if (this.cfg.trustedMcp.includes(s.name)) s.config = { ...s.config, cwd: s.config.cwd ?? this.stateDir };
+        else s.config = sandboxMcpServer(this.cfg, this.sandboxProfile, { ...s.config, command: cmd, cwd: s.config.cwd ?? this.cfg.workspace });
+      }
+      mcpHub = new McpHub();
+      await mcpHub.start(loaded, (msg, data) => this.log.warn(msg, data));
+      const mcpTools = mcpHub.buildToolDefinitions(async (wireName, input) => {
+        const event = { toolName: wireName, input };
+        const verdict = await extHost.emitFirst("tool_call", event);
+        if (verdict?.block) return { block: true, reason: verdict.reason };
+        return { input: event.input };
+      });
+      baseTools.push(...mcpTools);
+    }
+
+    const baseSystemPrompt = mcpServerNames.length > 0
+      ? `${this.systemPrompt(key)}\n\n<mcp_servers>\n${mcpServerNames.join("\n")}\n</mcp_servers>`
+      : this.systemPrompt(key);
+    let sessionId = newSessionId();
+    if (!inMemory && !fresh) {
+      try {
+        const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
+        if (typeof meta?.sessionId === "string" && meta.sessionId) sessionId = meta.sessionId;
+      } catch {}
+    }
+    const providers = new Map<string, any>();
+
+    let convoRef!: Conversation;
+    const sessionManager: SessionManagerShim = {
+      getSessionDir: () => dir,
+      getSessionId: () => sessionId,
+      getSessionFile: () => join(dir, "transcript.json"),
+      getBranch: () =>
+        (convoRef?.agent?.transcript?.messages ?? []).map((m: any) => ({
+          type: "message",
+          message: canonicalMessageToTranscriptView(m),
+        })),
+    };
+
+    const wrappedTools = baseTools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+      annotations: t.annotations,
+      execute: async (id: string, params: any, signal?: AbortSignal) => {
+        return await t.execute(id, params, signal, undefined, {
+          sessionManager,
+          cwd: this.cfg.workspace,
+          sessionId,
+          sessionDir: dir,
+          signal,
+        });
       },
-      retry: { enabled: true, maxRetries: 3 },
-    } as any);
-    const extensionFactories: InlineExtension[] = [
-      shellGuard(this.approver(key), (command, why) =>
-        this.psyche.recordShadow({ kind: "tool_error", conversation: key, summary: `blocked: ${why}`, evidence: command.slice(0, 500) }),
-        { ...this.guardRules(), operatorText: () => this.conversations.get(key)?.operatorText }),
-      resultBudget(join(this.cfg.home, "spill"), this.cfg.toolResultMaxChars),
-      modelGuidance(this.cfg.modelGuidance, (m) => this.physicalModel(m)),
-      this.fallbackContinuation(key),
-    ];
-    if (this.cfg.mcp && existsSync(mcpFile(this.cfg)) && this.mcpLoader) {
-      // MCP servers reach the model through codemode: one tool, scripts call servers in parallel and
-      // filter large results before they enter the context.
-      extensionFactories.push(
-        createCodemodeExtension({ mode: "on" }) as InlineExtension,
-        createToolSearchExtension() as InlineExtension,
-        createMcpExtension({
-          logPath: join(this.cfg.home, "logs", "mcp.log"),
-          // The SDK's default loader reads ~/.pi/agent/mcp.json; Carl's servers live in CARL_HOME/mcp.json.
-          loadConfig: (ctx: any) => {
-            const loaded = this.mcpLoader!({ agentDir: this.cfg.home, cwd: ctx.cwd, projectTrusted: false }); // reads CARL_HOME/mcp.json
-            // Stdio servers run under the shell sandbox too, with Carl's secrets blanked in their environment.
-            // ...except the operator's own control tools named in trustedMcp, which enforce their own policy.
-            for (const s of loaded.servers ?? []) {
-              if (!s.config?.command) continue;
-              if (this.cfg.trustedMcp.includes(s.name)) s.config = { ...s.config, cwd: s.config.cwd ?? this.stateDir };
-              else s.config = sandboxMcpServer(this.cfg, this.sandboxProfile, { ...s.config, cwd: s.config.cwd ?? this.cfg.workspace });
-            }
-            return loaded;
-          },
-        }) as InlineExtension,
-      );
+    }));
+
+    const spillDir = join(this.cfg.home, "spill");
+    const maxChars = this.cfg.toolResultMaxChars;
+
+    const toolsByName = new Map(baseTools.map((t) => [t.name, t]));
+
+    const agent = new GaussAgent({
+      // A Claude Code worker belongs to a running turn: run() takes one for each turn and gives it back.
+      provider: physical.provider === CLAUDE_PROVIDER ? null : this.runtime.createGaussProviderFor(physical),
+      model: physical.id,
+      effort: this.cfg.thinking,
+      cwd: this.cfg.workspace,
+      sessionId,
+      sessionDir: dir,
+      persistSession: !inMemory,
+      systemPrompt: baseSystemPrompt,
+      tools: wrappedTools,
+      maxTurns: MAX_STEPS,
+      maxOutputTokens: physical.maxTokens || 16_384,
+      contextWindow: this.budgetFor(physical),
+      explicitContextWindow: true, // contextBudget decides, not the (larger) window the provider reports
+      maxOutputChars: maxChars,
+      autoCompact: true,
+      workspaceHeader: false,
+      workspaceSnapshot: false,
+      meter: false,
+      onEvent: (ev: any) => this.handleAgentEvent(convoRef, ev),
+      beforeToolCall: async (tc: any) => {
+        let input: Record<string, unknown> = { ...(tc.input || {}) };
+        // Before the guard, so it judges (and the operator approves) exactly what the tool will receive. MCP servers check their own.
+        const tool = toolsByName.get(tc.name);
+        if (tool && !tc.name.startsWith("mcp__")) {
+          const checked = checkToolArgs(tool.parameters, input);
+          if (checked.error) return { block: true, reason: `Not run: invalid arguments for ${tc.name}: ${checked.error}.` };
+          input = checked.args;
+        }
+        const event = { toolName: tc.name, input };
+        const verdict = await extHost.emitFirst("tool_call", event);
+        if (verdict?.block) return { block: true, reason: verdict.reason };
+        return { input: event.input };
+      },
+      afterToolResult: async (tc: any, res: any) => {
+        const text = String(res?.output ?? "");
+        if (text.length <= maxChars) return res;
+        mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+        const file = join(spillDir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${String(tc.id).replace(/[^\w-]/g, "_").slice(0, 40)}.txt`);
+        writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+        return { ...res, output: capText(text, maxChars, file), outPath: file };
+      },
+      transformContext: (messages: any[]) => {
+        const { messages: cleaned } = pruneOrphanToolResults(messages);
+        return convoRef?.active.input && !convoRef.active.input.includes("image") ? withoutImages(cleaned) : cleaned;
+      },
+    });
+
+    if (!inMemory) {
+      if (fresh) {
+        this.archiveTranscript(dir);
+        agent.transcript.save(); // an empty one: a restart before the first message must not bring the old conversation back
+      } else if (!agent.loadSession()) {
+        const imported = importLegacySession(dir);
+        if (imported.length) {
+          agent.transcript.messages = imported;
+          agent.transcript.save();
+          this.log.info("conversation carried over from an earlier release", { key, messages: imported.length });
+        }
+      }
     }
-    const loader = new DefaultResourceLoader({
-      cwd: this.cfg.workspace,
-      agentDir: this.piDir,
-      settingsManager,
-      additionalExtensionPaths: [...(this.ultracompressExt ? [this.ultracompressExt] : []), ...this.cfg.extensions],
-      additionalSkillPaths: this.cfg.skills,
-      // Only configured skill directories count (Pi would also pick up user-global ones), and an allowlist
-      // keeps even the name+description index small.
-      skillsOverride: (base) => ({
-        skills: base.skills.filter(
-          (s) => this.cfg.skills.some((d) => s.filePath.startsWith(d.endsWith("/") ? d : d + "/")) && (!this.cfg.skillAllow.length || this.cfg.skillAllow.includes(s.name)),
-        ),
-        diagnostics: base.diagnostics,
-      }),
-      extensionFactories,
-      noPromptTemplates: true,
-      noThemes: true,
-      systemPrompt: this.systemPrompt(key),
-      appendSystemPrompt: [],
-      agentsFilesOverride: () => ({ agentsFiles: this.contextFiles() }),
-    });
-    await loader.reload();
-    const sessionManager = inMemory
-      ? SessionManager.inMemory(this.cfg.workspace)
-      : fresh ? SessionManager.create(this.cfg.workspace, dir) : SessionManager.continueRecent(this.cfg.workspace, dir);
-    const { session, extensionsResult } = await createAgentSession({
-      cwd: this.cfg.workspace,
-      agentDir: this.piDir,
-      modelRuntime: this.runtime,
-      model,
+
+    const session: SessionAdapter = {
+      sessionId,
+      sessionFile: join(dir, "transcript.json"),
+      get messages() {
+        return agent.transcript.messages.map(canonicalMessageToTranscriptView);
+      },
+      get systemPrompt() {
+        return agent.systemPrompt;
+      },
+      model: initialModel,
       thinkingLevel: this.cfg.thinking,
-      resourceLoader: loader,
-      sessionManager,
-      settingsManager,
-      // Pi's default built-ins are read, bash, edit, write; switch off the ones the config leaves out.
-      // (An allowlist would also switch off extension tools, so Carl excludes instead.)
-      // Pi's built-ins are switched off and Carl supplies its own definitions of the configured ones: the same
-      // tools, with bash wrapped in the sandbox. (Excluding a built-in by name would also exclude a replacement.)
-      noTools: "builtin",
-      customTools: [...this.fileTools(), ...this.tools()] as ToolDefinition[],
-    });
-    for (const err of extensionsResult.errors ?? []) this.log.error("extension failed to load", { error: String((err as any).error ?? err), path: (err as any).path });
-    await session.bindExtensions({});
-    this.cacheMcpAnnotations(session);
-    const convo: Conversation = { key, session, busy: false, lastActivity: Date.now(), source };
-    this.observe(convo);
-    this.log.info("conversation opened", { key, sessionId: session.sessionId, fresh, messages: session.messages.length });
-    return convo;
+      getActiveToolNames: () => baseTools.map((t) => t.name),
+      getAllTools: () => baseTools,
+      getLastAssistantText: () => {
+        for (let i = agent.transcript.messages.length - 1; i >= 0; i--) {
+          const m = agent.transcript.messages[i];
+          if (m?.role === "assistant") return assistantText(m);
+        }
+        return undefined;
+      },
+      getContextUsage: () => ({
+        tokens: Math.max(agent.lastContextTokens, estimateTokens(agent.transcript.messages, agent.systemPrompt)),
+        contextWindow: agent.contextWindow,
+      }),
+      getSessionStats: () => ({
+        sessionId,
+        totalMessages: agent.transcript.messages.length,
+        toolCalls: agent.usage.tools,
+        tokens: {
+          input: agent.usage.input,
+          output: agent.usage.output,
+          cacheRead: agent.usage.cacheRead,
+          cacheWrite: agent.usage.cacheWrite,
+          total: agent.usage.input + agent.usage.output + agent.usage.cacheRead + agent.usage.cacheWrite,
+        },
+      }),
+      setModel: async (nextModel: ModelSpec) => {
+        // Takes effect with the next turn, which sets the agent up for its model: a turn under way keeps the one it started on.
+        session.model = nextModel;
+        convoRef.modelRef = `${nextModel.provider}/${nextModel.id}`;
+      },
+      abort: async () => { agent.abort(); },
+      steer: async (text: string, images?: ImageContent[]) => { agent.steer(text, toGaussImages(images)); },
+      compact: async () => {
+        agent.compactNow({ targetTokens: Math.floor(agent.contextWindow * 0.65) });
+      },
+      dispose: () => { void agent.close().catch(() => {}); },
+    };
+
+    convoRef = {
+      active: physical,
+      key,
+      dir,
+      agent,
+      session,
+      extensions: extHost,
+      mcpHub,
+      providers,
+      activeTools: baseTools,
+      baseSystemPrompt,
+      modelRef,
+      thinkingLevel: this.cfg.thinking,
+      inMemory,
+      busy: false,
+      lastActivity: Date.now(),
+      source,
+    };
+
+    if (physical.provider !== CLAUDE_PROVIDER) {
+      providers.set(`${physical.provider}/${physical.id}`, agent.provider);
+    }
+    this.cacheMcpAnnotations(convoRef);
+    this.log.info("conversation opened", { key, sessionId, fresh, messages: agent.transcript.messages.length });
+    return convoRef;
   }
 
-  /** The live readOnlyHint of this "server/tool" in any open conversation: true if any listing says true and none says false, false if a live listing says false (it overrides a cached true), undefined if it is not listed now. */
+  private handleAgentEvent(convo: Conversation, ev: any): void {
+    if (!convo) return;
+    if (ev.type === "compaction") {
+      this.log.info("compaction finished", {
+        key: convo.key,
+        stage: ev.stage,
+        prunedCount: ev.prunedCount,
+        savedChars: ev.savedChars,
+        tokensBefore: ev.tokensBefore,
+        tokensAfter: ev.tokensAfter,
+      });
+    } else if (ev.type === "turn_end") {
+      const calls = (ev.content ?? [])
+        .filter((c: any) => c?.type === "tool_use")
+        .map((c: any) => ({ id: c.id, name: c.name, args: c.input }));
+      const u = ev.usage ?? {};
+      this.emitTranscript(convo, {
+        role: "assistant",
+        text: stripReasoningTags(String(ev.text ?? "")).trim(),
+        toolCalls: calls.length ? calls : undefined,
+        model: `${convo.active.provider}/${convo.active.id}`, // Carl's own name for it; the engine's is the kind of API
+        usage: {
+          input: u.input ?? 0,
+          output: u.output ?? 0,
+          cacheRead: u.cacheRead ?? 0,
+          cacheWrite: u.cacheWrite ?? 0,
+          reasoning: u.reasoning ?? 0,
+          cost: callCost(u, convo.active),
+        },
+        source: convo.source,
+      });
+      // A login's real window can be smaller than the model's listed one.
+      const window = Number(u.contextWindow ?? 0);
+      if (window > 0) convo.agent.contextWindow = Math.min(this.budgetFor(convo.active), window);
+    } else if (ev.type === "tool_end") {
+      this.emitTranscript(convo, {
+        role: "tool",
+        text: String(ev.output ?? "").slice(0, 4_000),
+        toolName: ev.name,
+        toolCallId: ev.id,
+        source: convo.source,
+      });
+    }
+    convo.runListener?.(ev);
+  }
+
   private hintedReadOnly(name: string): boolean | undefined {
     const trusted = (this.trustedMcpList ??= (this.cfg.trustedMcp ?? []).map((server) => ({ server, prefix: `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__` })));
     if (!trusted.length) return undefined;
     let seen: boolean | undefined;
     for (const convo of this.conversations.values()) {
+      for (const t of convo.mcpHub?.allTools() ?? []) {
+        const entry = trusted.find((s) => t.wireName.startsWith(s.prefix));
+        // By the name the model calls it, as the guard does: two tools can differ only in characters that name cannot hold.
+        if (!entry || `${entry.server}/${t.wireName.slice(entry.prefix.length)}` !== name) continue;
+        if (t.annotations?.readOnlyHint !== true) return false;
+        seen = true;
+      }
       try {
         for (const t of (convo.session as any).getAllTools?.() ?? []) {
           const toolName = String(t.name);
@@ -697,25 +1128,25 @@ export class Brain extends EventEmitter {
           if (t.annotations?.readOnlyHint !== true) return false;
           seen = true;
         }
-      } catch { /* a session being torn down: not a hint */ }
+      } catch {}
     }
     return seen;
   }
 
-  /** Remember which trusted-server tools publish readOnlyHint: true; kept in state/mcp-readonly.json (post/safety.ts) for the guard. */
-  private cacheMcpAnnotations(session: any): void {
+  private cacheMcpAnnotations(convo: Conversation): void {
     const trusted = (this.trustedMcpList ??= (this.cfg.trustedMcp ?? []).map((server) => ({ server, prefix: `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__` })));
-    if (!trusted.length) return;
+    if (!trusted.length || !convo.mcpHub) return;
     try {
       const listed: Record<string, boolean> = {};
-      for (const t of session.getAllTools?.() ?? []) {
-        const toolName = String(t.name);
-        const entry = trusted.find((s) => toolName.startsWith(s.prefix));
+      for (const t of convo.mcpHub.allTools()) {
+        const entry = trusted.find((s) => t.wireName.startsWith(s.prefix));
         if (!entry) continue;
-        listed[`${entry.server}/${toolName.slice(entry.prefix.length)}`] = t.annotations?.readOnlyHint === true;
+        listed[`${entry.server}/${t.wireName.slice(entry.prefix.length)}`] = t.annotations?.readOnlyHint === true;
       }
       if (Object.keys(listed).length) writeReadOnlyCache(this.cfg.home, listed);
-    } catch (e) { this.log.warn("could not cache MCP tool annotations", { error: (e as Error).message }); }
+    } catch (e) {
+      this.log.warn("could not cache MCP tool annotations", { error: (e as Error).message });
+    }
   }
 
   private async get(key: string, source: Inbound["source"]): Promise<Conversation> {
@@ -755,7 +1186,6 @@ export class Brain extends EventEmitter {
       const prev = convo.session.getLastAssistantText() ?? "";
       this.psyche.recordShadow({ kind: "correction", conversation: key, summary: input.text.replace(/\s+/g, " ").slice(0, 300), evidence: prev.slice(-1_000) });
     }
-    // API clients expect an answer to each request: wait for the running turn, then run. Chat steers.
     while (convo.busy && convo.pending && (input.source !== "telegram" || convo.compacting)) {
       await convo.pending.catch(() => {});
       if (this.conversations.get(key) !== convo) {
@@ -765,11 +1195,8 @@ export class Brain extends EventEmitter {
     }
     this.emitTranscript(convo, { role: "user", text: input.text, source: input.source });
     convo.operatorText = (input.source === "telegram" || input.source === "cli") && !input.member ? input.text : undefined;
-    // The operator on Telegram (or their own CLI, portal or composer) sends no member; a group member always does.
-    // Schedules and API clients are neither: they never count as the operator in a group turn.
     const sender: TurnSender = { ...(input.senderId !== undefined ? { userId: input.senderId } : {}), isOperator: (input.source === "telegram" || input.source === "cli") && !input.member };
     if (convo.busy) {
-      // Recorded before the message can reach the model: a work tool call it prompts sees this sender too.
       (convo.senders ??= []).push(sender);
       await convo.session.steer(text, input.images);
       this.log.info("steered into running turn", { key });
@@ -788,44 +1215,23 @@ export class Brain extends EventEmitter {
     return run;
   }
 
-  /**
-   * When a provider fails with a benchable outage or exhaustion that Pi did not retry (for example an HTTP 402/404
-   * refusal, or a mid-turn `upstream_error: The model is temporarily unavailable` after earlier tool calls finished),
-   * bench the failed link, omit the empty error response from context, and continue on the next fallback model
-   * without repeating the prompt or any already-completed tool calls.
-   */
-  private fallbackContinuation(key: string): InlineExtension {
-    return (pi) => {
-      pi.on("agent_before_settle", (event) => {
-        if (event.outcome !== "error" || !this.routerReady) return;
-        const convo = this.conversations.get(key);
-        if (!convo || convo.stopRequested || this.modelRef(convo) !== "carl/auto") return;
-        const last = [...event.context.contextEntries].reverse().find((e) => e.messages.length > 0);
-        if (!last || last.sourceEntry.type !== "message") return;
-        const msg = last.messages.at(-1) as any;
-        if (!msg || msg.role !== "assistant" || msg.stopReason !== "error") return;
-        const named = this.namedFailure(msg);
-        if (!isExhaustion({ stopReason: "error", errorMessage: named })) return;
-        const failedRef = this.failedRef(msg);
-        if (!failedRef) return;
-        const ms = cooldownMs(named);
-        const until = Date.now() + ms;
-        if (ms > 0) this.routerState.set(failedRef, until);
-        // Only continue when this failed response produced no visible text and no tool calls:
-        // a partial answer or started tool call belongs to the model that wrote it.
-        if (hasAssistantOutput(msg) || ms <= 0) return;
-        const hops: number = convo.fallbackHops ?? 0;
-        const next = hops < this.fallbackRefs.length ? this.nextFallback(failedRef) : undefined;
-        if (!next) return;
-        convo.fallbackHops = hops + 1;
-        const reason = named.slice(0, 200);
-        this.noteFallback(failedRef, next, reason, until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
-        return {
-          entries: [{ type: "context_edit", targetId: last.sourceEntry.id, replacement: null }],
-          continue: true,
-        };
-      });
-    };
+  private async resolveSystemPromptForTurn(convo: Conversation, spec: ModelSpec): Promise<string> {
+    let prompt = convo.baseSystemPrompt;
+    const guidance = guidanceFor(spec, this.cfg.modelGuidance);
+    if (guidance && !prompt.includes(guidance)) {
+      prompt = `${prompt}\n\n<model_guidance>\n${guidance}\n</model_guidance>`;
+    }
+    if (convo.extensions.has("before_agent_start")) {
+      const ev = { systemPrompt: prompt, systemPromptOptions: { sections: {} as Record<string, string> } };
+      const res = await convo.extensions.emitAll("before_agent_start", ev, { model: spec });
+      for (const r of res) {
+        if (r && typeof r.systemPrompt === "string") prompt = r.systemPrompt;
+      }
+      for (const [sec, val] of Object.entries(ev.systemPromptOptions.sections)) {
+        if (val && !prompt.includes(val)) prompt = `${prompt}\n\n<${sec}>\n${val}\n</${sec}>`;
+      }
+    }
+    return prompt;
   }
 
   private async run(convo: Conversation, text: string, images: ImageContent[] | undefined, sink: ReplySink): Promise<RunResult> {
@@ -834,124 +1240,189 @@ export class Brain extends EventEmitter {
     convo.runId = (convo.runId ?? 0) + 1;
     convo.fallbackHops = 0;
     sink.onRunStart?.(convo.runId);
+
     let live = "";
     let toolCalls = 0;
     const completedTools: string[] = [];
     const workGroup = isWorkGroup(this.cfg, convo.key);
     let workQueueFailed = false;
-    /** Tool calls in the attempt that is running now, so a failed attempt with side effects is never repeated. */
-    let attemptTools = 0;
+    let attemptStreamedText = false;
     const errors: string[] = [];
-    // Collected from events, not by slicing session.messages: a compaction mid-run rewrites that list.
-    let lastAssistant: any;
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-    const unsubscribe = convo.session.subscribe((e: AgentSessionEvent) => {
-      if (e.type === "message_start" && (e.message as any).role === "assistant") {
-        live = "";
-        sink.onMessageStart?.();
-      }
-      if (e.type === "message_end" && (e.message as any).role === "assistant") {
-        const m = e.message as any;
-        lastAssistant = m;
-        usage.input += m.usage?.input ?? 0;
-        usage.output += m.usage?.output ?? 0;
-        usage.cacheRead += m.usage?.cacheRead ?? 0;
-        usage.cacheWrite += m.usage?.cacheWrite ?? 0;
-        usage.cost += m.usage?.cost?.total ?? 0;
-      }
-      if (e.type === "message_update" && e.assistantMessageEvent.type === "text_delta") {
-        live += e.assistantMessageEvent.delta;
-        if (!workGroup) sink.onText?.(stripReasoningTags(live)); // unchecked drafts must not reach work groups
-      }
-      if (e.type === "tool_execution_start") {
-        toolCalls++;
-        attemptTools++;
-        if (!workGroup) sink.onTool?.(e.toolName, summarizeArgs(e.args));
-      }
-      if (e.type === "tool_execution_end" && !e.isError) {
-        if (workGroup && e.toolName === "work_queue" && e.result?.details?.workQueueFailed === true) workQueueFailed = true;
-        else completedTools.push(e.toolName);
-      }
-      if (e.type === "tool_execution_end" && e.isError) {
-        const msg = toolResultText(e.result).slice(0, 600);
-        const sig = `${e.toolName}:${msg.slice(0, 80)}`;
-        if (!errors.includes(sig)) {
-          errors.push(sig);
-          this.psyche.recordShadow({ kind: "tool_error", conversation: convo.key, summary: `${e.toolName} failed`, evidence: msg });
-        }
-      }
-    });
+
+    let activeRef = convo.modelRef === "carl/auto" && this.routerCurrent ? this.routerCurrent() : convo.modelRef;
+    let activeSpec = this.model(activeRef);
+    let lastStopReason = "end_turn";
+    let finalRawText = "";
+    let turnAborted = false;
+    let hitStepLimit = false;
     let thrown: Error | undefined;
     let withhold = false;
-    const check = (reply: string) => this.replyCheck?.(convo.key, reply, completedTools);
-    try {
-      // Pi retries the failures it classifies as transient, and fallbackContinuation handles persisted exhaustion/outage
-      // errors in place (including mid-turn after completed tool calls). This outer loop remains as a safety net if a
-      // refusal ends before any entry is persisted and before any output or tool call ran.
-      for (;;) {
-        thrown = undefined;
-        lastAssistant = undefined;
+    let retries = 0;
+
+    convo.runListener = (ev: any) => {
+      if (ev.type === "turn_start") {
         live = "";
-        attemptTools = 0;
-        try {
-          // Never run Pi extension /commands from message text: a schedule or webhook prompt is data, not a command.
-          await convo.session.prompt(text, { images, source: "rpc", expandPromptTemplates: false } as any);
-        } catch (e) {
-          thrown = e as Error;
+        attemptStreamedText = false;
+        sink.onMessageStart?.();
+      } else if (ev.type === "delta" && ev.kind === "text") {
+        live += ev.text || "";
+        if (live.trim()) attemptStreamedText = true;
+        if (!workGroup) sink.onText?.(stripReasoningTags(live));
+      } else if (ev.type === "tool_start") {
+        toolCalls++;
+        if (!workGroup) sink.onTool?.(ev.name, summarizeArgs(ev.args ?? { command: ev.command }));
+      } else if (ev.type === "tool_end") {
+        if (!ev.isError) {
+          if (workGroup && ev.name === "work_queue" && ev.details?.workQueueFailed === true) workQueueFailed = true;
+          else completedTools.push(ev.name);
+        } else {
+          const msg = String(ev.output ?? "").slice(0, 600);
+          const sig = `${ev.name}:${msg.slice(0, 80)}`;
+          if (!errors.includes(sig)) {
+            errors.push(sig);
+            this.psyche.recordShadow({ kind: "tool_error", conversation: convo.key, summary: `${ev.name} failed`, evidence: msg });
+          }
         }
-        if (convo.stopRequested || !this.routerReady || this.modelRef(convo) !== "carl/auto") break;
-        const failed = lastAssistant?.stopReason === "error"
-          ? { stopReason: "error" as const, errorMessage: this.namedFailure(lastAssistant) }
-          : undefined;
-        if (!failed || !isExhaustion(failed)) break;
-        const failedRef = this.failedRef(lastAssistant);
-        if (!failedRef) break;
-        const ms = cooldownMs(failed.errorMessage ?? "");
-        const until = Date.now() + ms;
-        if (ms > 0) this.routerState.set(failedRef, until); // benched either way: the next turn starts elsewhere
-        // The failure came after output or after a tool ran: finish this turn on its own model (its words and tool
-        // calls belong to it), never switch mid-turn and duplicate them. The next turn moves on.
-        if (hasAssistantOutput(lastAssistant) || attemptTools > 0 || ms <= 0) break;
-        const hops: number = convo.fallbackHops ?? 0;
-        const next = hops < this.fallbackRefs.length ? this.nextFallback(failedRef) : undefined;
-        if (!next) break;
-        convo.fallbackHops = hops + 1;
-        const reason = (failed.errorMessage ?? "").slice(0, 200);
-        this.noteFallback(failedRef, next, reason, until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
+      } else if (ev.type === "turn_end") {
+        const u = ev.usage ?? {};
+        usage.input += u.input ?? 0;
+        usage.output += u.output ?? 0;
+        usage.cacheRead += u.cacheRead ?? 0;
+        usage.cacheWrite += u.cacheWrite ?? 0;
+        usage.cost += callCost(u, activeSpec);
+        retries = 0; // it answered: a later outage in the same turn has its own retries
       }
-      const correction = !workQueueFailed && !convo.stopRequested && !thrown && lastAssistant && !["error", "aborted"].includes(lastAssistant.stopReason)
-        ? check(assistantText(lastAssistant)) : undefined;
-      if (correction) {
-        this.log.info("reply check: one corrected reply requested", { key: convo.key });
+    };
+
+    const check = (reply: string) => this.replyCheck?.(convo.key, reply, completedTools);
+
+    try {
+      if (convo.extensions.has("agent_start")) {
+        await convo.extensions.emitAll("agent_start", { conversation: convo.key }, { model: activeSpec });
+      }
+
+      const gaussImages = toGaussImages(images);
+
+      activeSpec = this.model(activeRef);
+      const lease: { current: { spec: ModelSpec; provider: any } | null } = { current: null };
+      const checkoutProvider = (spec: ModelSpec) => {
+        if (lease.current) {
+          this.releaseClaudeProvider(lease.current.spec, lease.current.provider);
+          lease.current = null;
+        }
+        const p = this.getProviderInstance(convo, spec);
+        if (spec.provider === CLAUDE_PROVIDER) lease.current = { spec, provider: p };
+        return p;
+      };
+
+      const limitsOf = (spec: ModelSpec) => ({ effort: this.effortFor(convo, spec), maxOutputTokens: spec.maxTokens || 16_384, contextWindow: this.budgetFor(spec) });
+
+      convo.active = activeSpec;
+      convo.agent.provider = checkoutProvider(activeSpec);
+      convo.agent.model = activeSpec.id;
+      Object.assign(convo.agent, limitsOf(activeSpec));
+      convo.agent.systemPrompt = await this.resolveSystemPromptForTurn(convo, activeSpec);
+
+      // Mid-turn AND first-step silent-error failover inside GaussAgent (preserves already-completed tool calls!)
+      (convo.agent as any).onProviderError = async (err: Error) => {
+        if (convo.stopRequested) return null;
+        const named = this.namedFailure(err, activeSpec);
+        // The same model once more, after a pause: for a passing failure with no other model to take over.
+        const again = async () => {
+          if (attemptStreamedText || retries >= MAX_RETRIES || !isTransientFailure(named)) return null;
+          const wait = this.retryBaseMs * 2 ** retries++;
+          this.log.warn("model call failed; trying again", { key: convo.key, model: activeRef, attempt: retries, waitMs: wait, error: named.slice(0, 200) });
+          await pause(wait, (convo.agent as any).activeAbort?.signal);
+          return { retry: true };
+        };
+        if (!this.routerReady || convo.modelRef !== "carl/auto" || !isExhaustion({ stopReason: "error", errorMessage: named })) return again();
+        const ms = cooldownMs(named);
+        const until = Date.now() + ms;
+        if (ms > 0) this.routerState.set(activeRef, until);
+        // Only switch when this failed step produced no visible text (a partial answer belongs to the model that wrote it).
+        if (attemptStreamedText || ms <= 0) return null;
+        const hops: number = convo.fallbackHops ?? 0;
+        const next = hops < this.fallbackRefs.length ? this.nextFallback(activeRef) : undefined;
+        if (!next) return again();
+        convo.fallbackHops = hops + 1;
+        this.noteFallback(activeRef, next, named.slice(0, 200), until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
+        activeRef = next;
+        activeSpec = this.model(activeRef);
+        convo.active = activeSpec;
+        const nextProvider = checkoutProvider(activeSpec);
+        const nextSystemPrompt = await this.resolveSystemPromptForTurn(convo, activeSpec);
+        return { retry: true, provider: nextProvider, model: activeSpec.id, systemPrompt: nextSystemPrompt, ...limitsOf(activeSpec) };
+      };
+      const turn = async (prompt: string, opts?: { images?: any[] }) => {
+        const res = await convo.agent.runTurn(prompt, opts);
+        turnAborted = Boolean(res.aborted);
+        lastStopReason = res.stopReason || "end_turn";
+        finalRawText = stripReasoningTags(res.text || "").trim();
+        hitStepLimit = Boolean(res.maxTurnsReached);
+      };
+
+      // The model's worker is this turn's alone until everything below is done with it, the corrected reply included.
+      try {
         try {
-          await convo.session.prompt(correction, { source: "rpc", expandPromptTemplates: false } as any);
+          if (convo.stopRequested) turnAborted = true; // stopped while the turn was being set up
+          else await turn(text, { images: gaussImages });
         } catch (e) {
           thrown = e as Error;
         }
-        withhold = !lastAssistant || !!thrown || !!check(assistantText(lastAssistant));
-        if (withhold && lastAssistant && !thrown) {
-          this.psyche.recordShadow({ kind: "unverified_claim", conversation: convo.key, summary: "reply withheld (failed work reply check; not sent)", evidence: assistantText(lastAssistant).slice(0, 500) });
+        const correction = !workQueueFailed && !convo.stopRequested && !turnAborted && !thrown && finalRawText
+          ? check(finalRawText)
+          : undefined;
+        if (correction) {
+          this.log.info("reply check: one corrected reply requested", { key: convo.key });
+          try {
+            await turn(correction);
+          } catch (e) {
+            thrown = e as Error;
+          }
+          withhold = !!thrown || !finalRawText || !!check(finalRawText);
+          if (withhold && finalRawText && !thrown) {
+            this.psyche.recordShadow({ kind: "unverified_claim", conversation: convo.key, summary: "reply withheld (failed work reply check; not sent)", evidence: finalRawText.slice(0, 500) });
+          }
+        }
+        // Pre-warm the next worker in the background for stateful CLI providers (e.g. claude-code)
+        if (!turnAborted && !thrown && !convo.stopRequested && !this.closing && convo.agent.provider?.prewarm) {
+          convo.agent.provider.prewarm({
+            model: activeSpec.id,
+            effort: this.effortFor(convo, activeSpec),
+            systemPrompt: convo.agent.systemPrompt,
+            tools: convo.activeTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+          });
+        }
+      } finally {
+        (convo.agent as any).onProviderError = null;
+        if (lease.current) {
+          this.releaseClaudeProvider(lease.current.spec, lease.current.provider);
+          lease.current = null;
         }
       }
     } finally {
-      unsubscribe();
+      convo.runListener = undefined;
+      if (convo.extensions.has("agent_end")) await convo.extensions.emitAll("agent_end", { conversation: convo.key }, { model: activeSpec });
     }
+
     const operatorStop = !!convo.stopRequested;
-    const aborted = lastAssistant?.stopReason === "aborted" || operatorStop;
+    const aborted = turnAborted || operatorStop;
     convo.stopRequested = false;
+
     const error = aborted
       ? undefined
       : thrown
-      ? thrown.message || String(thrown) || "the run failed without a message"
-      : lastAssistant?.stopReason === "error"
-        ? lastAssistant.errorMessage || "the model returned an error without a message"
-        : !lastAssistant
-          ? "the model produced no reply"
-          : undefined;
-    const rawReply = lastAssistant ? assistantText(lastAssistant) : "";
-    const neutral = workQueueFailed || withhold || (workGroup && !!check(rawReply));
-    let replyText = neutral ? WORK_REQUEST_NOTED : rawReply;
-    if (!neutral && lastAssistant?.stopReason === "length") replyText += "\n\n(cut off: the reply hit the output limit)";
+        ? providerErrorText(thrown)
+        : undefined;
+
+    const neutral = workQueueFailed || withhold || (workGroup && !error && !aborted && !!check(finalRawText));
+    let replyText = neutral ? WORK_REQUEST_NOTED : finalRawText;
+    if (!neutral && (lastStopReason === "length" || lastStopReason === "max_tokens")) {
+      replyText += "\n\n(cut off: the reply hit the output limit)";
+    }
+    if (!neutral && hitStepLimit) replyText = `${replyText}\n\n(stopped: the job reached ${MAX_STEPS} steps without finishing)`.trim();
+
     const result: RunResult = {
       text: replyText,
       ok: workQueueFailed || (!error && !aborted),
@@ -959,15 +1430,14 @@ export class Brain extends EventEmitter {
       aborted: workQueueFailed ? false : aborted,
       toolCalls,
       usage,
-      // The physical model that answered (a router selection names the model it routed to).
-      model: lastAssistant?.provider ? `${lastAssistant.provider}/${lastAssistant.model}` : this.modelRef(convo),
+      model: `${activeSpec.provider}/${activeSpec.id}`,
       ms: Date.now() - started,
     };
-    // A provider login/quota/model refusal is infrastructure, not behaviour: it keeps its own shadow kind so the
-    // individuation pass cannot propose operator questions about it. Check the thrown error and the last model message.
-    const providerFailure = isProviderAccessFailure(thrown) || isProviderAccessFailure(lastAssistant?.errorMessage) || isProviderAccessFailure(error);
+
+    const providerFailure = isProviderAccessFailure(thrown) || isProviderAccessFailure(error);
     if (error) this.psyche.recordShadow({ kind: providerFailure ? "provider_failed" : "run_failed", conversation: convo.key, summary: `run failed: ${error.slice(0, 200)}`, evidence: text.slice(0, 500) });
     if (aborted && operatorStop) this.psyche.recordShadow({ kind: "aborted", conversation: convo.key, summary: "run stopped by the operator", evidence: text.slice(0, 300) });
+
     const silent = result.ok && !result.aborted && isSilentReply(result.text);
     this.log.info("run settled", { key: convo.key, ok: result.ok, ...(silent ? { silent: true } : {}), ms: result.ms, toolCalls, in: usage.input, out: usage.output, cached: usage.cacheRead, error });
     sink.onDone?.(result);
@@ -975,36 +1445,7 @@ export class Brain extends EventEmitter {
   }
 
   private modelRef(convo: Conversation): string {
-    const m = convo.session.model;
-    return m ? `${m.provider}/${m.id}` : this.effectivePrimary();
-  }
-
-  private observe(convo: Conversation): void {
-    convo.session.subscribe((e: AgentSessionEvent) => {
-      const ev = e as any;
-      if (ev.type === "compaction_start") this.log.info("compaction started", { key: convo.key, reason: ev.reason });
-      if (ev.type === "compaction_end") {
-        const fields = { key: convo.key, reason: ev.reason, aborted: !!ev.aborted, willRetry: !!ev.willRetry, tokensBefore: ev.result?.tokensBefore };
-        if (ev.errorMessage) this.log.error("compaction failed", { ...fields, error: ev.errorMessage });
-        else this.log.info(ev.result ? "compaction finished" : "compaction ended without a result", fields);
-      }
-      if (e.type !== "message_end") return;
-      const m = e.message as any;
-      if (m.role === "assistant") {
-        const calls = (m.content ?? []).filter((c: any) => c.type === "toolCall").map((c: any) => ({ id: c.id, name: c.name, args: c.arguments }));
-        const u = m.usage ?? {};
-        this.emitTranscript(convo, {
-          role: "assistant",
-          text: assistantText(m),
-          toolCalls: calls.length ? calls : undefined,
-          model: `${m.provider}/${m.model}`,
-          usage: { input: u.input ?? 0, output: u.output ?? 0, cacheRead: u.cacheRead ?? 0, cacheWrite: u.cacheWrite ?? 0, reasoning: u.reasoning ?? 0, cost: u.cost?.total ?? 0 },
-          source: convo.source,
-        });
-      } else if (m.role === "toolResult") {
-        this.emitTranscript(convo, { role: "tool", text: toolResultText(m).slice(0, 4_000), toolName: m.toolName, toolCallId: m.toolCallId, source: convo.source });
-      }
-    });
+    return convo.modelRef || this.effectivePrimary();
   }
 
   private emitTranscript(convo: Conversation, e: Omit<TranscriptEvent, "conversation" | "sessionId" | "at">): void {
@@ -1026,14 +1467,15 @@ export class Brain extends EventEmitter {
     const inflight = this.creating.get(key);
     if (inflight) await inflight.catch(() => {});
     const convo = this.conversations.get(key);
-    // The fresh conversation is registered before anything is awaited: a message arriving while the old one closes
-    // waits for the fresh one instead of resuming the old transcript.
     this.conversations.delete(key);
     this.closedActivity.delete(key);
     const pending = (async () => {
       if (convo) {
-        if (convo.busy) await convo.session.abort().catch(() => {});
-        await this.closeSession(convo.session);
+        // The stopped turn winds down on its own time (a tool, an approval), and saves as it does: never again into this
+        // conversation's files, where the fresh one would take its transcript for an edit and carry on the old talk.
+        convo.agent.persistSession = false;
+        if (convo.busy) await this.settle(convo);
+        await this.closeConversation(convo);
       }
       return this.createConversation(key, convo?.source ?? "cli", true, opts?.inMemory === true);
     })().finally(() => {
@@ -1054,7 +1496,6 @@ export class Brain extends EventEmitter {
     convo.compacting = true;
     try {
       const job = Promise.resolve().then(() => convo.session.compact()).then(() => undefined, (e: Error) => e);
-      // Other callers wait on `pending` exactly as they would for a run.
       convo.pending = job.then(() => ({ text: "", ok: true, aborted: false, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, model: this.modelRef(convo), ms: 0 }));
       const failure = await job;
       if (failure) return `Not compacted: ${failure.message}`;
@@ -1092,10 +1533,6 @@ export class Brain extends EventEmitter {
     };
   }
 
-  /**
-   * The verified senders of the turn running in this session folder, for the work tools: undefined when no turn of an open
-   * conversation runs there (a work tool then fails closed). A copy, so a caller cannot change the record.
-   */
   workSenderFor(dir: string | undefined): readonly TurnSender[] | undefined {
     if (!dir) return undefined;
     const want = resolve(dir);
@@ -1105,7 +1542,6 @@ export class Brain extends EventEmitter {
     return undefined;
   }
 
-  /** Resolves once a message for this conversation has reached a session (busy), or after 5 s. */
   async whenRegistered(key: string): Promise<void> {
     const end = Date.now() + 5_000;
     while (Date.now() < end) {
@@ -1114,7 +1550,6 @@ export class Brain extends EventEmitter {
     }
   }
 
-  /** Conversation keys and their state, for /v1/health and the status file. */
   activeConversations(): { key: string; busy: boolean; lastActivity: number }[] {
     return [...this.conversations.values()].map((c) => ({ key: c.key, busy: c.busy, lastActivity: c.lastActivity }));
   }
@@ -1129,7 +1564,7 @@ export class Brain extends EventEmitter {
       if (!convo.busy && now - convo.lastActivity > IDLE_DISPOSE_MS) {
         this.closedActivity.set(key, convo.lastActivity);
         if (this.closedActivity.size > 500) this.closedActivity.delete(this.closedActivity.keys().next().value!);
-        void this.closeSession(convo.session);
+        void this.closeConversation(convo);
         this.conversations.delete(key);
         closed++;
         this.log.info("conversation closed (idle)", { key });
@@ -1138,38 +1573,32 @@ export class Brain extends EventEmitter {
     return closed;
   }
 
-  /** Wait for running turns (bounded), then dispose everything. */
-  /**
-   * Dispose a session the way Pi's own runtime does: extensions get session_shutdown first, so MCP servers and
-   * other extension resources are closed instead of outliving the conversation.
-   */
-  private async closeSession(session: AgentSession): Promise<void> {
-    try {
-      const runner = (session as any).extensionRunner;
-      // Bounded: a stuck MCP server must not hang /new or shutdown.
-      if (runner?.hasHandlers?.("session_shutdown")) {
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([runner.emit({ type: "session_shutdown", reason: "quit" }), new Promise((_, no) => { timer = setTimeout(() => no(new Error("extensions took over 5 s to shut down")), 5_000); })]);
-        } finally {
-          clearTimeout(timer);
-        }
+  private async closeConversation(convo: Conversation): Promise<void> {
+    if (convo.extensions.has("session_shutdown")) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          convo.extensions.emitAll("session_shutdown", { type: "session_shutdown", reason: "quit" }),
+          new Promise((_, no) => { timer = setTimeout(() => no(new Error("extensions took over 5 s to shut down")), 5_000); timer.unref?.(); }),
+        ]);
+      } catch (e) {
+        this.log.warn("extension shutdown failed", { error: (e as Error).message });
+      } finally {
+        clearTimeout(timer);
       }
-    } catch (e) {
-      this.log.warn("extension shutdown failed", { error: (e as Error).message });
     }
-    session.dispose();
+    await convo.mcpHub?.close().catch(() => {});
+    await this.releaseConversationProviders(convo);
   }
 
   private storageSweeper?: ReturnType<typeof setInterval>;
+  private closing = false;
 
-  /** Sweep expired spill files, aged inbound media and aged rotated session transcripts (always keeping each folder's newest transcript). */
   sweepStorage(now = Date.now(), sessionMaxAgeMs = 30 * 24 * 60 * 60 * 1000): { spillRemoved: number; sessionsRemoved: number; mediaRemoved: number } {
     const spill = sweepSpillDir(join(this.cfg.home, "spill"), { now });
     const activeFiles = new Set<string>();
     for (const convo of this.conversations.values()) {
-      const f = (convo.session as any).sessionFile;
-      if (typeof f === "string" && f) activeFiles.add(f);
+      if (convo.session.sessionFile) activeFiles.add(convo.session.sessionFile);
     }
     const sessionsRemoved = sweepSessionsDir(join(this.cfg.home, "sessions"), { activeFiles, now, sessionMaxAgeMs });
     const mediaRemoved = sweepMediaDir(join(this.cfg.home, "media"), { now });
@@ -1182,8 +1611,7 @@ export class Brain extends EventEmitter {
   async shutdown(timeoutMs = 5_000): Promise<void> {
     if (this.sweeper) clearInterval(this.sweeper);
     if (this.storageSweeper) clearInterval(this.storageSweeper);
-    closeSpares(); // turns finishing below must not pre-start processes nobody will use
-    await closeAgySessions();
+    this.closing = true; // turns finishing below must not start workers nobody will use
     const running = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);
     if (running.length) {
       this.log.info("waiting for running turns before exit", { count: running.length });
@@ -1197,29 +1625,17 @@ export class Brain extends EventEmitter {
         clearTimeout(timer);
       }
     }
-    // All at once: each close is bounded at 5 s, so shutdown stays inside UltraTerm's grace period.
     await Promise.allSettled([...this.conversations.values()].map(async (convo) => {
-      if (convo.busy) {
-        let abortTimer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            convo.session.abort().catch(() => {}),
-            new Promise<void>((r) => { abortTimer = setTimeout(r, 3_000); abortTimer.unref(); }),
-          ]);
-        } finally {
-          clearTimeout(abortTimer);
-        }
-      }
-      await this.closeSession(convo.session);
+      if (convo.busy) await this.settle(convo);
+      await this.closeConversation(convo);
     }));
     this.conversations.clear();
+    this.providerPool.clear();
+    // Last: these end the model processes of every turn, so a turn still finishing above keeps its own until now.
+    await Promise.allSettled([closeSpares(), closeAgySessions()]);
     if (!this.opts.shared) rmSync(this.stateDir, { recursive: true, force: true });
   }
 
-  /**
-   * Logs and emits one fallback. A pay-per-use (metered) fallback is logged once per bench window of the model it
-   * replaces, so the operator sees the paid use without a line per turn; the `fallback` event carries `metered` each time.
-   */
   private noteFallback(from: string, to: string, reason: string, until: number, message: string): void {
     const metered = this.cfg.meteredFallbackModels.includes(to);
     const data = { from, to, until: new Date(until).toISOString(), reason };
@@ -1231,24 +1647,18 @@ export class Brain extends EventEmitter {
     this.emit("fallback", { from, to, reason, until, metered });
   }
 
-  /**
-   * One-off run in a throwaway in-memory session (individuation, titles). No tools unless given. It follows the same
-   * fallback chain as a turn: a refusal before any output (usage limit, quota, credits, 5xx) benches the model and
-   * the run repeats on the next link. Like a turn on an explicitly chosen model, a call whose model is not a link of
-   * the chain has no fallback and fails with the provider's own words.
-   */
+  /** One-off run in a throwaway in-memory GaussAgent (individuation, titles). Follows the fallback chain. */
   async oneShot(prompt: string, opts: { model?: string; system?: string; tools?: string[] } = {}): Promise<string> {
     let ref = opts.model ?? this.cfg.sideModel ?? this.effectivePrimary();
-    this.model(ref); // fail fast, naming the model, when it is unknown
+    this.model(ref);
     const chain = [this.effectivePrimary(), ...this.fallbackRefs];
-    // A link already benched (or without a login) is skipped up front, as the router does for a turn.
     if (this.routerReady && chain.includes(ref) && ((this.routerState.get(ref) ?? 0) > Date.now() || !this.usableModel(ref))) {
       ref = this.nextFallback(ref) ?? ref;
     }
     for (let attempt = 0; ; attempt++) {
       const run = await this.oneShotOn(ref, prompt, opts);
       if (run.ok) return run.text;
-      const failed = { stopReason: "error" as const, errorMessage: nameLocalCause(run.error, chain.includes(ref) ? (this.model(ref) as { baseUrl?: string }).baseUrl : undefined) };
+      const failed = { stopReason: "error" as const, errorMessage: run.error };
       if (!this.routerReady || !chain.includes(ref) || !isExhaustion(failed)) throw new Error(run.error);
       const until = Date.now() + cooldownMs(failed.errorMessage);
       this.routerState.set(ref, until);
@@ -1260,83 +1670,169 @@ export class Brain extends EventEmitter {
     }
   }
 
-  /** One attempt of oneShot on one named model. `wrote` is true when it produced text or ran a tool before failing. */
   private async oneShotOn(ref: string, prompt: string, opts: { system?: string; tools?: string[] }): Promise<{ ok: true; text: string } | { ok: false; error: string; wrote: boolean }> {
-    const model = this.model(ref);
-    const loader = new DefaultResourceLoader({
+    const spec = this.model(ref);
+    const provider = this.runtime.createGaussProviderFor(spec);
+    let wrote = false;
+    let retries = 0;
+    const tools = (opts.tools ?? []).length
+      ? this.fileTools().filter((t) => opts.tools!.includes(t.name))
+      : [];
+    const agent = new GaussAgent({
+      provider,
+      model: spec.id,
+      effort: spec.reasoning === false ? "off" : "medium",
       cwd: this.cfg.workspace,
-      agentDir: this.piDir,
-      noExtensions: true,
-      noSkills: true,
-      noContextFiles: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      systemPrompt: withGuidance(opts.system ?? "You are a careful, honest analyst. Follow the requested output format exactly.", model, this.cfg.modelGuidance),
-      appendSystemPrompt: [],
-    });
-    await loader.reload();
-    const { session } = await createAgentSession({
-      cwd: this.cfg.workspace,
-      agentDir: this.piDir,
-      modelRuntime: this.runtime,
-      model,
-      thinkingLevel: "medium",
-      resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(this.cfg.workspace),
-      settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false, retry: { enabled: true, maxRetries: 2 } } as any),
-      tools: opts.tools ?? [],
+      persistSession: false,
+      onProviderError: async (err: Error) => {
+        const named = this.namedFailure(err, spec);
+        const hasOther = this.routerReady && [this.effectivePrimary(), ...this.fallbackRefs].includes(ref) && isExhaustion({ stopReason: "error", errorMessage: named });
+        if (wrote || hasOther || retries >= MAX_RETRIES || !isTransientFailure(named)) return null;
+        await pause(this.retryBaseMs * 2 ** retries++);
+        return { retry: true };
+      },
+      workspaceHeader: false,
+      workspaceSnapshot: false,
+      meter: false,
+      systemPrompt: withGuidance(opts.system ?? "You are a careful, honest analyst. Follow the requested output format exactly.", spec, this.cfg.modelGuidance),
+      tools: tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+        execute: (id: string, params: any, signal?: AbortSignal) => {
+          const checked = checkToolArgs(t.parameters, params);
+          if (checked.error) throw new Error(`Not run: invalid arguments for ${t.name}: ${checked.error}.`);
+          return t.execute(id, checked.args, signal);
+        },
+      })),
+      maxOutputTokens: spec.maxTokens || 16_384,
+      onEvent: (ev: any) => {
+        if (ev.type === "delta" && ev.kind === "text" && ev.text?.trim()) wrote = true;
+        if (ev.type === "tool_start") wrote = true;
+      },
     });
     try {
-      await session.prompt(prompt, { expandPromptTemplates: false } as any);
-      const messages = session.messages as any[];
-      const last = [...messages].reverse().find((m: any) => m.role === "assistant");
-      if (last?.stopReason === "error") {
-        const wrote = hasAssistantOutput(last) || messages.some((m) => m.role === "toolResult");
-        return { ok: false, error: last.errorMessage ?? "model error", wrote };
-      }
-      return { ok: true, text: last ? assistantText(last) : "" };
+      const res = await agent.runTurn(prompt);
+      return { ok: true, text: stripReasoningTags(res.text || "").trim() };
+    } catch (e) {
+      return { ok: false, error: this.namedFailure(e, spec), wrote };
     } finally {
-      await this.closeSession(session);
+      await agent.close().catch(() => {});
     }
   }
 }
 
-/** Filesystem-safe directory for a conversation key (e.g. "telegram:dm:123"). */
+/** Resolves after `ms`, or at once when the turn is stopped. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** The messages of a `transcript.json`, as the entries individuation reads. */
+export function transcriptEntries(file: string): any[] {
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    const items = Array.isArray(raw) ? raw : Array.isArray(raw?.messages) ? raw.messages : [];
+    return items.map((m: any) => ({ type: "message", message: canonicalMessageToTranscriptView(m) }));
+  } catch {
+    return [];
+  }
+}
+
+const LEGACY_MESSAGES = 60;
+const LEGACY_CHARS = 60_000;
+
 /**
- * Did a tool run after this user message in the conversation's latest transcript? false when none did, or the
- * message never reached the transcript (the turn can be rerun without repeating any action).
+ * The end of a conversation kept by a release before 0.28 (its newest .jsonl), as plain words: what was said, with the
+ * compaction summary that stood for what came earlier. Tool calls are left out; their ids mean nothing to this engine.
+ */
+export function importLegacySession(dir: string): any[] {
+  let newest: { file: string; mtimeMs: number } | undefined;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name === "transcript.json") return []; // already on this engine
+      if (!name.endsWith(".jsonl")) continue;
+      const st = lstatSync(join(dir, name));
+      if (st.isFile() && (!newest || st.mtimeMs > newest.mtimeMs)) newest = { file: join(dir, name), mtimeMs: st.mtimeMs };
+    }
+  } catch { return []; }
+  if (!newest) return [];
+  let entries: any[];
+  try {
+    entries = readFileSync(newest.file, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return undefined; } }).filter(Boolean);
+  } catch { return []; }
+  const compacted = entries.findLastIndex((e) => e.type === "compaction" && typeof e.summary === "string");
+  const kept = compacted < 0 ? -1 : entries.findIndex((e) => e.id !== undefined && e.id === entries[compacted].firstKeptEntryId);
+  const from = compacted < 0 ? 0 : kept >= 0 && kept < compacted ? kept : compacted;
+  const out: any[] = [];
+  let chars = 0;
+  for (const e of entries.slice(from).reverse()) {
+    const m = e.type === "message" ? e.message : undefined;
+    if ((m?.role !== "user" && m?.role !== "assistant") || m.stopReason === "error" || m.stopReason === "aborted") continue;
+    const text = (typeof m.content === "string" ? m.content : m.role === "assistant" ? assistantText(m) : (m.content ?? []).filter((c: any) => c?.type === "text").map((c: any) => c.text).join("\n")).trim();
+    if (!text) continue;
+    chars += text.length;
+    if (out.length >= LEGACY_MESSAGES || (out.length && chars > LEGACY_CHARS)) break;
+    out.push({ role: m.role, content: [{ type: "text", text }], timestamp: typeof m.timestamp === "number" ? m.timestamp : Date.parse(e.timestamp ?? "") || 0 });
+  }
+  out.reverse();
+  while (out.length && out[0].role !== "user") out.shift();
+  if (out.length && compacted >= 0) {
+    out.unshift({ role: "user", content: [{ type: "text", text: `[Summary of the earlier conversation]\n${String(entries[compacted].summary).slice(0, LEGACY_CHARS)}` }], timestamp: out[0].timestamp });
+  }
+  return out;
+}
+
+/**
+ * Did a tool run after this user message in the conversation's latest transcript?
+ * Supports both Gauss `transcript.json` and legacy `.jsonl` files.
  */
 export function toolsRanAfter(home: string, key: string, text: string): boolean {
   const dir = sessionDir(home, key);
   if (!existsSync(dir)) return false;
-  const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
-  if (!files.length) return false;
   const needle = text.slice(0, 200);
-  const messages = readFileSync(join(dir, files[files.length - 1]), "utf8").split("\n").filter(Boolean)
-    .map((line) => { try { return JSON.parse(line).message; } catch { return undefined; } }).filter(Boolean) as any[];
-  const contentText = (m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((c: any) => c.text ?? "").join("\n");
+  const contentText = (m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((c: any) => c?.text ?? "").join("\n");
+
+  let messages: any[] = [];
+  const jsonFile = join(dir, "transcript.json");
+  if (existsSync(jsonFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(jsonFile, "utf8"));
+      messages = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.messages) ? parsed.messages : [];
+    } catch { messages = []; }
+  } else {
+    const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+    if (!files.length) return false;
+    messages = readFileSync(join(dir, files[files.length - 1]), "utf8").split("\n").filter(Boolean)
+      .map((line) => { try { return JSON.parse(line).message; } catch { return undefined; } }).filter(Boolean) as any[];
+  }
   let at = -1;
-  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user" && contentText(messages[i]).includes(needle)) { at = i; break; }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user" && contentText(messages[i]).includes(needle)) { at = i; break; }
+  }
   if (at < 0) return false;
-  return messages.slice(at + 1).some((m) => m.role === "toolResult" || (m.role === "assistant" && (m.content ?? []).some?.((c: any) => c.type === "toolCall")));
+  return messages.slice(at + 1).some((m) =>
+    m.role === "tool" || m.role === "toolResult"
+    || (m.role === "assistant" && (m.content ?? []).some?.((c: any) => c?.type === "tool_use" || c?.type === "toolCall")),
+  );
 }
 
 export function sessionDir(home: string, key: string): string {
   return join(home, "sessions", key.replace(/[^A-Za-z0-9_.-]+/g, "_"));
 }
 
-/**
- * Timestamp (epoch ms) of the last user or assistant message in a conversation's newest `.jsonl` transcript,
- * read from a bounded tail window (falling back to file mtime only when no message timestamp is present).
- * Non-message writes (session close, compaction metadata, title entries) therefore never reset the idle clock.
- */
+/** Timestamp (epoch ms) of the last user or assistant message in a conversation's newest transcript. */
 export function latestSessionActivityAt(home: string, key: string): number | undefined {
   const dir = sessionDir(home, key);
   if (!existsSync(dir)) return undefined;
   let newest: { file: string; mtimeMs: number } | undefined;
   try {
     for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".jsonl")) continue;
+      if (name !== "transcript.json" && !name.endsWith(".jsonl")) continue;
       const file = join(dir, name);
       try {
         const st = lstatSync(file);
@@ -1348,6 +1844,17 @@ export function latestSessionActivityAt(home: string, key: string): number | und
     return undefined;
   }
   if (!newest) return undefined;
+  if (newest.file.endsWith(".json")) {
+    const meta = join(dir, "meta.json");
+    if (existsSync(meta)) {
+      try {
+        const parsed = JSON.parse(readFileSync(meta, "utf8"));
+        const ts = Date.parse(parsed?.updatedAt ?? "");
+        if (ts > 0) return ts;
+      } catch {}
+    }
+    return newest.mtimeMs;
+  }
   let fd: number | undefined;
   try {
     fd = openSync(newest.file, "r");
@@ -1394,25 +1901,19 @@ export function listSessionFiles(home: string): { key: string; dir: string; file
       if (existsSync(keyFile)) key = readFileSync(keyFile, "utf8").trim();
       files = readdirSync(full);
     } catch {
-      continue; // a dangling link or a directory removed while listing
+      continue;
     }
     for (const f of files) {
-      if (!f.endsWith(".jsonl")) continue;
+      if (!SESSION_FILE.test(f)) continue;
       try {
         out.push({ key, dir, file: join(full, f), mtime: statSync(join(full, f)).mtimeMs });
-      } catch {
-        // a file removed while listing
-      }
+      } catch {}
     }
   }
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-/**
- * Remove rotated session transcripts older than `sessionMaxAgeMs` (or `scheduleMaxAgeMs` for `schedule:*` folders).
- * Always keeps the newest `.jsonl` in each directory so an idle conversation never loses its only transcript,
- * and skips active open session files and symlinks.
- */
+/** Remove rotated session transcripts older than `sessionMaxAgeMs` (always keeping the newest file per dir). */
 export function sweepSessionsDir(
   sessionsRoot: string,
   opts?: { activeFiles?: ReadonlySet<string>; now?: number; sessionMaxAgeMs?: number; scheduleMaxAgeMs?: number },
@@ -1436,13 +1937,11 @@ export function sweepSessionsDir(
       const dst = lstatSync(sub);
       if (dst.isSymbolicLink() || !dst.isDirectory()) continue;
       let key = "";
-      try {
-        key = readFileSync(join(sub, "key"), "utf8").trim();
-      } catch {}
+      try { key = readFileSync(join(sub, "key"), "utf8").trim(); } catch {}
       const cutoff = key.startsWith("schedule:") ? scheduleAge : minAge;
       const files: { path: string; mtimeMs: number }[] = [];
       for (const name of readdirSync(sub)) {
-        if (!name.endsWith(".jsonl")) continue;
+        if (!SESSION_FILE.test(name)) continue;
         const full = join(sub, name);
         try {
           const st = lstatSync(full);
@@ -1466,14 +1965,8 @@ export function sweepSessionsDir(
   return removed;
 }
 
-/** Inbound attachment filenames saved by Telegram (`<chat>-<msg>-<hex>...`) and Slack/Discord (`<ms>-<hex>-...`). */
 const INBOUND_MEDIA_NAME = /^(?:-?\d+-\d+-[0-9a-f]{8}|\d{13}-[0-9a-f]{8}-)/;
 
-/**
- * Remove inbound media attachments in `CARL_HOME/media` older than `maxAgeMs` (default 30 days).
- * Only touches top-level regular files matching Carl's inbound attachment naming patterns, leaving
- * symlinks and agent-created files/subdirectories untouched.
- */
 export function sweepMediaDir(
   mediaRoot: string,
   opts?: { now?: number; maxAgeMs?: number },
@@ -1531,7 +2024,6 @@ export function summarizeArgs(args: unknown): string {
   return s.replace(/\s+/g, " ").slice(0, 120);
 }
 
-/** The UltraCompress engine, found the same way its adapter looks: env, UltraTerm, ~/.local, ~/.cargo, PATH. */
 export function findUltraCompress(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const home = homedir();
   const candidates = [env.ULTRACOMPRESS_BIN, join(home, ".ultraterm", "bin", "ultracompress"), join(home, ".local", "bin", "ultracompress"), join(home, ".cargo", "bin", "ultracompress"),

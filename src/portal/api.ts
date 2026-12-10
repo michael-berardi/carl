@@ -72,10 +72,33 @@ function parseTranscriptLines(raw: string): Line[] {
   return out;
 }
 
-/** Read the last `limit` display lines of a Pi session file without loading multi-megabyte transcripts into memory. */
+/** Read the last `limit` display lines of a Gauss `transcript.json` or legacy `.jsonl` session file. */
 export function transcript(file: string, limit: number): Line[] {
   const cap = Number.isFinite(limit) ? Math.min(Math.floor(limit), 1_000) : 0;
   if (cap <= 0) return [];
+  if (file.endsWith(".json")) {
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as any;
+      const items = Array.isArray(raw) ? raw : Array.isArray(raw?.messages) ? raw.messages : [];
+      const out: Line[] = [];
+      for (const m of items) {
+        if (!m || typeof m !== "object") continue;
+        const at = Number(m.timestamp) || 0;
+        if (m.role === "user") {
+          const text = typeof m.content === "string" ? m.content : (m.content ?? []).filter((c: any) => c?.type === "text").map((c: any) => c.text).join("\n");
+          if (text) out.push({ role: "user", text, at });
+        } else if (m.role === "assistant") {
+          for (const c of m.content ?? []) if (c?.type === "tool_use" || c?.type === "toolCall") out.push({ role: "tool", tool: c.name, text: summarizeArgs(c.input ?? c.arguments), at });
+          const text = assistantText(m);
+          if (text || m.errorMessage) out.push({ role: "assistant", text: text || `(${m.stopReason}: ${m.errorMessage})`, at, model: m.provider && m.model ? `${m.provider}/${m.model}` : m.model });
+        } else if ((m.role === "tool" || m.role === "toolResult") && (m.is_error || m.isError)) {
+          const t = typeof m.content === "string" ? m.content : toolResultText(m);
+          out.push({ role: "tool", tool: m.name ?? m.toolName ?? "tool", text: `error: ${t.slice(0, 300)}`, at });
+        }
+      }
+      return out.slice(-cap);
+    } catch { return []; }
+  }
   let fd: number;
   try { fd = openSync(file, "r"); } catch { return []; }
   try {
@@ -106,7 +129,7 @@ function latestFile(home: string, key: string): string | undefined {
   let newest: { file: string; mtime: number } | undefined;
   try {
     for (const f of readdirSync(dir)) {
-      if (!f.endsWith(".jsonl")) continue;
+      if (f !== "transcript.json" && !f.endsWith(".jsonl")) continue;
       const file = join(dir, f);
       try {
         const mtime = statSync(file).mtimeMs;

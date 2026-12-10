@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { constants as fsc, existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { detectSupportedImageMimeTypeFromFile, type ExtensionAPI, type InlineExtension } from "@earendil-works/pi-coding-agent";
+import { detectSupportedImageMimeTypeFromFile, type ExtensionAPI, type InlineExtension } from "./tool-types.ts";
 
 export type Verdict = { level: "ok" } | { level: "dangerous" | "hardline"; reason: string };
 
@@ -299,7 +299,7 @@ export function readVerdict(path: string, rules: GuardRules = {}): Verdict {
 
 export type Approver = (command: string, reason: string) => Promise<"approved" | "denied" | "timeout" | "unattended">;
 
-/** A Pi extension that gates bash, write, edit and read for one conversation. */
+/** The extension that gates bash, write, edit and read for one conversation. */
 export function shellGuard(approve: Approver, onBlock: (command: string, why: string) => void, rules: GuardRules = {}): InlineExtension {
   const followUpRe = rules.followUpFlag ? new RegExp(rules.followUpFlag) : undefined;
   return {
@@ -313,7 +313,8 @@ export function shellGuard(approve: Approver, onBlock: (command: string, why: st
           subject = String(event.input?.command ?? "");
           verdict = classifyCommand(subject, rules);
         } else if (event.toolName === "write" || event.toolName === "edit") {
-          const content = String(event.input?.content ?? event.input?.newText ?? event.input?.new_string ?? JSON.stringify(event.input?.edits ?? ""));
+          const content = event.toolName === "write" ? String(event.input?.content ?? "")
+            : `replace:\n${String(event.input?.oldText ?? "")}\nwith:\n${String(event.input?.newText ?? "")}`;
           // Never shortened: the operator approves exactly what is written (a card too long for the channel is refused).
           // The card names where the write really lands when any step of the path is a link (macOS's own
           // /var, /tmp and /etc links aside).
@@ -370,7 +371,7 @@ export const DEFAULT_TRUSTED_READONLY: [string, string][] = [
 ];
 const DEFAULT_TRUSTED_READONLY_RE = DEFAULT_TRUSTED_READONLY.map(([src]) => new RegExp(src));
 
-/** Pi names MCP tools mcp__<server>__<tool> with everything but [A-Za-z0-9_] turned into "_". */
+/** Carl names MCP tools mcp__<server>__<tool> with everything but [A-Za-z0-9_] turned into "_". */
 const mcpPrefix = (server: string) => `mcp__${server.replace(/[^A-Za-z0-9_]/g, "_")}__`;
 
 const squash = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
@@ -411,7 +412,7 @@ export function mcpVerdict(toolName: string, rules: GuardRules, input?: Record<s
     if (operatorWordsMatch(input?.evidence, rules.operatorText?.())) return { level: "ok" };
     return { level: "dangerous", reason: `${server} ${tool} runs on your own words only, quoted from your message in this chat` };
   }
-  // Unknown names (including Pi's hashed ones) ask: the list says what is safe, not what is dangerous.
+  // Unknown names (including shortened, hashed ones) ask: the list says what is safe, not what is dangerous.
   return { level: "dangerous", reason: `${server} ${tool} acts outside the sandbox with your permissions` };
 }
 
@@ -450,7 +451,7 @@ function sandboxed(profile: string, argv: string[], input?: string): Promise<Buf
 const ACCESS = 'test -e "$1" || exit 3; test -r "$1" || exit 4; [ -z "$2" ] || test -w "$1" || exit 4';
 
 /**
- * File operations for Pi's write and edit tools. The guard's verdict is repeated at the moment of the operation
+ * File operations for the write and edit tools. The guard's verdict is repeated at the moment of the operation
  * (after any approval), and where Seatbelt exists the operation itself runs inside the shell sandbox, so swapping a
  * file or folder for a symlink in between gains nothing. Without Seatbelt the last path step is never followed.
  */
@@ -484,7 +485,7 @@ export function guardedFileOps(rules: GuardRules & { sandboxProfile?: string }) 
   };
 }
 
-/** File operations for Pi's read tool: the secret check repeated at the moment of reading, the read itself sandboxed. */
+/** File operations for the read tool: the secret check repeated at the moment of reading, the read itself sandboxed. */
 export function guardedReadOps(rules: GuardRules & { sandboxProfile?: string }) {
   const check = (abs: string) => {
     const v = readVerdict(abs, rules);

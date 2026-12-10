@@ -309,9 +309,9 @@ export class UltraTermCompat implements GatewayPlugin {
 
     // Model picker.
     api.route("GET", /^\/api\/model\/options$/, (_q, res) => {
-      const available = new Set(gw.brain.listModels());
+      const usable = (ref: string) => { try { return gw.brain.usableModel(ref); } catch { return false; } };
       const current = toPicker(this.currentModel());
-      const providers = PICKER_MAP.map(([slug, model, ref]) => ({ slug, models: [model], authenticated: available.has(ref) }));
+      const providers = PICKER_MAP.map(([slug, model, ref]) => ({ slug, models: [model], authenticated: usable(ref) }));
       json(res, 200, { provider: current?.[0] ?? this.currentModel().split("/")[0], model: current?.[1] ?? this.currentModel().split("/").slice(1).join("/"), providers });
     });
     api.route("GET", /^\/api\/sessions\/[^/]+\/model-selection$/, (_q, res, url) => {
@@ -363,7 +363,7 @@ export class UltraTermCompat implements GatewayPlugin {
     // Tools and skills panes.
     api.route("GET", /^\/v1\/toolsets$/, (_q, res) =>
       json(res, 200, { object: "list", platform: "carl", data: [
-        { name: "pi", label: "Pi built-ins", description: "Pi's own tools", enabled: true, configured: true, tools: gw.cfg.tools },
+        { name: "gauss", label: "Gauss built-ins", description: "Gauss-powered file and shell tools", enabled: true, configured: true, tools: gw.cfg.tools },
         { name: "carl", label: "Carl", description: "Psyche, messaging and schedules", enabled: true, configured: true, tools: ["decision_log", "shadow_note", "send_message", "schedule"] },
         { name: "mcp", label: "MCP via codemode", description: "MCP servers reached through codemode scripts", enabled: gw.cfg.mcp, configured: existsSync(join(gw.cfg.home, "mcp.json")), tools: mcpServers(gw.cfg.home) },
       ] }));

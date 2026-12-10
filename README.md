@@ -30,10 +30,10 @@ It is small on purpose. On the same model and the same job-status question, Carl
 <tr><td><b>Lives in your chats</b></td><td>Telegram, Slack and Discord from one process, one conversation per chat or thread. Voice notes, photos, files and PDFs. A message sent mid-turn joins that turn. In team groups it answers only when addressed.</td></tr>
 <tr><td><b>Asks before risky actions</b></td><td>Deletes, <code>git push</code>, deploys and billing changes show you the exact command with <b>Run once</b> and <b>Deny</b>. <code>sudo</code> and force-pushes to <code>main</code> never run. Unattended runs refuse instead of asking.</td></tr>
 <tr><td><b>Kernel sandbox on macOS</b></td><td>Shell, MCP servers and file tools run under one Seatbelt profile. The agent can write only its own folders and cannot read Carl's secrets or your SSH, AWS, GPG and Keychain stores.</td></tr>
-<tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, about 40 other providers, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
+<tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, two runtime dependencies (the Pi SDK and TypeBox). The web app uses no framework.</td></tr>
+<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, powered by <a href="https://github.com/michael-berardi/gauss">Gauss</a> (one zero-dependency engine — 0.29 MB installed, down from 118 MB and 117 packages). The web app uses no framework.</td></tr>
 </table>
 
 ## Install
@@ -80,9 +80,24 @@ carl help            every command
 
 ## Why it is small
 
-Most bot frameworks send tens of thousands of tokens of instructions and tool schemas with every message. Carl's fixed part is about 2k tokens and stays the same from turn to turn, so the provider's prompt cache hits. MCP servers sit behind one `codemode` tool, so a 20 KB status dump never enters the context. Large tool output is cut to its head and tail, with the rest saved to a file the model can read.
+Most bot frameworks send tens of thousands of tokens of instructions and tool schemas with every message. Carl runs on [Gauss](https://github.com/michael-berardi/gauss) with zero third-party runtime dependencies: its fixed prompt stays small and cache-stable, large MCP toolsets defer behind `tool_search` and `mcp_call` (or `codemode`), multiple tool calls in one turn run in parallel, large tool output spills to a file with head and tail kept, and context compaction is deterministic (<5 ms, zero LLM calls).
 
-Measured against the Hermes gateway it replaced: the same four questions, the same model, through each bot's API, with the same answers (2026-10-15).
+Measured on the same 6-task gateway suite (paired and interleaved, same model and workspace, 2026-12-10), replacing the Pi SDK with Gauss delivered pure wins across footprint, startup, memory, tokens and speed:
+
+| Metric | Carl 0.27.4 (Pi SDK) | Carl 0.28.0 (Gauss) | Delta |
+|---|---:|---:|---:|
+| Installed dependencies | 117 packages · 118.1 MB | **1 package · 0.29 MB** | **−99.8%** |
+| Cold `carl prompt` | 6,634 ms | **206 ms** | **32× faster** |
+| Gateway boot | 642 ms | **309 ms** | **2.1× faster** |
+| Idle / active gateway RAM | 172.7 / 108.6 MB | **99.5 / 64.1 MB** | **−42%** |
+| Total wall time (6 tasks) | 65.3 s | **51.5 s** | **−21.2%** |
+| Total prompt tokens | 65,664 | **58,094** | **−11.5%** |
+| Uncached input tokens | 11,218 | **2,185** | **−80.5%** |
+| Prompt cache hit rate | 82.9% | **96.2%** | **+13.3 pp** |
+| Long-context + compaction | 25.3 s · 26.3k tok | **16.8 s · 21.7k tok** | **−33.7% time** |
+| Accuracy / safety pass rate | 6/6 | **6/6** | **100%** |
+
+Earlier comparison against the Hermes gateway Carl replaced (same four questions, same model, 2026-10-15):
 
 | Question | Hermes | Carl |
 |---|---|---|
@@ -90,8 +105,6 @@ Measured against the Hermes gateway it replaced: the same four questions, the sa
 | Rules lookup | 5.8 s · 58.8k | **3.6 s · 18.4k** |
 | Memory recall | 6.2 s · 58.8k | **3.1 s · 18.4k** |
 | Short reasoning | 4.4 s · 58.8k | **3.9 s · 18.4k** |
-
-Prompt tokens include cached tokens. About 97% of Carl's were served from the cache.
 
 ## Principles
 
@@ -140,7 +153,7 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 ## License
 
-MIT. `vendor/ultracompress` is the UltraCompress adapter for the Pi SDK (MIT); see `vendor/ultracompress/UPSTREAM.txt`.
+MIT. Powered by [Gauss](https://github.com/michael-berardi/gauss) (MIT).
 
 ---
 

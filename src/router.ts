@@ -6,7 +6,8 @@
 // it gave none. A provider's content-filter refusal (an HTTP 400 naming a content-inspection code) judges the input,
 // not the model: the next model answers that turn and the model is not benched. A local model server that is down or
 // refused by its manager (see isLocalUnavailable) is an outage of that model: benched for 2 minutes, the next model answers.
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ModelSpec } from "./tool-types.ts";
+type Model = ModelSpec;
 
 // Status-anchored 402/429 avoids matching bare numbers inside ordinary errors ("processed 429 rows").
 const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b(?:402|429)\b|\b(?:402\s+payment required|429\s+too many requests)\b|too many requests|throttl|resource_exhausted|rate.?limit|usage limit|session limit|weekly limit|limit reached|hit your limit|quota|insufficient_quota|insufficient credits|billing|credit balance|resets? (?:at|in)\b|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i;
@@ -54,6 +55,34 @@ export function isLocalUnavailable(message: string | undefined, baseUrl?: string
 export function nameLocalCause(message: string, baseUrl?: string): string {
   return baseUrl && LOOPBACK_URL.test(baseUrl) && BARE_CONNECTION_ERROR.test(message) && !LOCAL_DOWN.test(message)
     ? `${message.trim()} (local server at ${baseUrl} is not answering)` : message;
+}
+
+/**
+ * What a failed model call says. The engine reports a refusal as "OpenAI Chat API 503: ..." with the status on the error, and
+ * a dead connection as a bare "fetch failed" with its reason in `cause`. Both are spelled out ("... API HTTP 503", "fetch
+ * failed (getaddrinfo ENOTFOUND host)"), or failover, the scheduler's network retry and the login checks would not know them.
+ */
+export function providerErrorText(error: unknown): string {
+  const e = error as { message?: unknown; status?: unknown; cause?: any } | undefined;
+  let text = String(e?.message || error || "").trim() || "the model call failed without a message";
+  const status = Number(e?.status);
+  if (Number.isInteger(status) && status >= 400 && status < 600 && !new RegExp(`(?:http|status|code)\\s*[:=]?\\s*${status}\\b|\\(${status}\\)`, "i").test(text)) {
+    const bare = new RegExp(`\\b${status}\\b`);
+    text = bare.test(text) ? text.replace(bare, `HTTP ${status}`) : `HTTP ${status}: ${text}`;
+  }
+  const cause = Array.isArray(e?.cause?.errors) ? e.cause.errors[0] ?? e.cause : e?.cause;
+  const code = typeof cause?.code === "string" && /^[A-Z][A-Z0-9_]+$/.test(cause.code) ? cause.code : "";
+  if (!code || text.includes(code)) return text;
+  const why = String(cause.message ?? "");
+  return `${text} (${why.includes(code) ? why : `${code}${why ? `: ${why}` : ""}`})`;
+}
+
+const TRANSIENT = /(?:http|status|code)\s*[:=]?\s*(?:408|429|5\d\d)\b|overloaded|rate.?limit|too many requests|service unavailable|bad gateway|gateway time-?out|internal server error|network error|connection error|fetch failed|terminated|other side closed|socket hang up|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|UND_ERR_/i;
+const LASTING = /usage limit|session limit|weekly limit|limit reached|hit your limit|quota|billing|insufficient|credit balance|resets? (?:at|in)\b/i;
+
+/** True when the same call may well succeed in a few seconds (an outage, a dropped connection, a burst limit), unlike a used-up plan. */
+export function isTransientFailure(text: string): boolean {
+  return TRANSIENT.test(text) && !LASTING.test(text) && !PLAN_REFUSED.test(text) && !LOCAL_REFUSED.test(text) && !isContentFilter(text);
 }
 
 /** True when the message is an HTTP 400 that names a content-inspection, moderation or safety-filter code or type. */
@@ -129,15 +158,15 @@ export interface RouterEvents {
   onFallback(from: string, to: string, reason: string, untilMs: number, metered: boolean): void;
 }
 
-/** Route definition for ModelRuntime.registerVirtualModel. */
-export function createRouter(opts: { primary: string | (() => string); fallbacks: string[] | (() => string[]); resolve: (ref: string) => Model<Api>; events: RouterEvents;
+/** Route definition for CarlModelRegistry.registerVirtualModel. */
+export function createRouter(opts: { primary: string | (() => string); fallbacks: string[] | (() => string[]); resolve: (ref: string) => Model; events: RouterEvents;
   /** Whether a model is pay-per-use. Absent means none is. */
   metered?: (ref: string) => boolean;
   /** Whether a model can be called at all (its provider has a login). A model without one is skipped, never routed to:
    * 2026-10-29 the primary had no Codex login and every turn failed with "has no credentials" while Sonnet sat unused. */
   usable?: (ref: string) => boolean }) {
   const exhaustedUntil = new Map<string, number>();
-  const ref = (m: Model<Api>) => `${m.provider}/${m.id}`;
+  const ref = (m: Model) => `${m.provider}/${m.id}`;
   const usable = (r: string) => { try { return opts.usable ? opts.usable(r) : true; } catch { return true; } };
   const available = (r: string) => (exhaustedUntil.get(r) ?? 0) <= Date.now() && usable(r);
   const primaryOf = () => (typeof opts.primary === "function" ? opts.primary() : opts.primary);

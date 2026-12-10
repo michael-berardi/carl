@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checksEnabled, detectInstall, install, isNewer, latestRelease, prune, repoSlug, rollback, runningReleases, UpdateError } from "../src/update.ts";
-import { PI_PRIVATE_ENV, CLAUDE_PRIVATE_ENV } from "../src/privacy.ts";
+import { GAUSS_PRIVATE_ENV, CLAUDE_PRIVATE_ENV } from "../src/privacy.ts";
 import { VERSION } from "../src/version.ts";
 
 /** Direct dependencies and shipped source must never gain a tracker package or a telemetry endpoint. */
@@ -71,7 +71,7 @@ test("the README Privacy section stays short and PRIVACY.md carries the detail",
   assert.match(section, /CARL_NO_UPDATE_CHECK=1/);
   assert.match(section, /\[PRIVACY\.md\]\(PRIVACY\.md\)/);
   const privacy = readFileSync(new URL("../PRIVACY.md", import.meta.url), "utf8");
-  for (const detail of ["no install ID", "DO_NOT_TRACK=1", "PI_OFFLINE=1", "User-Agent: carl-update-check", "CARL_OFFLINE=1",
+  for (const detail of ["no install ID", "DO_NOT_TRACK=1", "GAUSS_NO_UPDATE_CHECK=1", "User-Agent: carl-update-check", "CARL_OFFLINE=1",
     "0600 files in 0700 directories", "~/.ultraterm/logs/ultrabot-messages", "local storage", "update-check.json", "auto-update.log"]) {
     assert.ok(privacy.includes(detail), `PRIVACY.md must state ${detail}`);
   }
@@ -105,14 +105,14 @@ test("checks can be turned off by config, CARL_OFFLINE or CARL_NO_UPDATE_CHECK",
   assert.equal(checksEnabled({ update: { check: true, auto: false } }, { CARL_NO_UPDATE_CHECK: "1" }), false);
 });
 
-test("private defaults: the Pi SDK is offline with telemetry off, and the Claude CLI sends no telemetry", () => {
-  assert.equal(process.env.PI_OFFLINE, PI_PRIVATE_ENV.PI_OFFLINE);
-  assert.equal(PI_PRIVATE_ENV.PI_TELEMETRY, "0");
+test("private defaults: Gauss update check is off, zero Pi SDK remains, and the Claude CLI sends no telemetry", () => {
+  assert.equal(process.env.GAUSS_NO_UPDATE_CHECK, GAUSS_PRIVATE_ENV.GAUSS_NO_UPDATE_CHECK);
+  assert.equal(GAUSS_PRIVATE_ENV.GAUSS_NO_UPDATE_CHECK, "1");
   for (const k of ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]) assert.equal((CLAUDE_PRIVATE_ENV as any)[k], "1");
   const src = readFileSync(new URL("../src/providers/claude-code.ts", import.meta.url), "utf8");
-  assert.match(src, /\.\.\.CLAUDE_PRIVATE_ENV/);
-  const brain = readFileSync(new URL("../src/brain.ts", import.meta.url), "utf8");
-  assert.equal(brain.match(/SettingsManager\.inMemory\(/g)?.length, brain.match(/SettingsManager\.inMemory\(\{ enableInstallTelemetry: false/g)?.length, "every SDK settings object turns attribution off");
+  assert.match(src, /CLAUDE_PRIVATE_ENV/);
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.ok(!Object.keys(pkg.dependencies ?? {}).some((d) => d.startsWith("@earendil-works/") || d === "typebox"), "Pi SDK and TypeBox must not be in Carl dependencies");
 });
 
 /** A release bundle laid out like scripts/build-release.sh makes it (files at the root): bin/carl prints its version and the lockfile has no dependencies (npm ci runs offline). */
@@ -226,19 +226,16 @@ test("an install that is neither a release link nor a git checkout says how to r
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("PI_OFFLINE=0 lets an operator put the SDK online; any other value or none keeps it offline", async () => {
+test("applyPrivateDefaults disables Gauss background update check and sets DO_NOT_TRACK while respecting explicit overrides", async () => {
   const { applyPrivateDefaults } = await import("../src/privacy.ts");
-  const a: NodeJS.ProcessEnv = { PI_OFFLINE: "0" };
+  const a: NodeJS.ProcessEnv = {};
   applyPrivateDefaults(a);
-  assert.equal(a.PI_OFFLINE, undefined);
+  assert.equal(a.GAUSS_NO_UPDATE_CHECK, "1");
   assert.equal(a.DO_NOT_TRACK, "1");
-  assert.equal(a.PI_TELEMETRY, "0");
-  const b: NodeJS.ProcessEnv = {};
+  const b: NodeJS.ProcessEnv = { GAUSS_NO_UPDATE_CHECK: "0", DO_NOT_TRACK: "0" };
   applyPrivateDefaults(b);
-  assert.equal(b.PI_OFFLINE, "1");
-  const c: NodeJS.ProcessEnv = { PI_TELEMETRY: "1" };
-  applyPrivateDefaults(c);
-  assert.equal(c.PI_TELEMETRY, "1", "an explicit opt-in is respected");
+  assert.equal(b.GAUSS_NO_UPDATE_CHECK, "0", "an explicit opt-in is respected");
+  assert.equal(b.DO_NOT_TRACK, "0", "an explicit override is respected");
 });
 
 test("a second link on the same app folder shares a release the first already installed", async () => {

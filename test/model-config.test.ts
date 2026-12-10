@@ -79,14 +79,14 @@ if (process.argv[2] === "--scenario") {
     assert.equal(result.ok, true, result.error);
     assert.equal(result.sessionModel, "carl/auto", "the resolvable fallback carries the sessions");
     assert.equal(result.selected.id, "model-y", "the session starts on the first resolvable model");
-    assert.match(result.logs, /primary model \\"router-a\/gone-model\\" is not in Pi's registry/);
+    assert.match(result.logs, /primary model \\"router-a\/gone-model\\" is not in Carl's registry/);
     assert.match(result.logs, /starting on the fallback \\"plan-b\/model-y\\"/);
   });
 
   test("no resolvable model at all still refuses to start, naming the primary and the skipped fallback", async () => {
     const result = await scenario({ model: "router-a/gone-model", fallbackModels: ["plan-b/also-gone"] }, MODELS);
     assert.equal(result.ok, false);
-    assert.match(result.error, /router-a\/gone-model.*is not in Pi's registry/);
+    assert.match(result.error, /router-a\/gone-model.*is not in Carl's model registry/);
     assert.match(result.logs, /fallback model unavailable; skipping it/);
     assert.match(result.logs, /plan-b\/also-gone/);
   });

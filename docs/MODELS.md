@@ -35,7 +35,7 @@ Carl uses exactly the `fallbackModels` you list, in order; without the key there
 ## Local models
 
 
-A model served by a local-model manager (Steak Pi's `steak-pi local`: a llama-server started on demand under a lease) works as `model` or as a fallback. Add it with `steak-pi local add` (a LoRA adapter added there works unchanged: Carl only sees the model id), then point Carl at the main Pi registry and load the manager's Pi extension, which takes a lease while a turn runs and lets go afterwards:
+A model served by a local-model manager (Steak Pi's `steak-pi local`: a llama-server started on demand under a lease) works as `model` or as a fallback. Add it with `steak-pi local add` (a LoRA adapter added there works unchanged: Carl only sees the model id), then point Carl at the manager's `models.json` and load its extension, which takes a lease while a turn runs and lets go afterwards:
 
 ```json
 {

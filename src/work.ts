@@ -4,8 +4,7 @@
 // work reports back: the chat comes from the conversation, the project from the group's config.
 // With `work.stopCommand` the agent also gets work_stop, which halts the group's queued or running work through the operator's
 // second fixed command; without it a request to stop is answered honestly (there is no tool), never by queueing more work.
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { defineTool, type ToolDefinition } from "./tool-types.ts";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -197,13 +196,17 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
       label: "Stop work",
       description:
         "Stop work that was queued for this group, at once: a job that is waiting or one a worker is carrying out now. Use it whenever someone here asks to stop, halt, cancel or pause that work. Never use work_queue for this: a job cannot stop another job. Name the `job` when they named one or when the group has more than one open job; set `all` only when they asked to stop everything. The answer says, per job, whether it is halted or exactly why it is not. Tell the group that answer plainly and at once, and never say work has stopped unless the answer says halted.",
-      parameters: Type.Object({
-        reason: Type.String({ description: "why, in the asker's words" }),
-        requested_by: Type.String({ description: "who asked for the work to stop" }),
-        job: Type.Optional(Type.String({ description: "the job id to stop, e.g. J-1234; omit to stop the group's one open job" })),
-        all: Type.Optional(Type.Boolean({ description: "stop every open job of this group" })),
-        chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group whose work to stop" })),
-      }),
+      parameters: {
+        type: "object",
+        properties: {
+          reason: { type: "string", description: "why, in the asker's words" },
+          requested_by: { type: "string", description: "who asked for the work to stop" },
+          job: { type: "string", description: "the job id to stop, e.g. J-1234; omit to stop the group's one open job" },
+          all: { type: "boolean", description: "stop every open job of this group" },
+          chat: { type: "number", description: "only from the operator's direct chat: the group whose work to stop" },
+        },
+        required: ["reason", "requested_by"],
+      },
       async execute(_id, p, _signal, _update, ctx) {
         const target = groupFor(ctx, p.chat, "stopped");
         authorize(target, "stop");
@@ -222,10 +225,13 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
       label: "Work record",
       description:
         "Look up the jobs Carl queued for this group: job id, when, and the message ids they came from. Use it before you tell anyone work is queued, held or stopped, and cite the job id and when you checked. It is Carl's record of queueing only: whether a job is running, held or finished is known only from work_stop's answer or the worker's own report, so say \"not confirmed\" otherwise.",
-      parameters: Type.Object({
-        chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group to look up" })),
-        limit: Type.Optional(Type.Number({ description: "most recent jobs to show (default 10)" })),
-      }),
+      parameters: {
+        type: "object",
+        properties: {
+          chat: { type: "number", description: "only from the operator's direct chat: the group to look up" },
+          limit: { type: "number", description: "most recent jobs to show (default 10)" },
+        },
+      },
       async execute(_id, p, _signal, _update, ctx) {
         const { chat } = groupFor(ctx, p.chat, "looked up");
         const jobs = ledger.jobs(chat).slice(-Math.max(1, Math.min(50, p.limit ?? 10)));
@@ -239,20 +245,24 @@ export function workTools(cfg: CarlConfig, ledger = new WorkLedger(cfg.home), no
       label: "Queue work",
       description:
         "Turn requests from this group into one queued work job that a worker carries out and reports back to this group. Use only when someone asks you to queue or start the work. A request to stop, cancel or halt work is never queued as a job. Files attached to the messages named in `message_ids` are passed along automatically, so include the id of every message that carried a file. Put the requests in `request` faithfully (who said what, with message ids); do not invent requirements. On success, cite the job id and briefly describe the work. If not queued, acknowledge the request neutrally: never disclose internal failure details, claim work started, or promise that someone will follow up.",
-      parameters: Type.Object({
-        title: Type.String({ description: "short job title, e.g. 'Example: feedback'" }),
-        request: Type.String({ description: "the requests to act on, faithful to what was said, grouped by site or topic" }),
-        message_ids: Type.Array(Type.Number(), { description: "the group message ids these requests come from (a group message shows its id as #<id> in its [from …] line)" }),
-        requested_by: Type.String({ description: "who asked for the work to be queued" }),
-        chat: Type.Optional(Type.Number({ description: "only from the operator's direct chat: the group to work for" })),
-      }),
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "short job title, e.g. 'Example: feedback'" },
+          request: { type: "string", description: "the requests to act on, faithful to what was said, grouped by site or topic" },
+          message_ids: { type: "array", items: { type: "number" }, description: "the group message ids these requests come from (a group message shows its id as #<id> in its [from …] line)" },
+          requested_by: { type: "string", description: "who asked for the work to be queued" },
+          chat: { type: "number", description: "only from the operator's direct chat: the group to work for" },
+        },
+        required: ["title", "request", "message_ids", "requested_by"],
+      },
       async execute(_id, p, _signal, _update, ctx) {
         const target = groupFor(ctx, p.chat, "queued");
         // Before the command runs: a refusal is the agent's tool error, never a queue failure reported to the operator.
         authorize(target, "queue");
         const { chat, project, inGroup } = target;
         if (!p.title.trim() || !p.request.trim()) throw new Error("title and request are required");
-        let ids = [...new Set(p.message_ids.filter((n) => Number.isSafeInteger(n) && n > 0))];
+        let ids: number[] = [...new Set((Array.isArray(p.message_ids) ? (p.message_ids as unknown[]) : []).filter((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0))];
         // The group header names the triggering message, but the model can still call work_queue with an empty list.
         // In a group turn, that turn's own triggering message stands in; never one a recorded job already cites, and
         // never from the operator's direct chat, whose messages are not group messages.

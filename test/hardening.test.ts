@@ -21,7 +21,6 @@ import { deliveryRow } from "../src/message-log.ts";
 import { mountPortal, readTailLines } from "../src/portal/api.ts";
 import { CardDesk, CardStore } from "../src/post/cards.ts";
 import { isProviderAccessFailure } from "../src/provider-failure.ts";
-import { Admission, normalizeSchema } from "../src/providers/claude-code.ts";
 import { Psyche } from "../src/psyche.ts";
 import { cooldownMs, isExhaustion } from "../src/router.ts";
 import { Scheduler } from "../src/scheduler.ts";
@@ -351,17 +350,6 @@ test("autoLog trims cleanly past 256 KB without throwing or losing the newest li
   const lines = readFileSync(logPath, "utf8").trim().split("\n");
   assert.doesNotThrow(() => lines.forEach((l) => JSON.parse(l)), "every trimmed line is valid JSON");
   assert.equal(JSON.parse(lines.at(-1)!).marker, "ok");
-});
-
-test("claude-code Admission.errorText and normalizeSchema handle edge inputs cleanly", () => {
-  const a = new Admission("http://127.0.0.1:9999");
-  a.errorBody = JSON.stringify({ message: "top-level error" });
-  assert.equal(a.errorText(), "top-level error");
-  a.errorBody = "plain text error";
-  assert.equal(a.errorText(), "plain text error");
-
-  const norm = normalizeSchema({ type: "object", properties: { a: { anyOf: [{ type: "string" }, { type: "null" }], extra: undefined } } });
-  assert.deepEqual(norm, { type: "object", properties: { a: { type: "string" } } });
 });
 
 test("orderClaudeAccounts keeps backup logins behind usable accounts, preserves 25% hysteresis, and normalizes trailing slashes", () => {

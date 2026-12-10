@@ -8,8 +8,7 @@
 // The operator (or a coordinator acting for them) writes the file; `carl ask-post <id>` posts the questions.
 // The agent can only record answers and finish an ask: finishing writes the answers file and runs the ask's
 // own onComplete argv (no shell), which the agent cannot change. Errors name their cause.
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { defineTool, type ToolDefinition } from "./tool-types.ts";
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -155,7 +154,7 @@ export function askTools(asks: Asks): ToolDefinition[] {
       name: "ask_open",
       label: "Open asks",
       description: "Questions Carl has put to people and is waiting on: each question and the answers recorded so far. Check it when someone in a group answers or asks what is pending.",
-      parameters: Type.Object({}),
+      parameters: { type: "object", properties: {} },
       async execute() {
         const open = asks.open();
         return ok(open.length ? open.map((a) => Asks.summary(a)).join("\n\n") : "No open asks.");
@@ -165,12 +164,16 @@ export function askTools(asks: Asks): ToolDefinition[] {
       name: "ask_answer",
       label: "Record answer",
       description: "Record one answer to an open ask, faithful to what the person said (keep figures exact; translate only if needed). One call per answered question. If an answer is unclear, ask a follow-up in the chat instead of guessing.",
-      parameters: Type.Object({
-        ask: Type.String({ description: "ask id from ask_open" }),
-        question: Type.Number({ description: "question number" }),
-        answer: Type.String(),
-        answered_by: Type.String({ description: "the sender named in the message" }),
-      }),
+      parameters: {
+        type: "object",
+        properties: {
+          ask: { type: "string", description: "ask id from ask_open" },
+          question: { type: "number", description: "question number" },
+          answer: { type: "string" },
+          answered_by: { type: "string", description: "the sender named in the message" },
+        },
+        required: ["ask", "question", "answer", "answered_by"],
+      },
       async execute(_id, p) {
         return ok(Asks.summary(asks.record(p.ask, p.question, p.answer, p.answered_by)));
       },
@@ -179,10 +182,14 @@ export function askTools(asks: Asks): ToolDefinition[] {
       name: "ask_finish",
       label: "Finish ask",
       description: "When every question of an ask has an answer, finish it: saves the answers and starts the work waiting on them. Refused while any question is unanswered. Tell the person the work is starting.",
-      parameters: Type.Object({
-        ask: Type.String(),
-        note: Type.Optional(Type.String({ description: "conditions or caveats the person added, for whoever does the work" })),
-      }),
+      parameters: {
+        type: "object",
+        properties: {
+          ask: { type: "string" },
+          note: { type: "string", description: "conditions or caveats the person added, for whoever does the work" },
+        },
+        required: ["ask"],
+      },
       async execute(_id, p) {
         return ok(await asks.finish(p.ask, p.note ?? ""));
       },

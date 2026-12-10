@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { ExtensionAPI, InlineExtension } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, InlineExtension } from "./tool-types.ts";
 import { safeSliceHead, safeSliceTail } from "./reply-text.ts";
 
 export const DEFAULT_SPILL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -230,7 +230,7 @@ export function pruneOrphanToolResults<T>(messages: readonly T[]): { messages: T
       kept.push(entry);
       continue;
     }
-    if (msg?.role === "toolResult" || msg?.role === "tool_result") {
+    if (msg?.role === "tool" || msg?.role === "toolResult" || msg?.role === "tool_result") {
       const raw = msg.toolCallId ?? msg.toolUseId ?? msg.tool_use_id;
       const id = typeof raw === "string" ? raw.trim() : "";
       const base = id ? baseToolCallId(id) : undefined;

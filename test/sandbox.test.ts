@@ -6,7 +6,7 @@ import { createServer as createNetServer } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition } from "../src/builtin-tools.ts";
 import { loadConfig } from "../src/config.ts";
 import { executableChain, installProfile, readSandboxed, sandboxAvailable, sandboxSpawnHook } from "../src/sandbox.ts";
 import { guardedFileOps, guardedReadOps } from "../src/guard.ts";
@@ -111,7 +111,7 @@ test("shell sandbox: control plane and secrets are out of reach, the workspace i
   process.env.HOMEBREW_GITHUB_API_TOKEN = "ghp_must_not_leak";
   process.env.HTTPS_PROXY = "http://proxy.test:3128";
   t.after(() => { for (const k of ["TELEGRAM_BOT_TOKEN", "STRIPE_TEST_KEY", "CARL_TEST_PASS", "HOMEBREW_GITHUB_API_TOKEN", "HTTPS_PROXY"]) delete process.env[k]; });
-  const bash = createBashToolDefinition(cfg.workspace, { spawnHook: sandboxSpawnHook(cfg, profile), exposeSessionEnvironment: false });
+  const bash = createBashToolDefinition(cfg.workspace, { spawnHook: sandboxSpawnHook(cfg, profile) });
   const run = async (command: string) => {
     const r: any = await bash.execute("t", { command } as any, undefined, undefined, {} as any).catch((e: Error) => ({ content: [{ type: "text", text: e.message }] }));
     return (r.content ?? []).map((c: any) => c.text).join("\n");
