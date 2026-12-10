@@ -32,8 +32,9 @@ function files(dir: string): string[] {
 }
 const shipped = [
   ...files(join(root, "src")), ...files(join(root, "bin")), ...files(join(root, "scripts")), join(root, "README.md"),
-  // The post primitive: its docs, changelog and tests ship neutral too (accounts and handles live only in an operator's carl.json).
-  join(root, "docs", "POSTING.md"), join(root, "CHANGELOG.md"), join(root, "test", "post.test.ts"), join(root, "test", "post-fake.ts"), join(root, "test", "feedback.test.ts"), join(root, "test", "group-work.test.ts"),
+  // The guides in docs/ (the README's detail lives there), the post primitive's changelog and tests ship neutral too
+  // (accounts and handles live only in an operator's carl.json).
+  ...files(join(root, "docs")), join(root, "CHANGELOG.md"), join(root, "test", "post.test.ts"), join(root, "test", "post-fake.ts"), join(root, "test", "feedback.test.ts"), join(root, "test", "group-work.test.ts"),
 ];
 
 // Concrete model ids that only an operator should choose. Adapter code for a provider (src/providers/claude-code.ts

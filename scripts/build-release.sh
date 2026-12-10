@@ -12,7 +12,7 @@ commit=$(git rev-parse HEAD)
 rm -rf "$OUT"; mkdir -p "$OUT"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/carl-build.XXXXXX"); trap 'rm -rf "$stage"' EXIT
 git archive --format=tar HEAD | tar -x -C "$stage"
-rm -rf "$stage/test" "$stage/.gitleaksignore"
+rm -rf "$stage/test" "$stage/.gitleaksignore" "$stage/docs/assets"
 printf '%s\n' "$commit" > "$stage/COMMIT"
 # Deterministic: sorted names, fixed owner and times.
 ( cd "$stage" && find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' > "$stage.list" )

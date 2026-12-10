@@ -195,7 +195,7 @@ and Carl cannot prevent it: the X account's own session, and the relay's own con
 not defend against a same-user process that attaches to the gateway process itself.
 
 `guard.readOnlyTools` (a list of `"server/tool"` names) and the tools whose MCP listing carried `readOnlyHint: true` run
-without asking on a trusted server; Carl names no server or tool of its own. See the README.
+without asking on a trusted server; Carl names no server or tool of its own. See [MODULES.md](MODULES.md#ultraterm).
 
 The agent's `post_draft` tool can draft, dry-run, **request** an approval card, and give an approved draft its **first**
 slot at least 15 minutes away. The operator gets a message in the home chat when it does; that message is sent straight to Telegram (not queued), and if it
