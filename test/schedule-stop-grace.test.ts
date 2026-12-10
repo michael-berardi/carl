@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scheduler } from "../src/scheduler.ts";
-import { shutdownHardTimeoutMs } from "../src/cli-main.ts";
+import { shutdownHardTimeoutMs } from "../src/shutdown.ts";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Waits until the script has installed its TERM trap (it writes `<marker>.ready` right after), so a loaded machine cannot race it. */
@@ -100,4 +100,28 @@ test("maxStopGraceMs tracks active stopGraceSeconds and shutdownHardTimeoutMs ex
   await s.stop("SIGTERM");
   await run;
   assert.equal(s.maxStopGraceMs(), 0);
+});
+
+test("a pending update restart holds new scheduled runs so the gateway can go idle; due slots stay due", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-drain-"));
+  let runs = 0;
+  const s = new Scheduler(home, quiet, {
+    prompt: async () => { runs++; return ""; }, builtin: {}, deliver: async () => {},
+    commandSandbox: () => ({ wrap: (a: string[]) => a, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home }, cwd: home }),
+  } as any);
+  const job = s.add({ name: "queue-check", when: "@daily", prompt: "check", deliver: "none" });
+  s.drain();
+  assert.equal(s.isDraining(), true);
+  const due = Date.now() - 1_000;
+  (s as any).find(job.id).nextRunAt = due;
+  await (s as any).tick();
+  await wait(50);
+  assert.equal(runs, 0, "nothing new started while the restart is pending");
+  assert.equal(s.runningCount(), 0);
+  assert.equal(s.get(job.id).nextRunAt, due, "the slot stays due and runs after the restart");
+  await s.runNow(job.id);
+  assert.equal(runs, 0, "an unforced run is held while draining");
+  await s.runNow(job.id, { force: true });
+  assert.equal(runs, 1, "the operator's forced run still goes through");
+  await s.stop("test");
 });

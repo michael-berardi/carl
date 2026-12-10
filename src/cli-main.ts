@@ -1,5 +1,6 @@
 // carl <command>: gateway | setup | update | init | status | doctor | ask | send | reflect | schedules
 import "./privacy.ts"; // first: private defaults before any SDK module loads
+import { shutdownHardTimeoutMs, UPDATE_RESTART_MAX_WAIT_MS } from "./shutdown.ts";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -91,10 +92,6 @@ async function main(argv: string[]): Promise<number> {
   return 64;
 }
 
-/** Hard exit ceiling on shutdown: 8 s by default (below a 10 s supervisor SIGKILL), or 5 s past the longest active job's stopGraceSeconds. */
-export function shutdownHardTimeoutMs(maxJobGraceMs: number): number {
-  return Math.max(8_000, Math.max(0, Number.isFinite(maxJobGraceMs) ? maxJobGraceMs : 0) + 5_000);
-}
 
 async function gateway(args: string[]): Promise<number> {
   const { values } = parseArgs({ args, options: GATEWAY_OPTIONS });
@@ -118,10 +115,20 @@ async function gateway(args: string[]): Promise<number> {
     if (exiting || restarting) return;
     restarting = true;
     gw.log.info("restart for an update requested; waiting until nothing is running");
+    // Without this, back-to-back schedules keep the gateway busy and the restart never happens.
+    gw.scheduler.drain();
+    // Chats and long jobs are not held, so the wait is bounded: past it the restart goes ahead the way a normal restart
+    // does (interrupted schedules resume at the next start).
+    const giveUpAt = Date.now() + UPDATE_RESTART_MAX_WAIT_MS;
     const wait = setInterval(async () => {
-      if (exiting || gw.brain.busyCount() || gw.scheduler.runningCount()) return;
+      if (exiting) return;
+      const busy = gw.brain.busyCount() || gw.scheduler.runningCount();
+      if (busy && Date.now() < giveUpAt) return;
+      if (busy) gw.log.warn("restart for an update: still busy after the wait limit; restarting now", { waitedMinutes: UPDATE_RESTART_MAX_WAIT_MS / 60_000, chats: gw.brain.busyCount(), schedules: gw.scheduler.runningCount() });
       clearInterval(wait);
       exiting = true;
+      // Same ceiling as a normal shutdown: a wedged turn or open stream cannot keep the old version running.
+      setTimeout(() => process.exit(75), shutdownHardTimeoutMs(gw.scheduler.maxStopGraceMs())).unref();
       await gw.stop("restart for an update").catch((e) => console.error(`carl: stop failed: ${(e as Error).message}`));
       const entry = process.env.CARL_ENTRY;
       try {

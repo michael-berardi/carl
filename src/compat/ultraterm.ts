@@ -337,6 +337,7 @@ export class UltraTermCompat implements GatewayPlugin {
     });
     api.route("POST", /^\/api\/jobs\/[A-Za-z0-9_-]{1,64}\/(pause|resume|run)$/, async (_q, res, url) => {
       const [, , , id, action] = url.pathname.split("/");
+      if (action === "run" && gw.scheduler.isDraining()) return json(res, 409, { ok: false, error: "Carl is restarting for an update; run the job again after the restart" });
       if (action === "run") void gw.scheduler.runNow(id).catch((e) => gw.log.error("job run failed", { id, error: (e as Error).message }));
       else gw.scheduler.setEnabled(id, action === "resume");
       json(res, 200, { ok: true, job: gw.scheduler.list().filter((j) => j.id === id).map(jobView)[0] ?? null });

@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.5 (2026-12-10)
+
+- **An installed update now actually restarts the gateway (`src/scheduler.ts`, `src/cli-main.ts`).** After `carl update` the gateway waited for "nothing running" before restarting, but the scheduler kept starting due schedules, so a busy gateway (back-to-back queue checks and feedback intake) stayed on the old version for hours. While an update restart is pending, due schedules are now held (their slots stay due and run right after the restart) and an operator's forced run still goes through. An agent's or UltraTerm's unforced run request during that window says it was not started (UltraTerm gets HTTP 409) instead of claiming it started. Chats are not held, so the wait is capped at 30 minutes; past that the gateway restarts the way a normal restart does and interrupted schedules resume at the next start.
+- **The stop-grace tests run again (`src/shutdown.ts`).** `test/schedule-stop-grace.test.ts` imported `cli-main.ts`, which runs the CLI on import, so the file printed help and exited without running its tests. The shutdown timing helper moved to its own module; all five tests in that file run now.
+
 ## 0.27.4 (2026-12-10)
 
 - **A Claude organization that refuses subscription OAuth now fails over instead of failing the run (`src/providers/claude-code.ts`, `src/router.ts`).** Claude answered one login with `HTTP 403: OAuth authentication is currently not allowed for this organization.` Carl did not treat that as a refusal of that login, so it never tried the other configured Claude login and never moved on to `fallbackModels`; the Telegram chat got "Run failed". That refusal now counts as an account refusal (the next Claude login is tried and the refused one cools down) and as a plan refusal for routing (the turn continues on the next fallback model). The match is the OAuth wording only (one shared `OAUTH_DISALLOWED` pattern), so other "not allowed for this organization" policy errors are unchanged; a refused login is benched for 6 hours, and the failure counts as infrastructure, not a behaviour lesson. Tests cover two-login failover on this 403, the 6-hour cooldown and the non-matching cases.

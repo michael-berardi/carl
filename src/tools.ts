@@ -137,6 +137,7 @@ export function carlTools(psyche: Psyche, scheduler: Scheduler, outbox: Outbox, 
         case "run": {
           const job = scheduler.get(need(p.id)); // throws, naming the id, when there is no such job
           if (job.post) throw new Error("that is a scheduled post: only the operator can run it early (a post fires at its slot, never on the agent's request)");
+          if (scheduler.isDraining()) return ok(`Not started: Carl is restarting for an update. Run ${job.name} again after the restart.`);
           void scheduler.runNow(job.id).catch(() => {});
           return ok(`Started ${job.name}; the result is delivered when it finishes.`);
         }

@@ -95,6 +95,11 @@ export class Scheduler {
   private readonly running = new Set<string>();
   /** Jobs running now (a restart for an update waits for them). */
   runningCount(): number { return this.running.size; }
+  /** Set while a restart for an update waits for running jobs: due jobs are not started, so the wait ends. Due slots
+   *  stay due (nextRunAt is untouched) and run right after the restart. */
+  private draining = false;
+  drain(): void { this.draining = true; }
+  isDraining(): boolean { return this.draining; }
   /** Process groups of running command jobs, killed on stop. */
   readonly children = new Set<number>();
   /** Agent and built-in runs are cut off after this long. */
@@ -566,6 +571,7 @@ export class Scheduler {
     const now = Date.now();
     for (const job of this.jobs) {
       if (!job.enabled || job.nextRunAt === undefined || job.nextRunAt > now) continue;
+      if (this.draining && !this.running.has(job.id)) continue; // a pending update restart: start nothing new
       if (this.running.has(job.id)) {
         if (job.post) continue; // a post keeps its slot: its retry rules read it
         // The interval passed while the run was still going: recorded so the audit can see it.
@@ -583,6 +589,7 @@ export class Scheduler {
 
   private async execute(job: Job, force = false): Promise<void> {
     if (this.running.has(job.id)) return;
+    if (this.draining && !force) { this.log.info("schedule held: a restart for an update is pending", { id: job.id, name: job.name }); return; }
     if (job.post) {
       // The CLI may have removed or rescheduled this job since the last tick: look before a post can go out.
       try { this.adoptExternal(); } catch {}
