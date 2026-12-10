@@ -14,10 +14,14 @@ const QUOTA = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\(|:\s*)\b
 // hint ("resets in 500 seconds") is not an outage.
 const OUTAGE = /(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*5\d\d\b|\b5xx\b|bad gateway|(?:service|temporarily) unavailable|gateway time-?out|internal server error|overloaded|\b(?:upstream_error|model_backend_error)\b/i;
 const NO_ENDPOINTS = /no endpoints? (?:available|found)|no available (?:endpoints?|providers?)|no provider (?:available|found)/i;
+// An organization that has stopped allowing subscription (OAuth) sign-in, e.g. Claude's HTTP 403 "OAuth authentication is
+// currently not allowed for this organization." Scoped to the OAuth wording so other org-policy errors are not matched.
+export const OAUTH_DISALLOWED = /\boauth(?: authentication)? is (?:currently )?not allowed\b/i;
 // The signed-in account's plan cannot run this model, or the provider retired/removed it (410 ModelDeprecated,
 // "Model X isn't included in ..."). Like a quota refusal it is the provider saying no before any output, so the next
 // model in the chain answers instead of every run failing.
-const PLAN_REFUSED = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\()\b410\b|\bModelDeprecated\b|model[^\n]{0,80}(?:has been|is)\s+deprecated|model[^\n]{0,80}(?:isn['’]t|is not)\s+included\s+in\b|provider is not configured\b|model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
+const PLAN_REFUSED_TEXT = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\()\b410\b|\bModelDeprecated\b|model[^\n]{0,80}(?:has been|is)\s+deprecated|model[^\n]{0,80}(?:isn['’]t|is not)\s+included\s+in\b|provider is not configured\b|model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
+const PLAN_REFUSED = { test: (text: string) => PLAN_REFUSED_TEXT.test(text) || OAUTH_DISALLOWED.test(text) };
 // A provider's input inspection refused the request before output: an HTTP 400 whose error code or type names content
 // inspection, moderation or safety filtering (data_inspection_failed, content_policy_violation, ...). Matched by that
 // shape only, never by provider name.

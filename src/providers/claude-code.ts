@@ -13,7 +13,7 @@
 //   - Carl runs the agent loop, executes tools, compacts and persists; Claude Code is only the model client.
 import { type ChildProcess, spawn } from "node:child_process";
 import { CLAUDE_PRIVATE_ENV } from "../privacy.ts";
-import { cooldownMs } from "../router.ts";
+import { cooldownMs, OAUTH_DISALLOWED } from "../router.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -78,14 +78,17 @@ export class ClaudeCodeError extends Error {
 const loginCooldown = new Map<string, { until: number; setAt: number }>();
 const loginKey = (d: string | undefined) => (d ? d.replace(/\/+$/, "") || d : "default");
 
-/** Account/quota/auth refusal messages emitted by the CLI or upstream even when no HTTP status was recorded. */
-const ACCOUNT_REFUSAL_TEXT = /\b(?:rate.?limit|usage limit|session limit|weekly limit|limit reached|too many requests|hit your limit|exceed(?:s|ed)? your account'?s? rate limit|insufficient_quota|credit balance|billing_error|authentication_failed|not logged in|oauth[^.\n]{0,40}expired|invalid.?token|token.?expired)\b/i;
+/** Refusals that belong to the login's credentials (not its quota). Shared by refusal detection and the auth/quota split. */
+const AUTH_REFUSAL_TEXT = /\b(?:authentication_failed|not logged in|oauth[^.\n]{0,40}expired|invalid.?token|token.?expired)\b/i;
+const isAuthRefusalText = (message: string) => AUTH_REFUSAL_TEXT.test(message) || OAUTH_DISALLOWED.test(message);
+/** Quota/billing refusal messages emitted by the CLI or upstream even when no HTTP status was recorded. */
+const ACCOUNT_REFUSAL_TEXT = /\b(?:rate.?limit|usage limit|session limit|weekly limit|limit reached|too many requests|hit your limit|exceed(?:s|ed)? your account'?s? rate limit|insufficient_quota|credit balance|billing_error)\b/i;
 
 /** True when a failure belongs to the current Claude login (quota, billing, or auth), so another login may answer. */
 export function isAccountRefusal(err: Pick<ClaudeCodeError, "status" | "message">): boolean {
   if (err.status === 401 || err.status === 402 || err.status === 429) return true;
   if (err.status !== undefined && err.status !== 403) return false;
-  return ACCOUNT_REFUSAL_TEXT.test(err.message);
+  return ACCOUNT_REFUSAL_TEXT.test(err.message) || isAuthRefusalText(err.message);
 }
 
 /** Clear cached per-login cooldowns (for tests). */
@@ -830,7 +833,8 @@ export function streamClaude(model: Model<any>, context: TranscriptContext, opti
         const accountRefusal = isAccountRefusal(err);
         if (!accountRefusal) allAccountRefusals = false;
         if (accountRefusal) {
-          const isAuth = err.status === 401 || /\b(?:authentication_failed|not logged in|oauth[^.\n]{0,40}expired|invalid.?token|token.?expired)\b/i.test(err.message);
+          // An org that disallows OAuth matches PLAN_REFUSED, so cooldownMs() benches that login for 6 h (not fallbackMs).
+          const isAuth = err.status === 401 || isAuthRefusalText(err.message);
           if (!isAuth && !quotaError) quotaError = err;
           const fallbackMs = isAuth ? 5 * 60_000 : 15 * 60_000;
           const setAt = Date.now();

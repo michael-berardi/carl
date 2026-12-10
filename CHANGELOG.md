@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.4 (2026-12-10)
+
+- **A Claude organization that refuses subscription OAuth now fails over instead of failing the run (`src/providers/claude-code.ts`, `src/router.ts`).** Claude answered one login with `HTTP 403: OAuth authentication is currently not allowed for this organization.` Carl did not treat that as a refusal of that login, so it never tried the other configured Claude login and never moved on to `fallbackModels`; the Telegram chat got "Run failed". That refusal now counts as an account refusal (the next Claude login is tried and the refused one cools down) and as a plan refusal for routing (the turn continues on the next fallback model). The match is the OAuth wording only (one shared `OAUTH_DISALLOWED` pattern), so other "not allowed for this organization" policy errors are unchanged; a refused login is benched for 6 hours, and the failure counts as infrastructure, not a behaviour lesson. Tests cover two-login failover on this 403, the 6-hour cooldown and the non-matching cases.
+
 ## 0.27.3 (2026-12-09)
 
 - **Gateway shutdown now honours `stopGraceSeconds` (`src/cli-main.ts`, `src/scheduler.ts`).** The gateway's hardcoded 8-second exit timer cut off `Scheduler.stop()` before a long command job's `stopGraceSeconds` could finish and save its interrupted state. Shutdown now extends the hard exit ceiling to `max(8 s, longestActiveStopGrace + 5 s)`, while keeping the 8-second ceiling when no running job asks for a longer grace.

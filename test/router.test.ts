@@ -13,6 +13,10 @@ test("exhaustion is recognised only from the provider's own words", () => {
   assert.ok(isExhaustion(err("OpenRouter error (HTTP 502): upstream provider returned bad gateway")));
   assert.ok(isExhaustion(err("OpenRouter error (HTTP 503): service unavailable")));
   assert.ok(isExhaustion(err("OpenRouter error (HTTP 404): no endpoints available for this model")));
+  // An organization that stops allowing subscription OAuth refuses before any output: the next model answers.
+  assert.ok(isExhaustion(err("Claude upstream error (HTTP 403): OAuth authentication is currently not allowed for this organization.")));
+  assert.ok(!isExhaustion(err("HTTP 400: Tool web_fetch is not allowed for this organization")));
+  assert.equal(cooldownMs("Claude upstream error (HTTP 403): OAuth authentication is currently not allowed for this organization.", 0), 6 * 3_600_000);
   assert.ok(!isExhaustion(err("Claude Code is not logged in: run `claude auth login`")));
   assert.ok(!isExhaustion(err("HTTP 400: messages must not be empty")));
   assert.ok(!isExhaustion({ stopReason: "stop" as any, errorMessage: "429" }));
@@ -195,4 +199,10 @@ test("router: temporarily unavailable and upstream/backend errors are outages, a
   assert.equal(r.route({ reason: "retry", thinkingLevel: "medium", failed: { model: models["a/p"], message: emptyThinking } }).model.id, "f");
   assert.deepEqual(fell, ["a/p->b/f"]);
   assert.ok((r.exhaustedUntil.get("a/p") ?? 0) > Date.now());
+});
+
+test("an organization that disallows OAuth is a provider-access failure, not a behaviour failure", async () => {
+  const { isProviderAccessFailure } = await import("../src/provider-failure.ts");
+  assert.ok(isProviderAccessFailure("Claude upstream error (HTTP 403): OAuth authentication is currently not allowed for this organization."));
+  assert.ok(!isProviderAccessFailure("Tool web_fetch is not allowed for this organization"));
 });

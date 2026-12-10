@@ -2,6 +2,7 @@
 // rather than because Carl did something wrong. Those failures are infrastructure: they are logged and shown by doctor,
 // but they must not become behaviour lessons or operator questions in the individuation pass.
 import { ClaudeCodeError } from "./providers/claude-code.ts";
+import { OAUTH_DISALLOWED } from "./router.ts";
 
 // Words the providers themselves use, plus the HTTP statuses a Claude Code refusal carries. Quota text matches the
 // router's exhaustion signals so a benchable provider refusal and a shadow infrastructure entry agree.
@@ -14,5 +15,5 @@ export function isProviderAccessFailure(error: unknown): boolean {
     : error instanceof Error ? error.message
     : error && typeof error === "object" ? String((error as { errorMessage?: unknown }).errorMessage ?? (error as { message?: unknown }).message ?? "")
     : "";
-  return PROVIDER_ACCESS.test(text);
+  return PROVIDER_ACCESS.test(text) || OAUTH_DISALLOWED.test(text);
 }

@@ -125,6 +125,9 @@ test("isAccountRefusal matches HTTP 401/402/429 and text-only quota/auth refusal
   assert.equal(isAccountRefusal({ message: "Claude upstream error: This request would exceed your account's rate limit. Please try again later." }), true);
   assert.equal(isAccountRefusal({ message: "Claude Code error: You've hit your limit · resets 1pm" }), true);
   assert.equal(isAccountRefusal({ message: "OAuth token has expired" }), true);
+  assert.equal(isAccountRefusal({ status: 403, message: "Claude upstream error (HTTP 403): OAuth authentication is currently not allowed for this organization." }), true);
+  assert.equal(isAccountRefusal({ status: 403, message: "forbidden: request blocked" }), false);
+  assert.equal(isAccountRefusal({ status: 400, message: "Tool web_fetch is not allowed for this organization" }), false);
   assert.equal(isAccountRefusal({ status: 400, message: "invalid_request_error: bad input" }), false);
   assert.equal(isAccountRefusal({ status: 400, message: "rate limit field is invalid" }), false);
   assert.equal(isAccountRefusal({ status: 500, message: "internal server error: rate limit tracker failed" }), false);
@@ -215,6 +218,103 @@ main().catch((e) => { console.error(e); process.exit(1); });
   };
 
   // Call 1: acct1 gets 429, immediately fails over to acct2 in the same call.
+  const first = await runOnce();
+  assert.equal(first.result.stopReason, "stop");
+  assert.equal((first.result.content[0] as any).text, "ok from backup");
+  assert.deepEqual(seenAccounts, [acct1, acct2]);
+  assert.equal(first.events.filter((e) => e.type === "start").length, 1);
+  assert.ok(logs.some((l) => l.msg.includes("trying the next one") && l.data?.configDir === acct1 && l.data?.nextConfigDir === acct2));
+
+  // Call 2: acct1 is cooling down, so acct2 is tried first without hitting acct1 again.
+  seenAccounts.length = 0;
+  const second = await runOnce();
+  assert.equal(second.result.stopReason, "stop");
+  assert.deepEqual(seenAccounts, [acct2]);
+});
+
+test("streamClaude fails over to the backup login when an organization refuses OAuth (HTTP 403) and cools down that login", async (t) => {
+  clearLoginCooldown();
+  const dir = mkdtempSync(join(tmpdir(), "carl-claude-org-oauth-"));
+  t.after(() => {
+    clearLoginCooldown();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const acct1 = join(dir, "acct-1");
+  const acct2 = join(dir, "acct-2");
+  const seenAccounts: string[] = [];
+
+  const upstream = createServer((req, res) => {
+    const account = String(req.headers["x-test-account"] ?? "");
+    seenAccounts.push(account);
+    if (account === acct1) {
+      const body = JSON.stringify({ type: "error", error: { type: "permission_error", message: "OAuth authentication is currently not allowed for this organization." } });
+      res.writeHead(403, { "content-type": "application/json" }).end(body);
+      return;
+    }
+    const sse = (o: any) => `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(sse({ type: "message_start", message: { id: "msg_backup", content: [], usage: { input_tokens: 4 } } }));
+    res.write(sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+    res.write(sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok from backup" } }));
+    res.write(sse({ type: "content_block_stop", index: 0 }));
+    res.write(sse({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }));
+    res.write(sse({ type: "message_stop" }));
+    res.end();
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  t.after(() => upstream.close());
+  const port = (upstream.address() as any).port;
+  const prevUpstream = process.env.CARL_CLAUDE_UPSTREAM;
+  process.env.CARL_CLAUDE_UPSTREAM = `http://127.0.0.1:${port}`;
+  t.after(() => {
+    if (prevUpstream === undefined) delete process.env.CARL_CLAUDE_UPSTREAM;
+    else process.env.CARL_CLAUDE_UPSTREAM = prevUpstream;
+  });
+
+  // Minimal stub CLI that posts one request through Carl's loopback admission relay with its CLAUDE_CONFIG_DIR.
+  const stub = join(dir, "claude-stub");
+  writeFileSync(stub, `#!/usr/bin/env node
+const base = process.env.ANTHROPIC_BASE_URL;
+const acct = process.env.CLAUDE_CONFIG_DIR || "default";
+async function main() {
+  for await (const _ of process.stdin) {}
+  const res = await fetch(base + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-test-account": acct },
+    body: JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }),
+  });
+  if (!res.ok) {
+    process.stdout.write(JSON.stringify({ type: "assistant", error: "permission_error", message: { content: [{ type: "text", text: await res.text() }] } }) + "\\n");
+    process.exit(1);
+  }
+  const text = await res.text();
+  for (const frame of text.split("\\n\\n")) {
+    const line = frame.split("\\n").find((l) => l.startsWith("data:"));
+    if (line) process.stdout.write(JSON.stringify({ type: "stream_event", event: JSON.parse(line.slice(5).trim()) }) + "\\n");
+  }
+  process.stdout.write(JSON.stringify({ type: "result", num_turns: 1, is_error: false }) + "\\n");
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+`);
+  chmodSync(stub, 0o755);
+
+  const logs: { level: string; msg: string; data?: Record<string, unknown> }[] = [];
+  const opts = {
+    command: stub,
+    workdir: join(dir, "cwd"),
+    tmpRoot: join(dir, "tmp"),
+    configDirs: () => [acct1, acct2],
+    log: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => logs.push({ level, msg, data }),
+  };
+  const model = { id: "claude-sonnet-5-5", maxTokens: 4096 } as any;
+  const runOnce = async () => {
+    const s = streamClaude(model, ctx([{ role: "user", content: "ping", timestamp: 1 }]), undefined, opts);
+    const events: any[] = [];
+    for await (const ev of s) events.push(ev);
+    return { events, result: await s.result() };
+  };
+
+  // Call 1: acct1 gets the org OAuth 403, immediately fails over to acct2 in the same call.
   const first = await runOnce();
   assert.equal(first.result.stopReason, "stop");
   assert.equal((first.result.content[0] as any).text, "ok from backup");
