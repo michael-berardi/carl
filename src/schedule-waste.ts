@@ -406,7 +406,7 @@ function normalise(rec: RunRecord, progress: Set<number>): RunRecord & { progres
     return { ...rec, status: "interrupted", outcome: undefined };
   }
   const code = rec.exitCode ?? exitCodeOf(rec.error);
-  if (rec.status === "error" && code !== undefined && progress.has(code)) return { ...rec, status: "ok", outcome: "changed", progress: true };
+  if ((rec.status === "error" || rec.status === "ok") && code !== undefined && progress.has(code)) return { ...rec, status: "ok", outcome: "changed", progress: true };
   return rec;
 }
 
@@ -710,7 +710,7 @@ export function formatWasteReport(report: WasteReport, jobs: Job[]): string {
   for (const row of rows) {
     const s = row.stats;
     const summary = s
-      ? `${s.runs} runs: ${s.ok} ok, ${s.failed} failed, ${s.interrupted} interrupted by a restart${s.progress ? `, ${s.progress} progress exits` : ""}${s.tokens ? `; ${fmt(s.tokens)} tokens (${fmt(s.tokensPerDay)}/day)` : ""}`
+      ? `${s.runs} runs: ${s.ok} ok, ${s.failed} failed, ${s.interrupted} interrupted (restart or network)${s.progress ? `, ${s.progress} progress exits` : ""}${s.tokens ? `; ${fmt(s.tokens)} tokens (${fmt(s.tokensPerDay)}/day)` : ""}`
       : "no runs in the window";
     out.push(`${row.verdict.padEnd(11)} ${row.id}  ${row.name}  [${row.when}]  ${summary}`);
     for (const f of row.findings) out.push(`            ${f.rule}: ${f.evidence}`, `            fix: ${f.recommendation}`);

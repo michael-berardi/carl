@@ -399,12 +399,14 @@ export class Gateway {
     const key = `schedule:${job.id}`;
     await this.brain.reset(key); // every run starts fresh; storage sweep retains only the latest transcript per schedule
     if (job.model) await this.brain.setModel(key, job.model);
-    const limit = setTimeout(() => void this.brain.stop(key), Scheduler.RUN_TIMEOUT_MS - 5_000);
+    let timedOut = false;
+    const limit = setTimeout(() => { timedOut = true; void this.brain.stop(key); }, Scheduler.RUN_TIMEOUT_MS - 5_000);
     limit.unref();
     const result = await this.brain.ask(key, { text: job.prompt!, source: "schedule" }).finally(() => clearTimeout(limit));
     const usage = { tokensIn: result.usage?.input, tokensOut: result.usage?.output, cost: result.usage?.cost };
     // A failed run spent tokens too: the waste check counts them (the scheduler reads `usage` off the error).
-    if (!result.ok) throw Object.assign(new Error(result.error ?? "stopped"), { usage });
+    // A run cut at the cap says so (it was reported as a bare "stopped", which read like an operator stop).
+    if (!result.ok) throw Object.assign(new Error(timedOut ? `timed out: no result within ${Scheduler.RUN_TIMEOUT_MS / 60_000} minutes (Carl's run cap); the run was stopped` : result.error ?? "stopped"), { usage });
     return { text: result.text, ...usage };
   }
 

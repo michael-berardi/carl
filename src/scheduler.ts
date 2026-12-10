@@ -83,6 +83,10 @@ export interface Job {
   resumed?: boolean;
   /** Run state: how many restart reruns have been used for the current interrupted run (bounded by maxResumes). */
   resumeCount?: number;
+  /** Consecutive runs lost to this machine's network (DNS, connection refused/reset); reset by any other outcome. */
+  netRetries?: number;
+  /** When a network-loss retry is due (epoch ms); set only while the job waits for that retry. */
+  netRetryAt?: number;
   lastError?: string;
   nextRunAt?: number;
 }
@@ -130,8 +134,11 @@ export class Scheduler {
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "netRetries", "netRetryAt", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
+  /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
+  static readonly NET_RETRY_MS = 2 * 60_000;
+  static readonly NET_RETRIES = 3;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
   /** Ids this instance removed (never adopted back from a stale read). */
@@ -195,7 +202,9 @@ export class Scheduler {
         job.lastError = "interrupted by a restart";
       }
       let rerun = false;
-      if (!job.post && (wasRunning || job.lastStatus === "interrupted")) {
+      // A quiet network retry waiting for its slot is not a restart's cut: it keeps its retry time and resume budget.
+      const netRetryWait = !wasRunning && job.enabled && job.lastStatus === "interrupted" && typeof job.netRetryAt === "number";
+      if (!job.post && !netRetryWait && (wasRunning || job.lastStatus === "interrupted")) {
         // A restart (or a hard kill) is not the job's failure: rerun now while within RESUME_WINDOW_MS and below the
         // job's resume budget (default 1; operator-set `maxResumes` up to MAX_RESUMES for checkpointed long jobs).
         // Once exhausted, keep `resumeCount` and `resumed` intact instead of clearing them, so a subsequent restart
@@ -223,6 +232,7 @@ export class Scheduler {
       try {
         if (rerun) job.nextRunAt = Date.now();
         // An interrupted run waits for its next slot instead of firing again the moment Carl starts.
+        else if (netRetryWait) job.nextRunAt = job.netRetryAt;
         else if (job.nextRunAt === undefined || interrupted || job.lastStatus === "interrupted") job.nextRunAt = this.next(job, Date.now());
       } catch (e) {
         job.enabled = false;
@@ -465,6 +475,7 @@ export class Scheduler {
   }
 
   private markInterrupted(job: Job): void {
+    job.netRetryAt = undefined; // a restart's cut, not a network-retry wait
     job.lastStatus = "interrupted";
     job.lastError = `interrupted by restart (${this.stopSignal})`;
   }
@@ -494,7 +505,7 @@ export class Scheduler {
     for (const j of this.jobs) {
       if (j.builtin !== builtin || !j.enabled) continue;
       // A paused job's last failure is no longer actionable; UltraTerm would keep showing it as a failed schedule.
-      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastStatus; changed = true;
+      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; changed = true;
     }
     if (changed) this.save();
   }
@@ -534,6 +545,8 @@ export class Scheduler {
     const job = this.find(id);
     job.enabled = enabled;
     delete job.pausedBy; // the operator decides from here
+    job.netRetries = undefined; // a pause or resume starts the network-retry budget over
+    job.netRetryAt = undefined;
     if (enabled) job.nextRunAt = this.next(job, Date.now());
     this.save();
   }
@@ -611,12 +624,15 @@ export class Scheduler {
     };
     let output = "";
     let skipped = false;
+    let netRetryAt: number | undefined;
+    let progressCode: number | undefined;
     try {
       const isResume = this.pendingResume.delete(job.id);
       if (!job.post && !isResume) {
         job.resumed = undefined;
         job.resumeCount = undefined;
       }
+      job.netRetryAt = undefined; // this run is the retry (or a normal run): no longer waiting
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
       if (!job.post) job.lastError = undefined;
@@ -680,6 +696,7 @@ export class Scheduler {
       }
       job.lastStatus = "ok";
       job.lastError = undefined;
+      job.netRetries = undefined;
       job.resumed = undefined;
       job.resumeCount = undefined;
     } catch (e) {
@@ -691,7 +708,29 @@ export class Scheduler {
         this.markInterrupted(job);
         output = "";
         this.log.info("schedule interrupted by a restart; it runs again at the next start", { id: job.id, name: job.name });
+      } else if (!job.post && !job.command && isNetworkLoss((e as Error).message) && (job.netRetries ?? 0) < Scheduler.NET_RETRIES) {
+        // This machine lost the network (every remote model fails alike, so the fallback chain cannot help): not a failure
+        // of the job. It is recorded as interrupted (not a failure for UltraTerm or the waste check), retried soon, and
+        // nothing is delivered; only repeated loss is reported. Command jobs are excluded: their output is arbitrary text.
+        job.netRetries = (job.netRetries ?? 0) + 1;
+        job.lastStatus = "interrupted";
+        job.lastError = `network unavailable; retrying shortly (${job.netRetries}/${Scheduler.NET_RETRIES}): ${(e as Error).message.slice(0, 300)}`;
+        netRetryAt = Date.now() + Scheduler.NET_RETRY_MS;
+        job.netRetryAt = netRetryAt;
+        output = "";
+        this.log.warn("schedule lost the network; retrying soon", { id: job.id, name: job.name, attempt: job.netRetries, error: (e as Error).message.slice(0, 200) });
+      } else if (job.command && progressExit(job, (e as Error).message)) {
+        // The operator listed this exit code as "made progress, more left" (waste.progressExitCodes): not a failure.
+        job.netRetries = undefined;
+        job.lastStatus = "ok";
+        job.lastError = undefined;
+        job.resumed = undefined;
+        job.resumeCount = undefined;
+        progressCode = exitCodeOf((e as Error).message);
+        output = "";
+        this.log.info("schedule made progress and stopped on purpose", { id: job.id, name: job.name, exitCode: progressCode });
       } else {
+        job.netRetries = undefined;
         job.lastStatus = "error";
         job.lastError = (e as Error).message.slice(0, 500);
         job.resumed = undefined;
@@ -710,6 +749,8 @@ export class Scheduler {
       } catch {
         job.nextRunAt = undefined;
       }
+      if (netRetryAt !== undefined && (job.nextRunAt === undefined || netRetryAt < job.nextRunAt)) job.nextRunAt = netRetryAt;
+      if (netRetryAt !== undefined) job.netRetryAt = job.nextRunAt; // the wait ends at whichever came first
       if (/^once\s/i.test(job.when) && job.nextRunAt === undefined && job.lastStatus !== "interrupted") job.enabled = false;
       if (job.post && job.lastStatus === "error" && job.nextRunAt !== undefined) output += ` It will retry in ${Scheduler.POST_RETRY_MS / 60_000} min, resuming from the profile check; a part already live is not posted again.`;
       try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); }
@@ -727,28 +768,29 @@ export class Scheduler {
       });
     }
     if (skipped) { this.recordGateSkip(job, startedAt); return; }
-    this.recordRun(job, { startedAt, output, usage }); // on success `output` is the run's own text (a failure is not hashed)
+    this.recordRun(job, { startedAt, output, usage, progressCode }); // on success `output` is the run's own text (a failure is not hashed)
     // Cheap (reads the bounded history, no model call): a schedule that keeps wasting runs is raised as a blocker, once.
     // Not while stopping: a run a restart cut short says nothing about its schedule, and the process is about to exit.
     if (!this.stopping) this.checkWaste();
   }
 
   /** One history record per finished run: status, outcome, output hash, exit code and usage, never the output itself. */
-  private recordRun(job: Job, o: { startedAt: number; output: string; usage: RunUsage }): void {
+  private recordRun(job: Job, o: { startedAt: number; output: string; usage: RunUsage; progressCode?: number }): void {
     try {
       const status = job.lastStatus === "error" ? "error" : job.lastStatus === "interrupted" ? "interrupted" : "ok";
       const text = o.output.trim();
       // A model run that replied with nothing (or a silence marker) did nothing worth saying. A command or built-in that
       // succeeds quietly may still have done its work (a sync prints only on failure): its usefulness is unknown. So is a
       // reply delivered nowhere (deliver "none"): nobody reads it, the job's value is in what its tools did.
-      const outcome: RunRecord["outcome"] = status === "error" ? "failed"
+      const outcome: RunRecord["outcome"] = o.progressCode !== undefined ? "changed"
+        : status === "error" ? "failed"
         : status === "interrupted" ? undefined
         : isSilentReply(text) ? "no-op"
         : !text ? (job.prompt && !job.builtin && !job.command ? "no-op" : undefined)
         : job.deliver === "none" ? undefined
         : "changed";
       const error = status !== "ok" ? job.lastError : undefined;
-      const exitCode = job.command && status === "error" ? exitCodeOf(error) : undefined;
+      const exitCode = o.progressCode ?? (job.command && status === "error" ? exitCodeOf(error) : undefined);
       const rec: RunRecord = {
         at: o.startedAt, endedAt: Date.now(), id: job.id, name: job.name, status,
         ...(outcome ? { outcome } : {}),
@@ -869,4 +911,18 @@ export function runCommand(command: string, timeoutMs: number, groups?: Set<numb
       else reject(new Error(`${code === null ? `killed by signal ${signal ?? "unknown"}` : `exit ${code}`}${out.trim() ? `: ${out.trim().slice(-400)}` : ""}`));
     });
   });
+}
+
+/** The failure says this machine could not reach the network (DNS lookup, refused/reset/unreachable connection), not
+ *  that a provider refused the work. Loopback refusals are a local server being down and are handled by the router. */
+const NETWORK_LOSS = /\b(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ECONNRESET|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b|getaddrinfo/;
+const LOOPBACK = /(?:^|[^\w.])(?:127\.\d+\.\d+\.\d+|localhost)(?![\w.])|(?:^|[^\w:])\[?::1\]?(?=$|[^\w:]|:\d)/i;
+export function isNetworkLoss(message: string | undefined): boolean {
+  return typeof message === "string" && NETWORK_LOSS.test(message) && !LOOPBACK.test(message);
+}
+
+/** A command job's exit code that its schedule lists in waste.progressExitCodes ("made progress, more left"). */
+function progressExit(job: Job, message: string): boolean {
+  const code = exitCodeOf(message);
+  return code !== undefined && Array.isArray(job.waste?.progressExitCodes) && job.waste!.progressExitCodes!.includes(code);
 }
