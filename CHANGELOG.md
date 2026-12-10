@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.28.3 (2026-12-10)
+
+- **Fix narrow-viewport Psyche editor horizontal overflow (`src/portal/static/app.css`).** Constrained narrow `.columns`/`.row` grid tracks to `minmax(0, 1fr)` and `.document` textareas to `max-width: 100%; min-width: 0` so `field-sizing: content` textareas never push off-screen on narrow/mobile viewports, and widened `.ledger` left padding so two-digit Shadow list numbers stay aligned inside the column.
+
 ## 0.28.2 (2026-12-10)
 
 - **Updated bundled runtime to Gauss `v0.4.1`** (faster module load, 125× faster Anthropic SSE scanning, 3× faster compaction, 10× faster background bash completion, clean redacted API errors).

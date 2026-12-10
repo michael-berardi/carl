@@ -84,12 +84,13 @@ label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
 .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; }
 /* As tall as its text, within limits, and always a whole number of lines: text shows through padding when it scrolls, so a half
    line would sit at the bottom edge. A border hides it; the line around the field is a shadow. */
-.document { font: 13px/20px var(--mono); padding-block: 0; border: 0; border-block: 8px solid var(--panel); box-shadow: 0 0 0 1px var(--edge); field-sizing: content; min-height: calc(12lh + 16px); max-height: calc(28lh + 16px); }
+.document { font: 13px/20px var(--mono); padding-block: 0; border: 0; border-block: 8px solid var(--panel); box-shadow: 0 0 0 1px var(--edge); field-sizing: content; width: 100%; max-width: 100%; min-width: 0; min-height: calc(12lh + 16px); max-height: calc(28lh + 16px); }
+.columns > * { min-width: 0; }
 .columns button { margin-top: 8px; }
 .pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; font: 13px/1.5 var(--mono); margin: 0; }
-.ledger { margin: 0; padding-left: 18px; color: var(--ink); }
+.ledger { margin: 0; padding-left: 24px; color: var(--ink); }
 .ledger li { margin-bottom: 6px; overflow-wrap: anywhere; }
-.ledger li.none { list-style: none; margin-left: -18px; color: var(--muted); }
+.ledger li.none { list-style: none; margin-left: -24px; color: var(--muted); }
 .ledger li small { color: var(--muted); display: block; }
 /* Updates: one width for the banner and the rows, so every action ends on the same trailing edge as the switches. */
 .updates { max-width: 760px; margin-bottom: 24px; }
@@ -137,7 +138,7 @@ input.switch:checked::after { transform: translateX(16px); }
   .thread { flex: 1; --side: 14px; }
   .thread-head { padding-block: 6px; gap: 10px; }
   .thread-head button { padding: 5px 10px; }
-  .row, .columns { grid-template-columns: 1fr; }
+  .row, .columns { grid-template-columns: minmax(0, 1fr); }
   .view { padding: 16px; }
   .view.chat { padding: 0; }
   .messages { padding-block: 14px; }
