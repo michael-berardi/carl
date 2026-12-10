@@ -124,7 +124,9 @@ test("a restart that cuts a running network retry resumes it like any restart, a
   const b = new Scheduler(home, quiet, runners);
   const after = b.get(job.id) as any;
   assert.equal(after.netRetryAt, undefined);
-  assert.equal(after.resumeCount, 1, "the cut retry is resumed like any restart-cut run");
+  assert.equal(after.resumed, true, "the cut retry is resumed like any restart-cut run");
+  assert.equal(after.plannedResumes, 1, "a SIGTERM cut is a planned stop: it spends no resume");
+  assert.equal(after.resumeCount ?? 0, 0);
   assert.equal(after.enabled, true);
   assert.notEqual(after.nextRunAt, undefined, "the cut once-job is scheduled again, not stranded");
   await b.stop("test");

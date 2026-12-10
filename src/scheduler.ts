@@ -83,6 +83,9 @@ export interface Job {
   resumed?: boolean;
   /** Run state: how many restart reruns have been used for the current interrupted run (bounded by maxResumes). */
   resumeCount?: number;
+  /** Run state: reruns after clean, requested stops (UltraTerm relaunch, update restart). They never spend `maxResumes`;
+   *  bounded by MAX_RESUMES only so a job that restarts its own gateway cannot loop. */
+  plannedResumes?: number;
   /** Consecutive runs lost to this machine's network (DNS, connection refused/reset); reset by any other outcome. */
   netRetries?: number;
   /** When a network-loss retry is due (epoch ms); set only while the job waits for that retry. */
@@ -134,7 +137,7 @@ export class Scheduler {
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "netRetries", "netRetryAt", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
   static readonly NET_RETRY_MS = 2 * 60_000;
@@ -218,12 +221,23 @@ export class Scheduler {
           ? job.resumeCount
           : (job.resumed ? 1 : 0);
         const withinWindow = Date.now() - (job.lastRunAt ?? 0) < Scheduler.RESUME_WINDOW_MS;
-        rerun = job.enabled && used < limit && withinWindow;
+        // A clean stop the gateway was asked for (UltraTerm quitting or relaunching, an update restart, an operator's
+        // Ctrl-C) is not the job's doing, so it never spends the job's resume budget (2026-12-10: nine UltraTerm restarts
+        // used all five of a 5-hour job's resumes). Only a crash (the run was still "running": no clean stop recorded) or a
+        // gateway that stopped on its own error counts. Planned reruns are still bounded by MAX_RESUMES, so a job that
+        // itself triggers restarts cannot loop forever.
+        const planned = !wasRunning && Scheduler.plannedStop(job.lastError);
+        const plannedUsed = typeof job.plannedResumes === "number" && Number.isInteger(job.plannedResumes) && job.plannedResumes >= 0
+          ? job.plannedResumes
+          : 0;
+        rerun = job.enabled && withinWindow && (planned ? plannedUsed < Scheduler.MAX_RESUMES : used < limit);
         if (rerun) {
-          job.resumeCount = used + 1;
+          // resumeCount is always written: `resumed` alone reads as one resume used (older files), which a planned rerun is not.
+          if (planned) { job.plannedResumes = plannedUsed + 1; job.resumeCount = used; }
+          else job.resumeCount = used + 1;
           job.resumed = true;
           this.pendingResume.add(job.id);
-          this.log.info("schedule interrupted by a restart: running it again", { id: job.id, name: job.name });
+          this.log.info("schedule interrupted by a restart: running it again", { id: job.id, name: job.name, ...(planned ? { planned: true } : { resume: `${used + 1}/${limit}` }) });
         } else if (used > 0) {
           job.resumeCount = used;
           job.resumed = true;
@@ -474,6 +488,14 @@ export class Scheduler {
     if (changed) { try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); } }
   }
 
+  /** Stop reasons that are a clean stop someone asked for (a signal or an update restart), not a crash or the gateway's
+   *  own failure. `markInterrupted` records the reason as `interrupted by restart (<reason>)`. */
+  static readonly PLANNED_STOPS: ReadonlySet<string> = new Set(["SIGTERM", "SIGINT", "SIGHUP", "restart for an update"]);
+  static plannedStop(lastError: string | undefined): boolean {
+    const m = /^interrupted by restart \((.+)\)$/.exec(lastError ?? "");
+    return !!m && Scheduler.PLANNED_STOPS.has(m[1]!);
+  }
+
   private markInterrupted(job: Job): void {
     job.netRetryAt = undefined; // a restart's cut, not a network-retry wait
     job.lastStatus = "interrupted";
@@ -631,6 +653,7 @@ export class Scheduler {
       if (!job.post && !isResume) {
         job.resumed = undefined;
         job.resumeCount = undefined;
+        job.plannedResumes = undefined;
       }
       job.netRetryAt = undefined; // this run is the retry (or a normal run): no longer waiting
       job.lastStatus = "running";
@@ -699,6 +722,7 @@ export class Scheduler {
       job.netRetries = undefined;
       job.resumed = undefined;
       job.resumeCount = undefined;
+      job.plannedResumes = undefined;
     } catch (e) {
       // A failed model run still spent tokens; its runner attaches the usage to the error.
       const spent = (e as { usage?: unknown }).usage;
@@ -726,6 +750,7 @@ export class Scheduler {
         job.lastError = undefined;
         job.resumed = undefined;
         job.resumeCount = undefined;
+        job.plannedResumes = undefined;
         progressCode = exitCodeOf((e as Error).message);
         output = "";
         this.log.info("schedule made progress and stopped on purpose", { id: job.id, name: job.name, exitCode: progressCode });
@@ -735,6 +760,7 @@ export class Scheduler {
         job.lastError = (e as Error).message.slice(0, 500);
         job.resumed = undefined;
         job.resumeCount = undefined;
+        job.plannedResumes = undefined;
         if (job.post && (e as { final?: boolean }).final) job.noRetry = true;
         // Housekeeping built-ins (not scheduled posts, whose failure the operator must see): a failure stays in the log, lastStatus and lastError for status, /schedules
         // and doctor, but it is never pushed into the operator's chat. A built-in's successful output is unchanged.

@@ -231,3 +231,68 @@ test("a run that outlasts its interval moves its next run on instead of leaving 
   await s.stop("SIGTERM", 200);
   await run;
 });
+
+test("a clean, requested stop (UltraTerm relaunch, update restart) never spends the job's resume budget; a crash does", async () => {
+  // Live 2026-12-10: nine UltraTerm restarts SIGTERMed the gateway; a 5-hour job with maxResumes 5 ran out of resumes
+  // and ended 'interrupted' although no restart was its fault.
+  const home = mkdtempSync(join(tmpdir(), "carl-int-"));
+  const s = make(home, []);
+  const job = s.add({ name: "long-job", when: "0 4 * * *", command: "true", deliver: "none", maxResumes: 1 });
+  const file = join(home, "schedules.json");
+  const set = (patch: Record<string, unknown>) => {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    Object.assign(raw.jobs[0], { lastRunAt: Date.now() - 60_000, ...patch });
+    writeFileSync(file, JSON.stringify(raw));
+  };
+  for (const reason of ["SIGTERM", "restart for an update", "SIGTERM", "SIGINT", "SIGHUP", "SIGTERM"]) {
+    set({ lastStatus: "interrupted", lastError: `interrupted by restart (${reason})` });
+    const r = make(home, []);
+    assert.ok(r.get(job.id).nextRunAt! <= Date.now() + 1_000, `a ${reason} stop resumes at once`);
+    assert.equal(r.get(job.id).resumeCount ?? 0, 0, `a ${reason} stop spends no resume`);
+    (r as any).save();
+  }
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).jobs[0].plannedResumes, 6);
+  // A crash (still "running", no clean stop recorded) spends the budget as before; once spent it waits for its slot.
+  set({ lastStatus: "running", lastError: undefined });
+  const c1 = make(home, []);
+  assert.ok(c1.get(job.id).nextRunAt! <= Date.now() + 1_000);
+  assert.equal(c1.get(job.id).resumeCount, 1);
+  (c1 as any).save();
+  set({ lastStatus: "running", lastError: undefined });
+  const c2 = make(home, []);
+  assert.ok(c2.get(job.id).nextRunAt! > Date.now() + 60_000, "a second crash exceeds maxResumes 1");
+  // A gateway that stopped on its own failure counts too.
+  set({ lastStatus: "interrupted", lastError: "interrupted by restart (uncaught exception)", resumeCount: 0, plannedResumes: undefined });
+  const u = make(home, []);
+  assert.equal(u.get(job.id).resumeCount, 1);
+  // A completed run resets both budgets.
+  await u.runNow(job.id);
+  assert.equal(u.get(job.id).resumeCount, undefined);
+  assert.equal(u.get(job.id).plannedResumes, undefined);
+});
+
+test("planned reruns stay bounded by MAX_RESUMES so a job that restarts its own gateway cannot loop", () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-int-"));
+  const s = make(home, []);
+  const job = s.add({ name: "loop", when: "0 4 * * *", command: "true", deliver: "none" });
+  const file = join(home, "schedules.json");
+  const raw = JSON.parse(readFileSync(file, "utf8"));
+  Object.assign(raw.jobs[0], { lastStatus: "interrupted", lastError: "interrupted by restart (SIGTERM)", lastRunAt: Date.now() - 60_000, plannedResumes: Scheduler.MAX_RESUMES });
+  writeFileSync(file, JSON.stringify(raw));
+  const r = make(home, []);
+  assert.ok(r.get(job.id).nextRunAt! > Date.now() + 60_000);
+});
+
+test("a real SIGTERM stop is recorded so the next start treats it as planned", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-int-"));
+  const s = make(home, []);
+  const job = s.add({ name: "render", when: "0 4 * * *", command: "sleep 30", deliver: "none" });
+  const run = s.runNow(job.id);
+  await wait(300);
+  await s.stop("SIGTERM", 200);
+  await run;
+  const next = make(home, []);
+  assert.ok(next.get(job.id).nextRunAt! <= Date.now() + 1_000);
+  assert.equal(next.get(job.id).resumeCount ?? 0, 0);
+  assert.equal(next.get(job.id).plannedResumes, 1);
+});

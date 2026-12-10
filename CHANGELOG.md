@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.27.7 (2026-12-10)
+
+- **A restart someone asked for no longer uses up a schedule's resumes (`src/scheduler.ts`).** Each time UltraTerm quit or relaunched, or an update restarted the gateway, a running schedule was recorded as interrupted and its rerun spent one of its `maxResumes`. On 2026-12-10 nine UltraTerm restarts used all five resumes of a 5-hour job, which then sat `interrupted` until its next day's slot. A clean, requested stop (SIGTERM, SIGINT, SIGHUP, or a restart for an update) now reruns the job without touching `resumeCount`; it is counted separately in `plannedResumes` and capped at 50 so a job that restarts its own gateway cannot loop. A crash (the job was still `running`, no clean stop recorded) or a gateway that stopped on its own error spends the budget as before. A completed run resets both counts.
+
 ## 0.27.6 (2026-12-10)
 
 - **A schedule that loses this machine's network is retried in minutes, not reported as failed (`src/scheduler.ts`).** When DNS or the connection dropped mid-run (`getaddrinfo ENOTFOUND opencode.ai`), every remote model failed the same way, so the fallback chain could not help: the run was reported to the operator's chat as `Schedule "ultrabot-queue-check" failed` and waited for its next slot. A prompt or built-in run that fails with a DNS or connection error (not a loopback server, not a provider refusal) is now recorded as interrupted (no failure in UltraTerm, no waste blocker), retried after 2 minutes, up to 3 times in a row, with no chat message; a fourth loss in a row is reported. The wait is stored as its own `netRetryAt`, so a restart during the wait keeps the retry time without using the job's restart-resume budget, while a restart that cuts a running retry resumes it like any other cut run. Pausing or resuming a job starts its retry budget over. Command jobs and scheduled posts keep their own behaviour.
