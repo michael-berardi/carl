@@ -774,7 +774,7 @@ export class Brain extends EventEmitter {
     const cacheKey = `${spec.provider}/${spec.id}`;
     let p = convo.providers.get(cacheKey);
     if (!p) {
-      p = this.runtime.createGaussProviderFor(spec);
+      p = this.runtime.createGaussProviderFor(spec, { sessionId: convo.session.sessionId });
       convo.providers.set(cacheKey, p);
     }
     return p;
@@ -925,7 +925,7 @@ export class Brain extends EventEmitter {
 
     const agent = new GaussAgent({
       // A Claude Code worker belongs to a running turn: run() takes one for each turn and gives it back.
-      provider: physical.provider === CLAUDE_PROVIDER ? null : this.runtime.createGaussProviderFor(physical),
+      provider: physical.provider === CLAUDE_PROVIDER ? null : this.runtime.createGaussProviderFor(physical, { sessionId }),
       model: physical.id,
       effort: this.cfg.thinking,
       cwd: this.cfg.workspace,

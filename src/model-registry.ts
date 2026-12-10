@@ -2,6 +2,7 @@
 // Reads standard models.json and auth.json files (compatible with existing ~/.pi/agent/ layouts)
 // plus environment variables and registered local CLI providers (claude-code, agy).
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -444,7 +445,7 @@ export class CarlModelRegistry {
   }
 
   /** Build a Gauss provider instance for a resolved ModelSpec. */
-  createGaussProviderFor(model: ModelSpec): any {
+  createGaussProviderFor(model: ModelSpec, opts?: { sessionId?: string }): any {
     if (model.api && customApis.has(model.api)) {
       return customApis.get(model.api)!(model);
     }
@@ -458,6 +459,11 @@ export class CarlModelRegistry {
     for (const [name, value] of Object.entries({ ...(prov?.headers || {}), ...(model.headers || {}) })) {
       const resolved = resolveEnvRef(String(value), this.env);
       if (resolved !== undefined) headers[name] = resolved;
+    }
+    if (baseUrl && isOpencodeHost(baseUrl)) {
+      const keys = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
+      if (!keys.has("x-opencode-session")) headers["x-opencode-session"] = opts?.sessionId || randomUUID();
+      if (!keys.has("x-opencode-client")) headers["x-opencode-client"] = "carl";
     }
     const apiKeyGetter = async () => {
       const auth = await this.getAuth(model.provider);
@@ -507,5 +513,14 @@ export class CarlModelRegistry {
           env: this.env,
         });
     }
+  }
+}
+
+function isOpencodeHost(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "opencode.ai" || host.endsWith(".opencode.ai");
+  } catch {
+    return false;
   }
 }

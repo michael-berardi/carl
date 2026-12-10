@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.28.1 (2026-12-10)
+
+- **Send `x-opencode-session` and `x-opencode-client` headers to `opencode.ai` endpoints (`src/model-registry.ts`, `src/brain.ts`).** Endpoints on `opencode.ai` require a session routing header (`x-opencode-session`) and rejected requests with HTTP 400 `MissingSessionID` after the Gauss migration. Carl now attaches the conversation's session ID (or a fresh UUID for one-shot calls) whenever the resolved `baseUrl` targets `opencode.ai`, while respecting explicit operator overrides.
+
 ## 0.28.0 (2026-12-10)
 
 - **Carl is now powered by [Gauss](https://github.com/michael-berardi/gauss); the Pi SDK and TypeBox are removed from the Carl stack (`src/brain.ts`, `src/model-registry.ts`, `src/builtin-tools.ts`, `src/mcp-client.ts`, `src/providers/*`, `package.json`).** Replaces `@earendil-works/pi-coding-agent`, `typebox`, and `vendor/ultracompress` with `gauss-harness` (zero third-party runtime dependencies) plus Carl's native stdio MCP client (with deferred `tool_search`/`mcp_call` for large toolsets and sandboxed VM `codemode`), native file/shell tools under the existing Seatbelt sandbox and approval guard, and deterministic zero-LLM compaction.

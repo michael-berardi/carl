@@ -118,6 +118,14 @@ test("a ChatGPT sign-in is sent to its backend with the account named and no out
   assert.equal(plain.body.max_output_tokens, 100);
   const odd = home(t, { providers: { x: { api: "something-else", baseUrl: "https://x.test", apiKey: "k", models: [{ id: "m" }] } } });
   assert.throws(() => odd.registry.createGaussProviderFor(odd.registry.getModel("x", "m")!), /uses the API "something-else", which Carl does not support/);
+
+  const oc = home(t, { providers: { oc: { api: "openai-responses", baseUrl: "https://opencode.ai/zen/go/v1", apiKey: "k", models: [{ id: "m" }] } } });
+  const ocModel = oc.registry.getModel("oc", "m")!;
+  await oc.registry.createGaussProviderFor(ocModel, { sessionId: "sess-123" }).complete({ systemPrompt: "s", messages: [], tools: [], model: "m", maxOutputTokens: 100 });
+  const ocReq = seen.at(-1);
+  assert.equal(ocReq.headers["x-opencode-session"], "sess-123");
+  assert.equal(ocReq.headers["x-opencode-client"], "carl");
+  assert.equal(plain.headers["x-opencode-session"], undefined);
 });
 
 test("signing in: the browser's answer is checked, the login saved, and an API key never replaces it", async (t) => {
