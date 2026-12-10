@@ -61,12 +61,19 @@ export class ApiServer {
     });
   }
 
-  stop(): Promise<void> {
+  /** Shutting down: nothing new is started for a client, while what is under way finishes. */
+  private draining = false;
+  drain(): void { this.draining = true; }
+
+  /** Stop listening. A client that holds its connection open gets `graceMs` to finish, or it would hold up the whole shutdown. */
+  stop(graceMs = 1_000): Promise<void> {
     this.status = { state: "stopped", updatedAt: new Date().toISOString() };
     return new Promise((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-      this.server.closeIdleConnections?.();
+      const server = this.server;
+      if (!server) return resolve();
+      const force = setTimeout(() => server.closeAllConnections(), graceMs);
+      server.close(() => { clearTimeout(force); resolve(); });
+      server.closeIdleConnections();
     });
   }
 
@@ -82,7 +89,7 @@ export class ApiServer {
     this.metrics.lastRequestAt = new Date().toISOString();
     let url = new URL("http://localhost/");
     try {
-      url = new URL(req.url ?? "/", "http://localhost");
+      try { url = new URL(req.url ?? "/", "http://localhost"); } catch { return json(res, 400, { error: { message: "bad request path", type: "invalid_request" } }); }
       if (req.method === "GET" && this.publicAsset) {
         const asset = this.publicAsset(url.pathname);
         if (asset) {
@@ -111,7 +118,9 @@ export class ApiServer {
       if (!this.authorized(req)) return json(res, 401, { error: { message: "missing or wrong bearer key", type: "unauthorized" } });
       const route = this.routes.find((r) => r.method === req.method && r.pattern.test(url.pathname));
       if (!route) return json(res, 404, { error: { message: `no route ${req.method} ${url.pathname}`, type: "not_found" } });
-      const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" ? await readBody(req) : undefined;
+      const writes = req.method === "POST" || req.method === "PUT" || req.method === "PATCH";
+      if (writes && this.draining) return json(res, 503, { error: { message: "Carl is shutting down; try again in a moment", type: "unavailable" } });
+      const body = writes ? await readBody(req) : undefined;
       await route.handler(req, res, url, body);
     } catch (e) {
       const err = e as Error & { status?: number };
@@ -135,12 +144,15 @@ export class ApiServer {
     const text = typeof lastUser.content === "string" ? lastUser.content : lastUser.content.filter((c: any) => c && typeof c === "object" && c.type === "text" && typeof c.text === "string").map((c: any) => c.text).join("\n");
     const conversation = String(req.headers["x-carl-conversation"] ?? body.user ?? "default");
     const key = conversation.includes(":") ? conversation : `api:${conversation}`;
+    if (key.length > 160) throw Object.assign(new Error("the conversation name is too long (max 160 characters)"), { status: 400 });
     this.metrics.messages++;
     const id = `chatcmpl-${Date.now().toString(36)}`;
     const created = Math.floor(Date.now() / 1000);
     if (body.stream) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      let sent = 0;
+      const quiet = sseKeepAlive(res);
+      let sent = ""; // of the message being written
+      let spoke = false;
       const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
         res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: this.cfg.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
       chunk({ role: "assistant" });
@@ -153,18 +165,27 @@ export class ApiServer {
         const result = await this.brain.ask(key, { text, source: "api" }, {
           onRunStart: (id) => { myRun = id; if (closed) void this.brain.stop(key, id); },
           onMessageStart: () => {
-            if (messages++ > 0 && sent > 0) chunk({ content: "\n\n" });
-            sent = 0;
+            if (messages++ > 0 && sent) chunk({ content: "\n\n" });
+            sent = "";
           },
           onText: (t) => {
-            if (t.length > sent) chunk({ content: t.slice(sent) }), (sent = t.length);
+            // The text can also get shorter (a reasoning block that closes goes): what follows it must still all be sent.
+            const from = t.startsWith(sent) ? sent.length : commonPrefix(t, sent);
+            if (t.length > from) { chunk({ content: t.slice(from) }); spoke = true; }
+            sent = t;
           },
         });
+        // What was not streamed as it was written: a work group's reply, or the note under one that was cut off.
+        const said = sent.trim();
+        if (!spoke && result.text) chunk({ content: result.text });
+        else if (said && result.text.length > said.length && result.text.startsWith(said)) chunk({ content: result.text.slice(said.length) });
         if (!result.ok) chunk({ content: `\n\n[${result.aborted ? "stopped" : `error: ${result.error}`}]` });
         chunk({}, result.ok ? "stop" : "error");
       } catch (e) {
         chunk({ content: `\n\n[error: ${(e as Error).message}]` }, "error");
         this.log.error("streamed chat failed", { key, error: (e as Error).message });
+      } finally {
+        quiet();
       }
       res.write("data: [DONE]\n\n");
       res.end();
@@ -197,47 +218,50 @@ export function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
+/**
+ * An event stream with nothing to say for a while (a long tool run) looks dead to the proxies and phones in between: a comment
+ * line, which clients ignore, keeps it open. Returns the function that ends it.
+ */
+export function sseKeepAlive(res: ServerResponse, everyMs = 15_000): () => void {
+  const timer = setInterval(() => { if (!res.writableEnded && !res.destroyed) res.write(": waiting\n\n"); }, everyMs);
+  timer.unref();
+  const stop = () => clearInterval(timer);
+  res.on("close", stop);
+  return stop;
+}
+
+function commonPrefix(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
 function readRaw(req: IncomingMessage, max = MAX_BODY): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const parts: Buffer[] = [];
     req.on("data", (b: Buffer) => {
       size += b.length;
-      if (size > max) {
-        reject(Object.assign(new Error("request body too large"), { status: 413 }));
-        req.destroy();
-        return;
-      }
-      parts.push(b);
+      if (size <= max) return void parts.push(b);
+      parts.length = 0;
+      reject(Object.assign(new Error("request body too large"), { status: 413 }));
+      // The rest is let go by, not cut off: a client still sending would see a dead connection instead of the 413. Not for ever.
+      if (size > max + 4 * MAX_BODY) req.destroy();
     });
     req.on("end", () => resolve(Buffer.concat(parts)));
     req.on("error", reject);
   });
 }
 
-function readBody(req: IncomingMessage): Promise<any> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const parts: Buffer[] = [];
-    req.on("data", (b: Buffer) => {
-      size += b.length;
-      if (size > MAX_BODY) {
-        reject(Object.assign(new Error("request body too large"), { status: 413 }));
-        req.destroy();
-        return;
-      }
-      parts.push(b);
-    });
-    req.on("end", () => {
-      if (!parts.length) return resolve(undefined);
-      try {
-        resolve(JSON.parse(Buffer.concat(parts).toString("utf8")));
-      } catch {
-        reject(Object.assign(new Error("body is not valid JSON"), { status: 400 }));
-      }
-    });
-    req.on("error", reject);
-  });
+async function readBody(req: IncomingMessage): Promise<any> {
+  const raw = await readRaw(req);
+  if (!raw.length) return undefined;
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("body is not valid JSON"), { status: 400 });
+  }
 }
 
 function matchesEtag(header: string | undefined, etag: string): boolean {

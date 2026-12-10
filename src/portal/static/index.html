@@ -33,12 +33,13 @@
 
   <main>
     <section id="view-chat" class="view chat">
-      <aside class="conversations" aria-label="Conversations">
+      <aside id="conversations" class="conversations" aria-label="Conversations">
         <button id="new-conversation" class="quiet">New conversation</button>
         <ul id="conversation-list"></ul>
       </aside>
       <div class="thread">
         <header class="thread-head">
+          <button id="conversations-toggle" class="quiet" aria-expanded="false" aria-controls="conversations">Chats</button>
           <h2 id="thread-title">web:main</h2>
           <button id="thread-reset" class="quiet" title="Start a fresh session for this conversation">Fresh session</button>
         </header>
@@ -54,7 +55,7 @@
     <section id="view-schedules" class="view" hidden>
       <h2>Schedules</h2>
       <table class="table">
-        <thead><tr><th>Name</th><th>When</th><th>Kind</th><th>Next</th><th>Last</th><th></th></tr></thead>
+        <thead><tr><th scope="col">Name</th><th scope="col">When</th><th scope="col">Kind</th><th scope="col">Next</th><th scope="col">Last</th><th scope="col" aria-label="Actions"></th></tr></thead>
         <tbody id="schedule-rows"></tbody>
       </table>
       <form id="schedule-form" class="stack">
@@ -76,12 +77,12 @@
       <div class="columns">
         <div>
           <h3>Self</h3>
-          <textarea id="self" rows="12"></textarea>
+          <textarea id="self" class="document" rows="12" aria-label="Self"></textarea>
           <button data-save="self">Save Self</button>
           <h3>Persona</h3>
-          <textarea id="persona" rows="16"></textarea>
+          <textarea id="persona" class="document" rows="16" aria-label="Persona"></textarea>
           <button data-save="persona">Save Persona</button>
-          <p class="note" id="psyche-note"></p>
+          <p class="note" id="psyche-note" role="status"></p>
         </div>
         <div>
           <h3>Lessons <small id="lessons-when"></small></h3>
@@ -115,7 +116,7 @@
         <div class="update-rows">
           <label class="update-row">Check for updates automatically<input type="checkbox" class="switch" id="update-check-toggle" checked></label>
           <label class="update-row">Install updates automatically<input type="checkbox" class="switch" id="update-auto-toggle"></label>
-          <div class="update-row"><span id="update-version"></span><button id="update-check-now" class="quiet">Check Now</button></div>
+          <div class="update-row"><span id="update-version"></span><button id="update-check-now" class="quiet">Check now</button></div>
         </div>
         <p id="update-result" class="note" role="status" hidden></p>
       </section>
@@ -125,6 +126,7 @@
     </section>
   </main>
 </div>
+<p id="notice" class="notice" role="alert" hidden></p>
 <script src="/app.js" type="module"></script>
 </body>
 </html>

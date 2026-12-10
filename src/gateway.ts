@@ -89,6 +89,7 @@ export class Gateway {
   readonly startedAt = new Date();
   private statusTimer?: NodeJS.Timeout;
   private stopping = false;
+  get isStopping(): boolean { return this.stopping; }
   private readonly plugins: GatewayPlugin[] = [];
   private readonly pidFile: string;
   exitCode = 0;
@@ -237,13 +238,18 @@ export class Gateway {
     if (this.stopping) return;
     this.stopping = true;
     this.log.info("carl stopping", { reason });
-    await this.scheduler.stop(reason);
-    await this.telegram?.stop();
-    await this.slack?.stop();
-    await this.discord?.stop();
-    await this.brain.shutdown();
-    await this.api?.stop();
-    this.hooks?.journal.close();
+    // One part that cannot stop must not keep the rest from it: the model and MCP processes would be left running.
+    const step = async (name: string, fn: () => unknown) => {
+      try { await fn(); } catch (e) { this.log.error("stopping one part failed", { part: name, error: (e as Error).message }); }
+    };
+    await step("api requests", () => this.api?.drain());
+    await step("schedules", () => this.scheduler.stop(reason));
+    await step("telegram", () => this.telegram?.stop());
+    await step("slack", () => this.slack?.stop());
+    await step("discord", () => this.discord?.stop());
+    await step("conversations", () => this.brain.shutdown());
+    await step("api", () => this.api?.stop());
+    await step("hooks", () => this.hooks?.journal.close());
     for (const p of this.plugins) {
       try {
         await p.stop?.();

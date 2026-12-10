@@ -24,6 +24,16 @@ export function sandboxAvailable(): boolean {
 
 /** Seatbelt matches real paths (/var is /private/var on macOS): resolve the deepest existing ancestor. */
 export function canonical(p: string): string {
+  const known = resolved?.get(p);
+  if (known !== undefined) return known;
+  const real = canonicalNow(p);
+  resolved?.set(p, real);
+  return real;
+}
+/** Paths resolved while one profile is written: it names the same folders hundreds of times. */
+let resolved: Map<string, string> | undefined;
+
+function canonicalNow(p: string): string {
   let head = resolve(p);
   try { return realpathSync(head); } catch {}
   const tail: string[] = [];
@@ -288,6 +298,11 @@ export interface ProfileInput {
 
 /** Seatbelt profile text. Later rules win, so the working areas are re-allowed after CARL_HOME is denied. */
 export function buildProfile(cfg: CarlConfig, input: ProfileInput = { controlPlane: [], apiPorts: [] }): string {
+  resolved = new Map();
+  try { return profileText(cfg, input); } finally { resolved = undefined; }
+}
+
+function profileText(cfg: CarlConfig, input: ProfileInput): string {
   const secrets = secretFiles(cfg);
   const startup = [".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile"].map((f) => join(homedir(), f));
   // The working areas stay writable inside, but cannot themselves be renamed or swapped for a symlink.

@@ -4,7 +4,7 @@ import { shutdownHardTimeoutMs, UPDATE_RESTART_MAX_WAIT_MS } from "./shutdown.ts
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { carlHome, ConfigError, ensureHome, loadConfig, mcpFile, secret } from "./config.ts";
 import { Log } from "./log.ts";
 import { COMMIT, VERSION } from "./version.ts";
@@ -237,24 +237,29 @@ telegram ${s.telegram?.state}${s.telegram?.error ? ` (${s.telegram.error})` : ""
 
 async function doctor(): Promise<number> {
   let failed = 0;
+  // Most checks wait for a network or another program: they all start at once, and are printed in the order written here.
+  const lines: (string | Promise<string>)[] = [];
+  const say = (line: string) => { lines.push(line); };
+  const print = async () => { for (let line; (line = lines.shift()) !== undefined;) console.log(await line); };
   // A fallback's login is reported but does not fail the check; the primary model's login must work.
   const check = async (name: string, fn: () => Promise<string> | string, soft = false) => {
-    try {
-      console.log(`ok    ${name}: ${await fn()}`);
-    } catch (e) {
-      if (soft) {
-        console.log(`warn  ${name}: ${(e as Error).message}`);
-        return;
+    const line = (async () => {
+      try {
+        return `ok    ${name}: ${await fn()}`;
+      } catch (e) {
+        if (!soft) failed++;
+        return `${soft ? "warn " : "FAIL "} ${name}: ${(e as Error).message}`;
       }
-      failed++;
-      console.log(`FAIL  ${name}: ${(e as Error).message}`);
-    }
+    })();
+    lines.push(line);
+    await line;
   };
   let cfg: ReturnType<typeof loadConfig> | undefined;
   await check("config", () => {
     cfg = loadConfig();
     return `${cfg.home}/carl.json`;
   });
+  await print();
   if (!cfg) return 1;
   const c = cfg;
   const [{ Brain }, { Psyche }, { TelegramApi }, { resolveClaude }, { probeProvider }, { checkLocalModel, LOCAL_PROVIDER }] = await Promise.all([
@@ -272,31 +277,40 @@ async function doctor(): Promise<number> {
     const m = brain.model(c.model);
     return `${c.model} (window ${m.contextWindow.toLocaleString()} tokens; Carl compacts at ${Math.min(c.contextBudget, m.contextWindow).toLocaleString()})`;
   });
+  await print();
+  /** Per provider: two of its models in the chain share one login, checked once. */
+  const logins = new Map<string, Promise<string>>();
+  const login = (provider: string, fn: () => Promise<string>) => {
+    const known = logins.get(provider) ?? fn();
+    logins.set(provider, known);
+    return known;
+  };
   for (const [i, ref] of [c.model, ...c.fallbackModels].entries()) {
     const metered = c.meteredFallbackModels.includes(ref);
     const provider = ref.split("/")[0].trim();
     if (!provider) {
-      if (i === 0) console.log('skip  login: set "model" first; then sign in with `carl login <provider>`');
-      else console.log(`warn  login: fallbackModels[${i - 1}] has no provider`);
+      if (i === 0) say('skip  login: set "model" first; then sign in with `carl login <provider>`');
+      else say(`warn  login: fallbackModels[${i - 1}] has no provider`);
       continue;
     }
-    await check(`login ${provider}${metered ? " (pay-per-use)" : ""}`, async () => {
+    void check(`login ${provider}${metered ? " (pay-per-use)" : ""}`, () => login(provider, async () => {
       if (provider === "claude-code") {
         const dirs = c.claude.configDirs.length ? c.claude.configDirs : [undefined];
-        const lines: string[] = [];
-        for (const dir of dirs) {
+        const accounts = await Promise.allSettled(dirs.map(async (dir) => {
           const env: NodeJS.ProcessEnv = { ...process.env };
           const isDefault = !dir || dir.replace(/\/+$/, "") === join(process.env.HOME ?? "", ".claude");
           if (isDefault) delete env.CLAUDE_CONFIG_DIR; else env.CLAUDE_CONFIG_DIR = dir;
           const bin = resolveClaude(c.claude.command, env);
           if (!bin) throw new Error("the claude CLI is not installed (npm install -g @anthropic-ai/claude-code)");
-          const out = spawnSync(bin, ["auth", "status"], { env, encoding: "utf8", timeout: 20_000 });
+          const out = await new Promise<{ ok: boolean; stdout: string }>((done) => {
+            execFile(bin, ["auth", "status"], { env, encoding: "utf8", timeout: 20_000 }, (e, stdout) => done({ ok: !e, stdout })).stdin?.end();
+          });
           let status: any = {};
           try { status = JSON.parse(out.stdout); } catch {}
-          if (out.status !== 0 || status.loggedIn === false) throw new Error(`${dir ?? "default"}: not logged in (run \`${isDefault ? "" : `CLAUDE_CONFIG_DIR=${dir} `}claude auth login\`)`);
-          lines.push(`${dir ?? "default"}${status.subscriptionType ? ` (${status.subscriptionType})` : ""}`);
-        }
-        return `Claude Code logged in: ${lines.join(", ")}`;
+          if (!out.ok || status.loggedIn === false) throw new Error(`${dir ?? "default"}: not logged in (run \`${isDefault ? "" : `CLAUDE_CONFIG_DIR=${dir} `}claude auth login\`)`);
+          return `${dir ?? "default"}${status.subscriptionType ? ` (${status.subscriptionType})` : ""}`;
+        }));
+        return `Claude Code logged in: ${accounts.map((a) => { if (a.status === "rejected") throw a.reason; return a.value; }).join(", ")}`;
       }
       // Codex grants rotate: a saved login can parse yet its refresh token is dead.
       // Refresh through the SDK here so doctor reports the broken account by name.
@@ -307,19 +321,19 @@ async function doctor(): Promise<number> {
       const available = brain.listModels().filter((m) => m.startsWith(provider + "/"));
       if (!available.length) throw new Error(`no credentials for ${provider} in ${c.agentDir}/auth.json (sign in with \`carl login ${provider}\`)`);
       return `${provider} signed in`;
-    }, i > 0);
+    }), i > 0);
     if (provider === LOCAL_PROVIDER) {
       // A local model is up only when its manager lets it start: say whether it would now. Never fails the check (a hold is routine).
       const id = ref.slice(provider.length + 1);
       const r = checkLocalModel(id);
-      console.log(`${r.ok ? "ok  " : "warn"}  local ${ref}: ${r.detail}`);
+      say(`${r.ok ? "ok  " : "warn"}  local ${ref}: ${r.detail}`);
     }
   }
   // A chain of plans alone stops answering when every plan is used up: say so, and how to add a paid last link.
   if (c.model && !c.meteredFallbackModels.length)
-    console.log('warn  fallbacks: every model is a subscription plan; when all are used up Carl stops answering. Add a pay-per-use fallback last (`carl login <provider> --api-key`) and list it in "meteredFallbackModels".');
+    say('warn  fallbacks: every model is a subscription plan; when all are used up Carl stops answering. Add a pay-per-use fallback last (`carl login <provider> --api-key`) and list it in "meteredFallbackModels".');
   if (c.telegram.enabled) {
-    await check("telegram", async () => {
+    void check("telegram", async () => {
       const token = secret(c.home, c.telegram.tokenEnv, c.envFiles);
       if (!token) throw new Error(`${c.telegram.tokenEnv} is not set`);
       const me = await new TelegramApi(token, c.telegram.apiBase).getMe();
@@ -328,7 +342,7 @@ async function doctor(): Promise<number> {
     });
   }
   if (c.slack.enabled) {
-    await check("slack", async () => {
+    void check("slack", async () => {
       const token = secret(c.home, c.slack.botTokenEnv, c.envFiles);
       if (!token) throw new Error(`${c.slack.botTokenEnv} is not set`);
       const app = secret(c.home, c.slack.appTokenEnv, c.envFiles);
@@ -340,7 +354,7 @@ async function doctor(): Promise<number> {
     });
   }
   if (c.discord.enabled) {
-    await check("discord", async () => {
+    void check("discord", async () => {
       const token = secret(c.home, c.discord.tokenEnv, c.envFiles);
       if (!token) throw new Error(`${c.discord.tokenEnv} is not set`);
       const { discordMe } = await import("./setup.ts");
@@ -348,30 +362,31 @@ async function doctor(): Promise<number> {
       return "token valid";
     });
   }
-  await check("updates", async () => {
+  void check("updates", async () => {
     const { checksEnabled, latestRelease, isNewer } = await import("./update.ts");
     if (!checksEnabled(c)) return "checks off (update.check false, CARL_OFFLINE or CARL_NO_UPDATE_CHECK)";
     const rel = await latestRelease();
     return isNewer(rel.version, VERSION) ? `${rel.version} available (you run ${VERSION}): carl update` : `${VERSION} is the latest`;
   }, true);
   if (c.api.enabled) {
-    await check("api key", () => {
+    void check("api key", () => {
       const key = secret(c.home, c.api.keyEnv, c.envFiles);
       if (!key) throw new Error(`${c.api.keyEnv} is not set`);
       if (key.length < 16) throw new Error(`${c.api.keyEnv} must be at least 16 characters`);
       return `${c.api.keyEnv} set; listening on ${c.api.host}:${c.api.port}`;
     });
   }
-  for (const f of c.contextFiles) await check("context file", () => { if (!existsSync(f)) throw new Error(`${f} is missing`); return f; });
-  for (const d of c.skills) await check("skills dir", () => { if (!existsSync(d)) throw new Error(`${d} is missing`); return d; });
-  if (c.stt) await check("speech-to-text", () => { if (!existsSync(c.stt![0])) throw new Error(`${c.stt![0]} is missing`); return c.stt!.join(" "); });
-  if (c.ultravox) await check("ultravox", async () => {
+  for (const f of c.contextFiles) void check("context file", () => { if (!existsSync(f)) throw new Error(`${f} is missing`); return f; });
+  for (const d of c.skills) void check("skills dir", () => { if (!existsSync(d)) throw new Error(`${d} is missing`); return d; });
+  if (c.stt) void check("speech-to-text", () => { if (!existsSync(c.stt![0])) throw new Error(`${c.stt![0]} is missing`); return c.stt!.join(" "); });
+  if (c.ultravox) void check("ultravox", async () => {
     const { Ultravox } = await import("./ultravox.ts");
     const uv = new Ultravox(c, () => brain.shellSandbox);
     const { control, version } = await uv.ready();
     return `${control} ${version}, model ${uv.model()}`;
   });
-  await check("mcp", () => (existsSync(mcpFile(c)) ? `${mcpFile(c)} (servers via codemode)` : "no mcp.json (no MCP servers)"));
+  void check("mcp", () => (existsSync(mcpFile(c)) ? mcpFile(c) : "no mcp.json (no MCP servers)"));
+  await print();
   await brain.shutdown(); // removes its state/run/<pid> folder
   return failed ? 1 : 0;
 }

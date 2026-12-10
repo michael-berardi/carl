@@ -6,7 +6,7 @@
 // is a search, not a shutdown. Quoting and backslashes are removed before matching. Anything that hides the
 // real command (eval, sh -c, interpreters with inline code, a variable as the verb, base64 decoding) asks first.
 import { spawn } from "node:child_process";
-import { constants as fsc, existsSync, realpathSync } from "node:fs";
+import { constants as fsc, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { detectSupportedImageMimeTypeFromFile, type ExtensionAPI, type InlineExtension } from "./tool-types.ts";
@@ -470,6 +470,7 @@ export function guardedFileOps(rules: GuardRules & { sandboxProfile?: string }) 
     },
     mkdir: async (dir: string) => {
       check(dir);
+      try { if (statSync(dir).isDirectory()) return; } catch { /* missing, or not ours to see: mkdir says which */ }
       if (profile) return void (await sandboxed(profile, ["/bin/mkdir", "-p", dir]));
       await (await import("node:fs/promises")).mkdir(dir, { recursive: true });
     },

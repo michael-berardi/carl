@@ -97,6 +97,7 @@ export function mountHooks(api: ApiServer, gw: Gateway, hooks: Record<string, Ho
     // Deliveries of one hook run one at a time; each starts a fresh session.
     const previous = chains.get(name) ?? Promise.resolve();
     const next = previous.then(async () => {
+      if (gw.isStopping) return; // not begun: it stays accepted, and the next start runs it
       journal.mark(id, "running");
       try {
         await gw.brain.reset(key);
@@ -109,6 +110,7 @@ export function mountHooks(api: ApiServer, gw: Gateway, hooks: Record<string, Ho
         if (!silent && hook.deliver !== "none" && out.trim()) await gw.send(hook.deliver, `**${name}**\n\n${out}`);
         journal.mark(id, result.ok ? "done" : "failed", result.ok ? undefined : result.error ?? "stopped");
       } catch (e) {
+        if (gw.isStopping) return; // as above: it is the shutdown that failed it
         journal.mark(id, "failed", (e as Error).message);
         gw.log.error("hook run failed", { hook: name, id, error: (e as Error).message });
       }

@@ -33,7 +33,7 @@ The check runs while the command runs, so it never delays it. Nothing is printed
 
 The gateway checks on its own daily timer, never at startup, and sends the home chat the release notes with **Update now**, **Skip this version** and, while automatic installs are off, **Turn on automatic updates**. If the buttons cannot be sent, the message lists `/update`, `/update skip` and `/update auto on` instead; `/update check` reports without installing.
 
-The web app's Status page shows a banner with **Install Update**, **Remind Me Later** (hides it for a day) and **Skip This Version**, the release notes, and an unchecked **Automatically download and install updates in the future** box. Below it, the Updates rows: "Check for updates automatically" (on by default), "Install updates automatically" (off by default), then the current version with **Check Now**.
+The web app's Status page shows a banner with **Install Update**, **Remind Me Later** (hides it for a day) and **Skip This Version**, the release notes, and an unchecked **Automatically download and install updates in the future** box. Below it, the Updates rows: "Check for updates automatically" (on by default), "Install updates automatically" (off by default), then the current version with **Check now**.
 
 ## Automatic installs
 

@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.28.2 (2026-12-10)
+
+- **Updated bundled runtime to Gauss `v0.4.1`** (faster module load, 125× faster Anthropic SSE scanning, 3× faster compaction, 10× faster background bash completion, clean redacted API errors).
+- **Performance & reliability hardening (`src/brain.ts`, `src/cli-main.ts`, `src/mcp-client.ts`, `src/sandbox.ts`, `src/server.ts`, `src/gateway.ts`, `src/scheduler.ts`, `src/reply-text.ts`).** `carl doctor` runs up to 4.7× faster, sandboxed reads/writes are 2× faster, 200k-char streamed reply CPU drops 20× (~370 ms → 18 ms), MCP servers run in their own process group for leak-free cleanup, output caps prevent unbounded MCP payloads, and shutdown/API handling cleanly covers 413/400/503 responses, `/stop` message preservation, content-filter fallback, local prompt date, and surrogate-safe truncation.
+- **Web portal visual & UX polish (`src/portal/static/*`, `src/portal/api.ts`).** Log timestamps display in local time with clean structured formatting, narrow schedule cards label Next/Last with bold names and distinct status/Remove styling, desktop chat caps column width with aligned Send edge and empty state, narrow chat gives messages 72% of viewport height with zero horizontal overflow, Status removes duplicate version display and fixes fallback wrapping, and unsafe markdown/hidden errors are hardened.
+
 ## 0.28.1 (2026-12-10)
 
 - **Send `x-opencode-session` and `x-opencode-client` headers to `opencode.ai` endpoints (`src/model-registry.ts`, `src/brain.ts`).** Endpoints on `opencode.ai` require a session routing header (`x-opencode-session`) and rejected requests with HTTP 400 `MissingSessionID` after the Gauss migration. Carl now attaches the conversation's session ID (or a fresh UUID for one-shot calls) whenever the resolved `baseUrl` targets `opencode.ai`, while respecting explicit operator overrides.

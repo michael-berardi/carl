@@ -4,14 +4,17 @@
 # bin/, and the owner-report guard checks that the running gateway is exactly that executable); otherwise node from PATH.
 # The path Carl was started through, before links resolve: self-update moves that link (src/update.ts).
 export CARL_ENTRY="$0"
-self=$(/usr/bin/readlink -f "$0" 2>/dev/null || echo "$0")
-here=$(cd "$(/usr/bin/dirname "$self")" && pwd -P)
+# Shell built-ins where they will do: every program started here is paid for again by every command.
+self=$0
+if [ -L "$self" ]; then self=$(/usr/bin/readlink -f "$self" 2>/dev/null || echo "$0"); fi
+case $self in */*) ;; *) self=./$self ;; esac
+here=$(CDPATH= cd -- "${self%/*}" && pwd -P)
+root=${here%/*}
 node=node
-root=$(cd "$here/.." && pwd -P)
 if [ -e "$root/node" ] || [ -L "$root/node" ]; then
   # A release's own runtime is there: use it by its canonical path (the owner-report guard compares the running process
   # with <release>/node exactly, so never "bin/../node"), or stop with the cause; never fall back to another Node silently.
   if [ -f "$root/node" ] && [ -x "$root/node" ]; then node="$root/node"
   else echo "carl: $root/node exists but is not an executable file (broken link?); reinstall this release" >&2; exit 127; fi
 fi
-exec "$node" --experimental-strip-types --no-warnings=ExperimentalWarning "$here/../src/main.ts" "$@"
+exec "$node" --experimental-strip-types --no-warnings=ExperimentalWarning "$root/src/main.ts" "$@"

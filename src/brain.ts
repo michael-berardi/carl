@@ -29,7 +29,7 @@ import { cooldownMs, createRouter, isExhaustion, isTransientFailure, nameLocalCa
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
 import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
-import { isSilentReply, SILENT_TOKEN, stripReasoningTags } from "./reply-text.ts";
+import { isSilentReply, mayHoldReasoningTag, SILENT_TOKEN, stripReasoningTags } from "./reply-text.ts";
 import { checkToolArgs } from "./tool-args.ts";
 import { webFetchTool } from "./web-fetch.ts";
 import { CarlModelRegistry } from "./model-registry.ts";
@@ -185,6 +185,8 @@ interface Conversation {
   busy: boolean;
   /** A compaction is running: there is no turn to steer into, so every caller waits. */
   compacting?: boolean;
+  /** The run's last turn is over and it is only finishing up: a message steered in now would be read by nobody. */
+  settling?: boolean;
   lastActivity: number;
   source: Inbound["source"];
   /** The operator's latest message when this is their attended chat (telegram or the local CLI); never set by schedules or the API. */
@@ -208,12 +210,32 @@ interface Conversation {
 }
 
 const IDLE_DISPOSE_MS = 30 * 60_000;
+const SHUTTING_DOWN = "Carl is shutting down; send it again in a moment";
 /** Model calls one message may take. A long job needs far more than a chat; this only ends one that will never finish. */
 const MAX_STEPS = 500;
 /** How often a call is repeated on the same model after a passing failure (an outage, a dropped connection). */
 const MAX_RETRIES = 3;
 /** The transcript in use, transcripts a reset put aside, and the sessions of releases before 0.28. */
 const SESSION_FILE = /^transcript(?:-[\w-]+)?\.json$|\.jsonl$/;
+
+/** Today in the host's own time zone, as the schedules keep it (toISOString would say tomorrow every evening west of Greenwich). */
+function localDate(now = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+}
+const CURRENT_DATE = /^- Current date: \d{4}-\d{2}-\d{2}\./m;
+
+/** Remove the state/run/<pid> folders of commands that ended without clearing up (a failed start, a kill). */
+function sweepRunFolders(runRoot: string): void {
+  let names: string[];
+  try { names = readdirSync(runRoot); } catch { return; }
+  for (const name of names) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try { process.kill(Number(name), 0); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") rmSync(join(runRoot, name), { recursive: true, force: true });
+    }
+  }
+}
 
 /** The nearest folder above `file` that holds a package.json, when it is not the home folder or a filesystem root. */
 function packageRoot(file: string): string | undefined {
@@ -371,9 +393,9 @@ export class Brain extends EventEmitter {
     return this.runtime.hasConfiguredAuth(provider);
   }
 
-  private nextFallback(failed: string): string | undefined {
+  private nextFallback(failed: string, refused?: ReadonlySet<string>): string | undefined {
     for (const ref of [this.effectivePrimary(), ...this.fallbackRefs]) {
-      if (ref === failed) continue;
+      if (ref === failed || refused?.has(ref)) continue;
       if ((this.routerState.get(ref) ?? 0) > Date.now()) continue;
       if (!this.usableModel(ref)) continue;
       return ref;
@@ -509,6 +531,7 @@ export class Brain extends EventEmitter {
     mkdirSync(this.engineDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.cfg.workspace, { recursive: true, mode: 0o700 });
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    sweepRunFolders(join(this.cfg.home, "state", "run"));
     process.chdir(this.stateDir);
 
     const opEnv = { ...process.env, PATH: operatorPath() };
@@ -683,7 +706,7 @@ export class Brain extends EventEmitter {
 - Delegate long or parallel work instead of doing it all in this conversation, when a delegation tool or CLI is available.
 - Load a skill (read its SKILL.md) before specialised work that matches its description.
 - Record operator decisions with decision_log when they make one that matters; record your own failures with shadow_note.${this.cfg.asks ? `\n- You have open asks (ask_open) when people owe answers. While an ask is open, ${this.cfg.name} forwards the askee's group messages without needing a mention; if a message is unrelated to the ask and not for you, reply with only \`${SILENT_TOKEN}\`. When a message answers an ask, record each answer with ask_answer, ask a short follow-up for anything unclear or missing, and once all are answered run ask_finish and tell them the work is starting.` : ""}
-- Current date: ${new Date().toISOString().slice(0, 10)}.${this.cfg.skills.length ? `\n- More skills than those listed live in ${this.cfg.skills.join(", ")} (one directory per skill, SKILL.md inside); look there when a task needs specialised know-how.` : ""}`);
+- Current date: ${localDate()}.${this.cfg.skills.length ? `\n- More skills than those listed live in ${this.cfg.skills.join(", ")} (one directory per skill, SKILL.md inside); look there when a task needs specialised know-how.` : ""}`);
 
     const workNote = key === undefined ? undefined : this.groupWorkNote(key);
     if (workNote) parts.push(workNote);
@@ -828,6 +851,21 @@ export class Brain extends EventEmitter {
   }
 
   private async createConversation(key: string, source: Inbound["source"], fresh: boolean, inMemory = false): Promise<Conversation> {
+    if (this.closing) throw new Error(SHUTTING_DOWN);
+    const opened: { mcpHub?: McpHub } = {};
+    try {
+      const convo = await this.buildConversation(key, source, fresh, inMemory, opened);
+      if (!this.closing) return convo;
+      await this.closeConversation(convo); // the shutdown has already closed the others
+      throw new Error(SHUTTING_DOWN);
+    } catch (e) {
+      // The MCP servers it had started would otherwise run on for nobody, one more set for every message that fails.
+      await opened.mcpHub?.close().catch(() => {});
+      throw e;
+    }
+  }
+
+  private async buildConversation(key: string, source: Inbound["source"], fresh: boolean, inMemory: boolean, opened: { mcpHub?: McpHub }): Promise<Conversation> {
     const dir = sessionDir(this.cfg.home, key);
     if (!inMemory) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -867,7 +905,7 @@ export class Brain extends EventEmitter {
         if (this.cfg.trustedMcp.includes(s.name)) s.config = { ...s.config, cwd: s.config.cwd ?? this.stateDir };
         else s.config = sandboxMcpServer(this.cfg, this.sandboxProfile, { ...s.config, command: cmd, cwd: s.config.cwd ?? this.cfg.workspace });
       }
-      mcpHub = new McpHub();
+      mcpHub = opened.mcpHub = new McpHub();
       await mcpHub.start(loaded, (msg, data) => this.log.warn(msg, data));
       const mcpTools = mcpHub.buildToolDefinitions(async (wireName, input) => {
         const event = { toolName: wireName, input };
@@ -1179,6 +1217,7 @@ export class Brain extends EventEmitter {
 
   /** Send a message. While a run is going it is steered into that run; the steered call resolves immediately. */
   async ask(key: string, input: Inbound, sink: ReplySink = {}): Promise<RunResult> {
+    if (this.closing) throw new Error(SHUTTING_DOWN);
     let convo = await this.get(key, input.source);
     convo.lastActivity = Date.now();
     const text = input.preface ? `${input.preface}\n\n---\n\n${input.text}` : input.text;
@@ -1186,7 +1225,8 @@ export class Brain extends EventEmitter {
       const prev = convo.session.getLastAssistantText() ?? "";
       this.psyche.recordShadow({ kind: "correction", conversation: key, summary: input.text.replace(/\s+/g, " ").slice(0, 300), evidence: prev.slice(-1_000) });
     }
-    while (convo.busy && convo.pending && (input.source !== "telegram" || convo.compacting)) {
+    // A run that is being stopped, or has said its last word, reads no more messages: what comes now gets a run of its own.
+    while (convo.busy && convo.pending && (input.source !== "telegram" || convo.compacting || convo.settling || convo.stopRequested)) {
       await convo.pending.catch(() => {});
       if (this.conversations.get(key) !== convo) {
         convo = await this.get(key, input.source);
@@ -1216,7 +1256,8 @@ export class Brain extends EventEmitter {
   }
 
   private async resolveSystemPromptForTurn(convo: Conversation, spec: ModelSpec): Promise<string> {
-    let prompt = convo.baseSystemPrompt;
+    // A conversation in daily use is never reopened: without this it would keep the date it was opened on.
+    let prompt = convo.baseSystemPrompt = convo.baseSystemPrompt.replace(CURRENT_DATE, `- Current date: ${localDate()}.`);
     const guidance = guidanceFor(spec, this.cfg.modelGuidance);
     if (guidance && !prompt.includes(guidance)) {
       prompt = `${prompt}\n\n<model_guidance>\n${guidance}\n</model_guidance>`;
@@ -1237,11 +1278,16 @@ export class Brain extends EventEmitter {
   private async run(convo: Conversation, text: string, images: ImageContent[] | undefined, sink: ReplySink): Promise<RunResult> {
     const started = Date.now();
     convo.stopRequested = false;
+    convo.settling = false;
     convo.runId = (convo.runId ?? 0) + 1;
     convo.fallbackHops = 0;
     sink.onRunStart?.(convo.runId);
 
     let live = "";
+    let tagged = false; // a reasoning tag has begun in `live`: only then is all of it searched again with every delta
+    let liveEnd = "";
+    /** Models whose input filter refused this turn: not benched, but not asked the same thing twice. */
+    const refusedInput = new Set<string>();
     let toolCalls = 0;
     const completedTools: string[] = [];
     const workGroup = isWorkGroup(this.cfg, convo.key);
@@ -1262,13 +1308,18 @@ export class Brain extends EventEmitter {
 
     convo.runListener = (ev: any) => {
       if (ev.type === "turn_start") {
-        live = "";
-        attemptStreamedText = false;
+        live = liveEnd = "";
+        tagged = attemptStreamedText = false;
         sink.onMessageStart?.();
       } else if (ev.type === "delta" && ev.kind === "text") {
-        live += ev.text || "";
-        if (live.trim()) attemptStreamedText = true;
-        if (!workGroup) sink.onText?.(stripReasoningTags(live));
+        const piece = String(ev.text || "");
+        live += piece;
+        if (!attemptStreamedText && piece.trim()) attemptStreamedText = true;
+        if (!tagged) {
+          tagged = mayHoldReasoningTag(liveEnd + piece);
+          liveEnd = (liveEnd + piece).slice(-8); // a tag may arrive in pieces
+        }
+        if (!workGroup) sink.onText?.(tagged ? stripReasoningTags(live) : live);
       } else if (ev.type === "tool_start") {
         toolCalls++;
         if (!workGroup) sink.onTool?.(ev.name, summarizeArgs(ev.args ?? { command: ev.command }));
@@ -1341,9 +1392,11 @@ export class Brain extends EventEmitter {
         const until = Date.now() + ms;
         if (ms > 0) this.routerState.set(activeRef, until);
         // Only switch when this failed step produced no visible text (a partial answer belongs to the model that wrote it).
-        if (attemptStreamedText || ms <= 0) return null;
+        if (attemptStreamedText) return null;
+        // An input filter judges the message, not the model: another model may well answer it, and this one is not benched.
+        if (ms <= 0) refusedInput.add(activeRef);
         const hops: number = convo.fallbackHops ?? 0;
-        const next = hops < this.fallbackRefs.length ? this.nextFallback(activeRef) : undefined;
+        const next = hops < this.fallbackRefs.length ? this.nextFallback(activeRef, refusedInput) : undefined;
         if (!next) return again();
         convo.fallbackHops = hops + 1;
         this.noteFallback(activeRef, next, named.slice(0, 200), until, "primary model unavailable; retrying the turn on the next model in the fallback chain");
@@ -1395,6 +1448,7 @@ export class Brain extends EventEmitter {
           });
         }
       } finally {
+        convo.settling = true;
         (convo.agent as any).onProviderError = null;
         if (lease.current) {
           this.releaseClaudeProvider(lease.current.spec, lease.current.provider);
@@ -1464,8 +1518,8 @@ export class Brain extends EventEmitter {
 
   /** Start a fresh session for this conversation; the old one stays on disk unless inMemory is requested. */
   async reset(key: string, opts?: { inMemory?: boolean }): Promise<void> {
-    const inflight = this.creating.get(key);
-    if (inflight) await inflight.catch(() => {});
+    // Looked at again after each wait: of several resets that waited together, only one may go on at a time.
+    for (let inflight; (inflight = this.creating.get(key));) await inflight.catch(() => {});
     const convo = this.conversations.get(key);
     this.conversations.delete(key);
     this.closedActivity.delete(key);
@@ -1485,7 +1539,7 @@ export class Brain extends EventEmitter {
     const fresh = await pending;
     if (!this.creating.has(key) || this.creating.get(key) === pending) {
       this.conversations.set(key, fresh);
-    }
+    } else await this.closeConversation(fresh);
   }
 
   async compact(key: string): Promise<string> {
@@ -1612,7 +1666,8 @@ export class Brain extends EventEmitter {
     if (this.sweeper) clearInterval(this.sweeper);
     if (this.storageSweeper) clearInterval(this.storageSweeper);
     this.closing = true; // turns finishing below must not start workers nobody will use
-    const running = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);
+    const running: Promise<unknown>[] = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);
+    running.push(...this.creating.values()); // one still being opened closes itself, and the MCP servers it started
     if (running.length) {
       this.log.info("waiting for running turns before exit", { count: running.length });
       let timer: NodeJS.Timeout | undefined;

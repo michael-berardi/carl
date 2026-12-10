@@ -43,9 +43,14 @@ export function createReadToolDefinition(
     },
     async execute(_id, p) {
       const abs = resolvePath(cwd, String(p.path ?? ""));
-      await opts.operations.access(abs);
-      const mime = opts.operations.detectImageMimeType ? await opts.operations.detectImageMimeType(abs) : null;
-      const buf = await opts.operations.readFile(abs);
+      // Each is a sandboxed process of its own, so they run side by side; what access() says about a file still comes first.
+      const access = opts.operations.access(abs);
+      const kind = opts.operations.detectImageMimeType?.(abs);
+      const content = opts.operations.readFile(abs);
+      for (const p of [kind, content]) p?.catch(() => {});
+      await access;
+      const mime = (await kind) ?? null;
+      const buf = await content;
       if (mime && buf.length > MAX_IMAGE_BYTES) {
         return { content: [{ type: "text", text: `${abs} is a ${(buf.length / 1e6).toFixed(1)} MB image (${mime}), too large to show a model (limit ${MAX_IMAGE_BYTES / 1e6} MB). Make a smaller copy and read that.` }] };
       }

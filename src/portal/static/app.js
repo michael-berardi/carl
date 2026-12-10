@@ -29,76 +29,142 @@ function el(tag, attrs = {}, ...children) {
     if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
     else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children.flat()) if (c !== undefined && c !== null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  for (const c of children.flat(Infinity)) if (c !== undefined && c !== null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return node;
 }
 
-// Minimal Markdown for replies: escape first, then code, bold, italics, links and bullets. Nothing else renders.
+// Minimal Markdown for replies: code, bold, italics, links and bullets, everything escaped. Nothing else renders. Code and
+// link addresses are set apart before the rest, so a "*" inside one is a "*".
 function md(text) {
-  const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const parts = String(text).split(/```(?:[\w+-]*)\n?([\s\S]*?)```/g);
-  return parts.map((part, i) => {
+  const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const words = (t) => esc(t)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w*])\*(?!\s)([^*\n]+)(?<!\s)\*(?!\w)/g, "$1<em>$2</em>");
+  const link = /^\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)$/;
+  const prose = (t) => t.replace(/^[-*] (.*)$/gm, "• $1").split(/(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/).map((s, i) => {
+    if (i % 2 === 0) return words(s);
+    if (s[0] === "`") return `<code>${esc(s.slice(1, -1))}</code>`;
+    const [, label, url] = s.match(link);
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${words(label)}</a>`;
+  }).join("");
+  return String(text).split(/```(?:[\w+-]*\n)?([\s\S]*?)```/g).map((part, i, all) => {
     if (i % 2) return `<pre class="code">${esc(part)}</pre>`;
-    return esc(part)
-      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>")
-      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, label, url) => `<a href="${url.replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer">${label}</a>`)
-      .replace(/^[-*] (.*)$/gm, "• $1");
+    // The line breaks around a block of code are its edges, not empty lines of the text.
+    return prose(part.replace(i ? /^\n/ : "", "").replace(i < all.length - 1 ? /\n$/ : "", ""));
   }).join("");
 }
 function rich(text) { const span = document.createElement("span"); span.innerHTML = md(text); return span; }
 
+/** A log line's time: this browser's own, as everywhere on the page, with the day when it is not today. */
+function clock(iso, now = new Date()) {
+  const d = new Date(iso ?? NaN);
+  if (isNaN(d)) return "";
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toDateString() === now.toDateString() ? t : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${t}`;
+}
 const time = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); };
+
+/** Text that may carry a service's raw JSON, as a person would read it: what the JSON says, without its braces. */
+function plain(text) {
+  const s = String(text);
+  const at = s.search(/\{\s*"/);
+  const said = at < 0 ? null : s.slice(at).match(/"(?:message|error_description|detail|error|code)"\s*:\s*"((?:[^"\\]|\\.)+)("?)/);
+  if (!said) return s;
+  let words = said[1];
+  try { words = JSON.parse(`"${words}"`); } catch {}
+  return s.slice(0, at) + (said[2] ? words : `${words.trimEnd()}…`);
+}
+/** The start of a long text, cut between words where there are any. */
+function clip(text, max) {
+  const all = [...String(text).replace(/\s+/g, " ").trim()];
+  if (all.length <= max) return all.join("");
+  const head = all.slice(0, max - 1).join("");
+  const word = head.lastIndexOf(" ");
+  return `${(word > head.length * 0.6 ? head.slice(0, word) : head).replace(/[\s,;:]+$/, "")}…`;
+}
+/** Any value of a log line, in words. */
+function inWords(v) {
+  if (Array.isArray(v)) return v.map(inWords).join(", ");
+  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${inWords(x)}`).join(", ");
+  return plain(v ?? "none");
+}
 
 // ---- login --------------------------------------------------------------------------------------------------
 function showLogin(error = "") {
+  stopRail(); // or it would come back here every 15 seconds, in the middle of typing the key
+  const already = !$("#login").hidden;
   $("#app").hidden = true;
   $("#login").hidden = false;
   $("#login-error").textContent = error;
-  $("#key").focus();
+  if (!already) $("#key").focus();
 }
-$("#login-form").addEventListener("submit", async (e) => {
+const unauthorized = (err) => err instanceof ApiError && err.message === "unauthorized"; // showLogin has already said so
+async function open() {
+  try { await api("/carl/status"); start(); }
+  catch (err) { if (!unauthorized(err)) showLogin(`Carl is not answering: ${err.message}`); }
+}
+$("#login-form").addEventListener("submit", (e) => {
   e.preventDefault();
   store.key = $("#key").value.trim();
-  try {
-    await api("/carl/status");
-    $("#login").hidden = true;
-    start();
-  } catch (err) {
-    if (!(err instanceof ApiError && err.message === "unauthorized")) $("#login-error").textContent = err.message;
-  }
+  void open();
 });
 
 // ---- navigation ---------------------------------------------------------------------------------------------
 const loaders = { chat: loadChat, schedules: loadSchedules, psyche: loadPsyche, status: loadStatus };
 function show(view) {
-  for (const b of document.querySelectorAll(".rail button")) b.toggleAttribute("aria-current", b.dataset.view === view) || b.removeAttribute("aria-current");
-  for (const b of document.querySelectorAll(".rail button")) if (b.dataset.view === view) b.setAttribute("aria-current", "page");
+  for (const b of document.querySelectorAll(".rail button")) if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   for (const s of document.querySelectorAll(".view")) s.hidden = s.id !== `view-${view}`;
   loaders[view]?.().catch(report);
 }
 for (const b of document.querySelectorAll(".rail button")) b.addEventListener("click", () => show(b.dataset.view));
-function report(err) { if (!(err instanceof ApiError && err.message === "unauthorized")) console.error(err); }
-
-// ---- chat ---------------------------------------------------------------------------------------------------
-let streaming = false;
-
-async function loadChat() {
-  const { data } = await api("/carl/conversations");
-  const list = $("#conversation-list");
-  list.replaceChildren(...data.map((c) => el("li", {}, el("button", { "aria-current": c.key === store.conversation ? "true" : null, onclick: () => openConversation(c.key) }, c.key, el("small", {}, c.busy ? "working" : time(c.updatedAt))))));
-  await openConversation(store.conversation, false);
+let noticeTimer = null;
+/** What went wrong, on the page: an action that fails must not look like one that worked. */
+function report(err) {
+  if (unauthorized(err)) return;
+  $("#notice").textContent = err.message;
+  $("#notice").hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { $("#notice").hidden = true; }, 8_000);
 }
 
-async function openConversation(key, reloadList = true) {
+// ---- chat ---------------------------------------------------------------------------------------------------
+const empty = () => el("li", { class: "empty" }, "No messages yet", el("small", {}, "Write to Carl below to start."));
+/** On a narrow screen the conversations are folded away until asked for; on a wide one they are always there. */
+function listing(on) {
+  $("#view-chat").classList.toggle("listing", on);
+  $("#conversations-toggle").setAttribute("aria-expanded", String(on));
+}
+$("#conversations-toggle").addEventListener("click", () => listing($("#conversations-toggle").getAttribute("aria-expanded") !== "true"));
+
+/** The message being answered: its conversation, its text and its lines on the page, so that looking elsewhere loses nothing. */
+let live = null;
+let opening = 0;
+
+async function loadList() {
+  const { data } = await api("/carl/conversations");
+  // The one on the page is in the list, also before its first message.
+  const rows = data.some((c) => c.key === store.conversation) ? data : [{ key: store.conversation }, ...data];
+  $("#conversation-list").replaceChildren(...rows.map((c) => el("li", {},
+    el("button", { "data-key": c.key, "aria-current": c.key === store.conversation ? "true" : "false", onclick: () => { listing(false); openConversation(c.key).catch(report); } },
+      c.key, el("small", {}, c.busy ? "working" : c.updatedAt ? time(c.updatedAt) : "new")))));
+}
+async function loadChat() {
+  await loadList();
+  await openConversation(store.conversation);
+}
+
+async function openConversation(key) {
+  const mine = ++opening;
   store.conversation = key;
   $("#thread-title").textContent = key;
-  for (const b of document.querySelectorAll("#conversation-list button")) b.setAttribute("aria-current", b.firstChild.textContent === key ? "true" : "false");
+  for (const b of document.querySelectorAll("#conversation-list button")) b.setAttribute("aria-current", b.dataset.key === key ? "true" : "false");
   const { data } = await api(`/carl/conversations/${encodeURIComponent(key)}/messages?limit=200`);
-  $("#messages").replaceChildren(...data.map(line));
+  if (mine !== opening) return; // another was opened while this one loaded
+  // The transcript may already hold the message being answered; its lines here are the newer ones.
+  const at = live?.key === key ? data.findLastIndex((m) => m.role === "user" && m.text.includes(live.text)) : -1;
+  const lines = [...(at < 0 ? data : data.slice(0, at)).map(line), ...(live?.key === key ? live.nodes : [])];
+  $("#messages").replaceChildren(...(lines.length ? lines : [empty()]));
   scrollDown();
-  if (reloadList) void 0;
 }
 
 function line(m) {
@@ -106,27 +172,33 @@ function line(m) {
   return el("li", { class: m.role }, m.role === "assistant" ? rich(m.text) : m.text, m.model && m.role === "assistant" ? el("span", { class: "meta" }, `${m.model.split("/").pop()} · ${time(m.at)}`) : null);
 }
 function scrollDown() { const box = $("#messages"); box.scrollTop = box.scrollHeight; }
+/** Whether the end of the thread is in view: only then does it follow a reply being written. */
+function atEnd() { const box = $("#messages"); return box.scrollHeight - box.scrollTop - box.clientHeight < 80; }
 
 $("#composer").addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = $("#input").value.trim();
-  if (!text || streaming) return;
+  if (!text || live) return;
   $("#input").value = "";
-  $("#messages").append(el("li", { class: "user" }, text));
-  let hasText = false;
+  const key = store.conversation;
+  const question = el("li", { class: "user" }, text);
+  let hasText = false, accepted = false, finished = false;
   const replyText = document.createTextNode("…");
   const reply = el("li", { class: "assistant" }, replyText);
-  $("#messages").append(reply);
+  $("#messages .empty")?.remove();
+  $("#messages").append(question, reply);
   scrollDown();
-  streaming = true;
+  live = { key, text, nodes: [question, reply] };
+  $("#messages").setAttribute("aria-busy", "true"); // a screen reader hears the reply once it is whole
   $("#send").disabled = true;
   $("#stop").hidden = false;
   try {
-    const res = await fetch(`/carl/conversations/${encodeURIComponent(store.conversation)}/messages`, {
+    const res = await fetch(`/carl/conversations/${encodeURIComponent(key)}/messages`, {
       method: "POST", headers: { authorization: `Bearer ${store.key}`, "content-type": "application/json" }, body: JSON.stringify({ text, delta: true }),
     });
     if (res.status === 401) { showLogin("The key was not accepted."); throw new ApiError("unauthorized"); }
     if (!res.ok) throw new ApiError((await res.json().catch(() => ({})))?.error?.message || `HTTP ${res.status}`);
+    accepted = true;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -141,52 +213,76 @@ $("#composer").addEventListener("submit", async (e) => {
         const event = frame.match(/^event: (.*)$/m)?.[1];
         let data;
         try { data = JSON.parse(frame.match(/^data: (.*)$/m)?.[1] ?? "{}"); } catch { continue; }
+        const follow = reply.isConnected && atEnd();
         if (event === "text") { hasText = true; replyText.data = data.text; }
         else if (event === "delta") { if (!hasText) { hasText = true; replyText.data = data.delta; } else replyText.appendData(data.delta); }
-        else if (event === "tool") reply.before(el("li", { class: "tool" }, `⚙ ${data.name} ${data.detail}`));
-        else if (event === "done") {
+        else if (event === "tool") {
+          const row = el("li", { class: "tool" }, `⚙ ${data.name} ${data.detail}`);
+          live.nodes.splice(-1, 0, row);
+          if (reply.isConnected) reply.before(row);
+        } else if (event === "done") {
+          finished = true;
           if (data.steered) reply.textContent = "(added to the running reply)";
           else if (!data.ok) reply.replaceChildren(rich(`${data.text ? data.text + "\n\n" : ""}${data.aborted ? "Stopped." : `Run failed: ${data.error}`}`));
           else reply.replaceChildren(rich(data.text || "Done."));
           const modelLabel = data.model ? data.model.split("/").pop() : "unknown";
           reply.append(el("span", { class: "meta" }, `${modelLabel} · ${((data.ms || 0) / 1000).toFixed(1)} s`));
         }
-        scrollDown();
+        if (follow) scrollDown();
       }
     }
+    if (!finished) throw new Error("the connection closed");
   } catch (err) {
-    reply.textContent = `Could not send: ${err.message}`;
+    // What had been said stays; a message that never went out goes back to be sent again.
+    if (hasText) reply.append(el("span", { class: "meta" }, `The reply was cut off (${err.message}). Carl may still be working; open the conversation again to see.`));
+    else reply.textContent = accepted ? `No reply arrived (${err.message}). Carl may still be working; open the conversation again to see.` : `Could not send: ${err.message}`;
+    if (!accepted && !$("#input").value) $("#input").value = text;
   } finally {
-    streaming = false;
+    live = null;
+    $("#messages").removeAttribute("aria-busy");
     $("#send").disabled = false;
     $("#stop").hidden = true;
+    if (accepted) loadList().catch(() => {}); // its first message puts a conversation in the list
   }
 });
-$("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); } });
-$("#stop").addEventListener("click", () => api(`/carl/conversations/${encodeURIComponent(store.conversation)}/stop`, { method: "POST" }).catch(report));
+$("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
+$("#stop").addEventListener("click", () => api(`/carl/conversations/${encodeURIComponent(live?.key ?? store.conversation)}/stop`, { method: "POST" }).catch(report));
 $("#thread-reset").addEventListener("click", async () => {
-  await api(`/carl/conversations/${encodeURIComponent(store.conversation)}/new`, { method: "POST" });
-  $("#messages").replaceChildren();
+  const key = store.conversation;
+  try {
+    await api(`/carl/conversations/${encodeURIComponent(key)}/new`, { method: "POST" });
+    if (store.conversation === key) $("#messages").replaceChildren(empty());
+  } catch (err) { report(err); }
 });
 $("#new-conversation").addEventListener("click", () => {
   const key = `web:${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}`;
-  openConversation(key).then(loadChat).catch(report);
+  listing(false);
+  openConversation(key).then(loadList).then(() => $("#input").focus()).catch(report);
 });
 
 // ---- schedules ----------------------------------------------------------------------------------------------
+/** How a job's last run ended. The reason often begins with the same word ("interrupted by restart"), which is said once. */
+function lastRun(j) {
+  if (!j.lastStatus) return el("span", { class: "none" }, "never");
+  const why = plain(j.lastError || "");
+  const rest = why.toLowerCase().startsWith(j.lastStatus) && !/^\w/.test(why.slice(j.lastStatus.length)) ? why.slice(j.lastStatus.length).replace(/^[\s:]+/, "") : why;
+  return el("span", {}, el("span", { class: `state ${j.lastStatus}` }, j.lastStatus),
+    rest ? el("span", { class: "why", title: j.lastError }, ` ${clip(rest, 160)}`) : null,
+    j.lastRunAt ? el("small", {}, ` ${time(j.lastRunAt)}`) : null);
+}
 async function loadSchedules() {
   const { data } = await api("/carl/schedules");
   const act = (id, action) => api(`/carl/schedules/${encodeURIComponent(id)}/${action}`, { method: "POST" }).then(loadSchedules).catch(report);
   $("#schedule-rows").replaceChildren(...data.map((j) => el("tr", {},
-    el("td", {}, j.name),
-    el("td", {}, j.when),
-    el("td", {}, j.prompt ? "agent" : j.command ? "command" : "built-in"),
-    el("td", {}, j.enabled && j.nextRunAt ? time(new Date(j.nextRunAt).toISOString()) : "paused"),
-    el("td", {}, j.lastStatus ? `${j.lastStatus}${j.lastError ? `: ${j.lastError}` : ""}` : ""),
-    el("td", {},
-      el("button", { class: "quiet", onclick: () => act(j.id, "run") }, "Run"),
-      el("button", { class: "quiet", onclick: () => act(j.id, j.enabled ? "pause" : "resume") }, j.enabled ? "Pause" : "Resume"),
-      j.builtin ? null : el("button", { class: "quiet", onclick: () => act(j.id, "remove") }, "Remove")),
+    el("td", { class: "name" }, j.name),
+    el("td", { "data-label": "When" }, j.when),
+    el("td", { "data-label": "Kind" }, j.prompt ? "agent" : j.command ? "command" : "built-in"),
+    el("td", { class: "time", "data-label": "Next" }, !j.enabled ? "paused" : j.nextRunAt ? time(j.nextRunAt) : "none"),
+    el("td", { "data-label": "Last" }, lastRun(j)),
+    el("td", { class: "actions" },
+      el("button", { class: "quiet", "aria-label": `Run ${j.name}`, onclick: () => act(j.id, "run") }, "Run"),
+      el("button", { class: "quiet", "aria-label": `${j.enabled ? "Pause" : "Resume"} ${j.name}`, onclick: () => act(j.id, j.enabled ? "pause" : "resume") }, j.enabled ? "Pause" : "Resume"),
+      j.builtin ? null : el("button", { class: "quiet danger", "aria-label": `Remove ${j.name}`, onclick: () => { if (confirm(`Remove the schedule "${j.name}"? This cannot be undone.`)) act(j.id, "remove"); } }, "Remove")),
   )));
 }
 $("#schedule-form").addEventListener("submit", async (e) => {
@@ -210,7 +306,7 @@ async function loadPsyche() {
   $("#lessons").textContent = p.lessons || "None yet.";
   $("#lessons-when").textContent = p.lastIndividuation ? `updated ${time(p.lastIndividuation)}` : "";
   const none = () => el("li", { class: "none" }, "None");
-  $("#shadow").replaceChildren(...(p.shadow.length ? p.shadow.map((s) => el("li", {}, s.summary, el("small", {}, `${s.kind} · ${time(s.at)}`))) : [none()]));
+  $("#shadow").replaceChildren(...(p.shadow.length ? p.shadow.map((s) => el("li", { title: s.summary }, clip(plain(s.summary), 180), el("small", {}, `${s.kind} · ${time(s.at)}`))) : [none()]));
   $("#decisions").replaceChildren(...(p.decisions.length ? p.decisions.map((d) => el("li", {}, d.decision, el("small", {}, `${time(d.at)}${d.outcome ? ` · outcome: ${d.outcome}` : " · outcome open"}`))) : [none()]));
 }
 for (const b of document.querySelectorAll("[data-save]")) {
@@ -263,11 +359,20 @@ $("#update-check-now").addEventListener("click", () => void updateAction({ actio
 $("#update-check-toggle").addEventListener("change", (e) => void updateAction({ action: "checks", on: e.target.checked }));
 $("#update-auto-toggle").addEventListener("change", (e) => void updateAction({ action: "auto", on: e.target.checked }));
 
+/** Model names, each kept whole: side by side where they fit, one to a line where they do not. */
+const models = (refs, note = () => null) => refs.length ? el("span", { class: "chips" }, refs.map((r) => [el("span", { class: "chip", title: r }, r), " ", note(r)])) : "none";
+function logLine(l) {
+  const { at, level, msg, ...more } = l;
+  const fields = Object.entries(more).map(([k, v]) => { const said = inWords(v); return [" ", el("span", { class: "field", title: `${k}: ${said}` }, el("b", {}, k), ` ${clip(said, 240)}`)]; });
+  return el("li", { class: level },
+    el("time", { datetime: at, title: at ? new Date(at).toLocaleString() : null }, clock(at)), " ",
+    el("span", { class: "entry" }, level === "warn" || level === "error" ? [el("b", { class: "level" }, level), " "] : null, clip(plain(msg ?? ""), 400), fields));
+}
 async function loadStatus() {
   const [s, logs] = await Promise.all([api("/carl/status"), api("/carl/logs?lines=120")]);
   const facts = [
-    ["Version", s.updateAvailable ? `${s.version} (${s.updateAvailable} available: carl update or /update)` : s.version], ["Model", s.primary], ["Fallbacks", s.fallbacks.join(", ") || "none"],
-    ["At its limit", Object.entries(s.limits).map(([m, until]) => `${m} until ${time(until)}`).join("; ") || "none"],
+    ["Model", models(s.primary ? [s.primary] : [])], ["Fallbacks", models(s.fallbacks)],
+    ["At its limit", models(Object.keys(s.limits), (m) => el("small", {}, `until ${time(s.limits[m])}`))],
     ["Telegram", `${s.telegram.state}${s.telegram.error ? ` (${s.telegram.error})` : ""}`], ["API", `${s.api.state} :${s.api.port}`],
     ["Runs active", s.activeRuns], ["Conversations open", s.conversations], ["Schedules", s.schedules], ["Lessons", s.lessons], ["Started", time(s.startedAt)],
   ];
@@ -280,15 +385,15 @@ async function loadStatus() {
   $("#update-auto-next-row").hidden = !!s.updateAuto;
   $("#update-check-toggle").checked = s.updateCheck !== false;
   $("#update-auto-toggle").checked = !!s.updateAuto;
-  $("#update-version").textContent = `Version ${s.version}`;
-  $("#status-list").replaceChildren(...facts.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))]));
-  $("#log").replaceChildren(...logs.data.reverse().map((l) => el("li", { class: l.level }, `${(l.at || "").slice(11, 19)} ${l.msg}${l.error ? ` · ${l.error}` : ""}`)));
+  $("#update-version").textContent = `Version ${s.version}${offered ? ` (${offered} available)` : ""}`;
+  $("#status-list").replaceChildren(...facts.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
+  $("#log").replaceChildren(...logs.data.reverse().map(logLine));
 }
 
 async function refreshRail() {
   try {
     const s = await api("/carl/status");
-    $("#rail-status").textContent = `${s.activeRuns ? `${s.activeRuns} running · ` : ""}${s.telegram.state === "off" ? "" : `telegram ${s.telegram.state}`}`;
+    $("#rail-status").textContent = [s.activeRuns && `${s.activeRuns} running`, s.telegram.state !== "off" && `telegram ${s.telegram.state}`].filter(Boolean).join(" · ");
   } catch {}
 }
 
@@ -307,6 +412,7 @@ document.addEventListener("visibilitychange", () => {
   else if (!$("#app").hidden) { refreshRail(); startRail(); }
 });
 function start() {
+  $("#login").hidden = true;
   $("#app").hidden = false;
   show("chat");
   if (!document.hidden) refreshRail();
@@ -314,4 +420,4 @@ function start() {
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
-if (store.key) api("/carl/status").then(start).catch(() => {}); else showLogin();
+if (store.key) void open(); else showLogin();

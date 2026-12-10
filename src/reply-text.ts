@@ -116,6 +116,11 @@ function stripOutsideCode(segment: string): string {
 // Fast-path prefix shared with BLOCK and TAG above (both strictly begin with <think or </think).
 const FAST_THINK_TAG = /<\/?think/i;
 
+/** Whether a reasoning tag may begin in this text (cheap; stripReasoningTags decides). */
+export function mayHoldReasoningTag(text: string): boolean {
+  return FAST_THINK_TAG.test(text);
+}
+
 export function stripReasoningTags(text: string): string {
   if (!text || !FAST_THINK_TAG.test(text)) return text;
   // Splitting with a capture group puts the code parts at odd indexes.

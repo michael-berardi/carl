@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { runCodemode } from "./codemode.ts";
 import { defineTool, type ToolDefinition, type ToolResult } from "./tool-types.ts";
 
@@ -40,6 +40,40 @@ export function mcpToolPrefix(server: string): string {
 }
 
 const MAX_TOOL_NAME = 64;
+/** The longest message a server may send: one that never ends must not take all of Carl's memory. */
+export const MAX_MESSAGE_CHARS = 32 * 1024 * 1024;
+
+/** Signal a server and what it started: `npx`, `uvx` and shell wrappers run the real server as a child of their own. */
+function signalServer(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch { /* it has gone */ }
+}
+
+/** Call `onLine` for each line of a stream; `onOverflow` (once, and nothing after it) when a line grows past `max`. */
+function readLines(stream: NodeJS.ReadableStream, onLine: (line: string) => void, max: number, onOverflow: () => void): void {
+  const decoder = new StringDecoder("utf8");
+  let held: string[] = [];
+  let size = 0;
+  let over = false;
+  stream.on("data", (chunk: Buffer) => {
+    if (over) return;
+    const text = decoder.write(chunk);
+    let from = 0;
+    for (let nl; (nl = text.indexOf("\n", from)) >= 0; from = nl + 1) {
+      const end = text.slice(from, nl);
+      const line = held.length ? held.join("") + end : end;
+      held = [];
+      size = 0;
+      onLine(line);
+    }
+    if (from >= text.length) return;
+    held.push(from ? text.slice(from) : text);
+    size += text.length - from;
+    if (size > max) { over = true; held = []; onOverflow(); }
+  });
+}
 
 /**
  * The name a model calls an MCP tool by. Providers accept only letters, digits, "_" and "-", at most 64 of them, and refuse
@@ -99,6 +133,7 @@ class StdioMcpConnection {
       cwd: this.cfg.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32", // a process group of its own, so that all of it can be ended
     });
     this.child = child;
     this.dead = false;
@@ -108,8 +143,7 @@ class StdioMcpConnection {
     // A write to a server that has gone raises EPIPE here; unheard it would end the gateway. Its exit fails the calls.
     child.stdin?.on("error", () => {});
 
-    const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-    rl.on("line", (line) => {
+    readLines(child.stdout!, (line) => {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith("{")) return;
       let msg: any;
@@ -127,10 +161,17 @@ class StdioMcpConnection {
       clearTimeout(p.timer);
       if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       else p.resolve(msg.result);
+    }, MAX_MESSAGE_CHARS, () => {
+      if (this.child === child) this.failAll(new Error(`MCP server "${this.name}" sent a message over ${MAX_MESSAGE_CHARS / 1024 / 1024} MB; it was stopped`));
+      signalServer(child, "SIGKILL");
     });
 
-    child.once("error", (err) => { if (this.child === child) { this.dead = true; this.failAll(err); } });
+    // Kept for the child's whole life: a signal that cannot be delivered raises "error" too, and unheard it ends the gateway.
+    child.on("error", (err) => { if (this.child === child) { this.dead = true; this.failAll(err); } });
     child.once("exit", (code) => {
+      // Whatever it left running serves nobody now.
+      signalServer(child, "SIGTERM");
+      setTimeout(() => signalServer(child, "SIGKILL"), 500).unref();
       if (this.child !== child) return; // an earlier process of this server: the one running now is not affected
       this.dead = true;
       if (!this.closed) this.failAll(new Error(`MCP server "${this.name}" exited (${code})${this.stderr ? `: ${this.stderr.trim().slice(-200)}` : ""}`));
@@ -203,7 +244,7 @@ class StdioMcpConnection {
     if (signal?.aborted) throw new Error("stopped");
     // Every call waits for a restart under way, not only the one that began it: the server answers nothing before its handshake.
     if (this.dead && !this.closed) this.starting ??= this.start()
-      .catch((e: Error) => { this.dead = true; this.child?.kill("SIGKILL"); throw e; }) // half-started: the next call tries afresh
+      .catch((e: Error) => { this.dead = true; if (this.child) signalServer(this.child, "SIGKILL"); throw e; }) // half-started: the next call tries afresh
       .finally(() => { this.starting = undefined; });
     if (this.starting) await this.starting;
     const res = await this.request("tools/call", { name: remoteName, arguments: args || {} }, timeoutMs, signal);
@@ -237,9 +278,9 @@ class StdioMcpConnection {
       let settled = false;
       const done = () => { if (!settled) { settled = true; resolve(); } };
       child.once("exit", done);
-      try { child.kill("SIGTERM"); } catch { done(); }
+      signalServer(child, "SIGTERM");
       const t = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch {}
+        signalServer(child, "SIGKILL");
         done();
       }, 1500);
       t.unref?.();

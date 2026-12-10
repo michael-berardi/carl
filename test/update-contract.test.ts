@@ -393,7 +393,7 @@ test("the web app: banner and Updates rows per the layout, status fields, and th
   assert.doesNotMatch(section, /id="update-auto-next"[^>]*checked/, "the opt-in is unchecked");
   assert.match(section, /Check for updates automatically<input type="checkbox" class="switch" id="update-check-toggle" checked>/);
   assert.match(section, /Install updates automatically<input type="checkbox" class="switch" id="update-auto-toggle">/);
-  assert.match(section, /<div class="update-row"><span id="update-version"><\/span><button id="update-check-now" class="quiet">Check Now<\/button><\/div>/, "version left, Check Now right, one row");
+  assert.match(section, /<div class="update-row"><span id="update-version"><\/span><button id="update-check-now" class="quiet">Check now<\/button><\/div>/, "version left, Check now right, one row");
 
   await fakeGitHub(latestOnly(), async ({ home }) => {
     await checkRelease({ slug: "o/r" });

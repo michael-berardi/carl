@@ -918,9 +918,9 @@ export function runCommand(command: string, timeoutMs: number, groups?: Set<numb
     if (child.pid) { groups?.add(child.pid); onSpawn?.(child.pid); }
     child.on("exit", () => child.pid && groups?.delete(child.pid));
     let out = "";
-    const cap = (b: Buffer) => { if (out.length < 200_000) out += b.toString(); };
-    child.stdout.on("data", cap);
-    child.stderr.on("data", cap);
+    const cap = (text: string) => { if (out.length < 200_000) out += text; };
+    // Decoded as a stream: a letter or emoji cut in two between reads must not reach the operator as "��".
+    for (const s of [child.stdout, child.stderr]) s.setEncoding("utf8").on("data", cap);
     let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       try { process.kill(-child.pid!, "SIGTERM"); } catch {}

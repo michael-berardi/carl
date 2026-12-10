@@ -5,8 +5,8 @@ import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, 
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assistantText, listSessionFiles, sessionDir, summarizeArgs, toolResultText } from "../brain.ts";
-import type { Gateway } from "../gateway.ts";
-import { json, type ApiServer } from "../server.ts";
+import { parseSendTarget, type Gateway } from "../gateway.ts";
+import { json, sseKeepAlive, type ApiServer } from "../server.ts";
 
 const STATIC = fileURLToPath(new URL("./static/", import.meta.url));
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".png": "image/png" };
@@ -230,6 +230,7 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
     const send = (event: string, data: unknown) => {
       if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+    const quiet = sseKeepAlive(res);
     let myRun: number | undefined;
     let closed = false;
     res.on("close", () => {
@@ -257,6 +258,7 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
     } catch (e) {
       send("done", { ok: false, error: (e as Error).message, text: "", model: "", ms: 0 });
     }
+    quiet();
     if (!res.writableEnded && !res.destroyed) res.end();
   });
 
@@ -270,7 +272,10 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
 
   api.route("GET", /^\/carl\/schedules$/, (_q, res) => json(res, 200, { data: scheduler.list() }));
   api.route("POST", /^\/carl\/schedules$/, (_q, res, _u, body) => {
-    const job = scheduler.add({ name: String(body?.name ?? ""), when: String(body?.when ?? ""), prompt: body?.prompt || undefined, command: body?.command || undefined, deliver: String(body?.deliver ?? "home"), onlyIfOutput: !!body?.onlyIfOutput });
+    const deliver = String(body?.deliver ?? "").trim() || "home"; // a field left empty is the usual place, not nowhere
+    // Told now, not by a failed delivery after the first run.
+    if (!/^(home|none|-?\d+)$/.test(deliver)) try { parseSendTarget(deliver); } catch (e) { return json(res, 400, { error: { message: `${(e as Error).message}: use home, none, a chat id or a conversation key` } }); }
+    const job = scheduler.add({ name: String(body?.name ?? ""), when: String(body?.when ?? ""), prompt: body?.prompt || undefined, command: body?.command || undefined, deliver, onlyIfOutput: !!body?.onlyIfOutput });
     json(res, 201, job);
   });
   api.route("POST", /^\/carl\/schedules\/[A-Za-z0-9_-]{1,64}\/(pause|resume|run|remove)$/, async (_q, res, url) => {
@@ -308,6 +313,10 @@ export function mountPortal(api: ApiServer, gw: Gateway): void {
     const file = join(cfg.home, "logs", "carl.log");
     const n = Math.min(Number(url.searchParams.get("lines") ?? 200) || 200, 2_000);
     const lines = readTailLines(file, n);
-    json(res, 200, { data: lines.map((l) => { try { return JSON.parse(l); } catch { return { msg: l }; } }) });
+    json(res, 200, { data: lines.map((l) => {
+      let entry: unknown;
+      try { entry = JSON.parse(l); } catch { /* a line cut short, or not one of Carl's */ }
+      return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : { msg: l };
+    }) });
   });
 }
