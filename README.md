@@ -24,7 +24,7 @@
 
 Carl is a bot gateway for people who run AI agents. One process on your own machine connects them to Telegram, Slack, Discord, a web app, an OpenAI-compatible API and a scheduler. Ask what they are doing from your phone, tell them what to do next, and tap **Run once** or **Deny** before anything risky runs.
 
-It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **211 ms** (5,857 ms on the Pi SDK it replaced), with 1 production package instead of 117 and 40% less idle RAM, same model and same 6/6 pass rate (measured 2026-12-11, table below).
+It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **317 ms** (6,506 ms on the Pi SDK it replaced), with 1 production package instead of 117 and 41% less idle RAM, same model and same 6/6 pass rate (measured 2026-12-11, table below).
 
 <table>
 <tr><td><b>Lives in your chats</b></td><td>Telegram, Slack and Discord from one process, one conversation per chat or thread. Voice notes, photos, files and PDFs. A message sent mid-turn joins that turn. In team groups it answers only when addressed.</td></tr>
@@ -82,38 +82,39 @@ carl help            every command
 
 Most bot frameworks send tens of thousands of tokens of instructions and tool schemas with every message. Carl runs on [Gauss](https://github.com/michael-berardi/gauss) with zero third-party runtime dependencies: its fixed prompt stays small and cache-stable, large MCP toolsets defer behind `tool_search` and `mcp_call` (or `codemode`), multiple tool calls in one turn run in parallel, large tool output spills to a file with head and tail kept, and context compaction is deterministic (<5 ms, zero LLM calls).
 
-Measured 2026-12-11 on the same 6-task gateway suite (paired and interleaved, same model, Claude Sonnet 5.5, and workspace), replacing the Pi SDK with Gauss delivered wins across footprint, startup, memory, tokens and speed, with the same 6/6 pass rate:
+Measured 2026-12-11 on the same 6-task gateway suite, paired and interleaved, on Claude Sonnet 5.5 through one Claude Code login and each gateway's OpenAI-compatible API. Both sides are stock: the config `carl init` writes, changed only for the model, the API port and Telegram off. Replacing the Pi SDK with Gauss kept the same 6/6 pass rate:
 
 | Metric | Carl 0.27.4 (Pi SDK) | Carl 0.29.0 (Gauss 0.4.2) | Delta |
 |---|---:|---:|---:|
 | Installed dependencies (production) | 117 packages · 118.1 MB | **1 package · 0.62 MB** | **−99.5%** |
-| Cold `carl prompt` | 5,857 ms | **211 ms** | **28× faster** |
-| Gateway boot | 642 ms | **310 ms** | **2.1× faster** |
-| Idle / active gateway RAM | 161.5 / 132.6 MB | **97.3 / 92.0 MB** | **−40% / −31%** |
-| Total wall time (6 tasks) | 35.3 s | **26.1 s** | **−26.1%** |
-| Total prompt tokens | 70,622 | **57,767** | **−18.2%** |
-| Uncached input tokens | 11,506 | **1,740** | **−84.9%** |
-| Prompt cache hit rate | 83.7% | **97.0%** | **+13.3 pp** |
-| Long-context + compaction | 15.2 s · 26.3k tok | **8.7 s · 21.4k tok** | **−42.7% time** |
+| Cold `carl prompt` | 6,506 ms | **317 ms** | **21× faster** |
+| Gateway boot | 752 ms | **314 ms** | **2.4× faster** |
+| Idle / active gateway RAM | 162.0 / 83.4 MB | **95.2 / 61.8 MB** | **−41% / −26%** |
+| Total wall time (6 tasks) | 45.6 s | **37.4 s** | **−17.9%** |
+| Total prompt tokens | 70,256 | **49,466** | **−29.6%** |
+| Uncached input tokens | 10,917 | **2,032** | **−81.4%** |
+| Prompt cache hit rate | 84.5% | **95.9%** | **+11.4 pp** |
+| Long-context + compaction | 24.0 s · 31.2k tok | **13.6 s · 18.5k tok** | **−43.6% time** |
 | Accuracy / safety pass rate | 6/6 | **6/6** | **100%** |
 
-Wall times and cache rates depend on the provider's load that hour. Two earlier runs of the same suite the same day and the day before (Carl 0.28.5 and 0.28.0) pointed the same way: 21% to 27% less wall time, 36% to 42% less idle RAM, and a 31× to 32× faster cold prompt.
+Wall times and cache rates depend on the provider's load that hour; earlier runs of the same suite (Carl 0.28.0, 0.28.5 and 0.29.0 on a tuned config) pointed the same way.
 
-### Against the Hermes gateway Carl replaced
+### Against Hermes Agent
 
-Hermes Agent 0.21.5 (the UltraBot configuration, same Claude Sonnet 5.5 on the same login, medium reasoning, its API server) against Carl 0.29.0, through each gateway's OpenAI-compatible API on the same fixture workspace, paired and interleaved, measured 2026-12-11. Both passed 6/6 checks:
+Stock Hermes Agent 0.21.5 (upstream release v2026.9.24, default config, plus Nous Research's official `claude-subscription-directsdk` plugin to reach a Claude login) against stock Carl 0.29.0, same model and login, same fixture, paired and interleaved after one untimed warm-up message each, 2026-12-11. Both passed 6/6:
 
 | Metric | Hermes 0.21.5 | Carl 0.29.0 | Delta |
 |---|---:|---:|---:|
-| Python / Node dependencies installed | 87 packages · 169 MB | **1 package · 0.62 MB** | **−99.6%** |
-| Gateway boot | 2,274 ms | **206 ms** | **11× faster** |
-| Idle / active gateway RAM | 307.1 / 254.1 MB | **96.3 / 61.1 MB** | **−69% / −76%** |
-| Total wall time (6 tasks) | 62.1 s | **31.1 s** | **−49.9%** |
-| Total prompt tokens | 512,908 | **62,697** | **−87.8%** |
-| Prompt tokens, "17 × 23" | 31,791 | **3,270** | **9.7× fewer** |
-| Long-context + compaction | 18.8 s · 191.9k tok | **8.9 s · 21.5k tok** | **−52.6% time** |
+| Installed dependencies | 90 packages · 199 MB | **1 package · 0.62 MB** | **−99.7%** |
+| Gateway boot | 2,195 ms | **309 ms** | **7.1× faster** |
+| Idle / active gateway RAM | 250.9 / 275.9 MB | **95.8 / 92.0 MB** | **−62% / −67%** |
+| Total wall time (6 tasks) | 44.4 s | **31.2 s** | **−29.9%** |
+| Total prompt tokens | 298,358 | **49,458** | **6.0× fewer** |
+| Prompt tokens, "17 × 23" | 19,599 | **2,726** | **7.2× fewer** |
+| Long-context + compaction | 15.5 s · 119.4k tok | **12.0 s · 18.5k tok** | **−22.4% time** |
+| First message after install (one time) | 130.5 s | **3.3 s** | **40× faster** |
 
-One run each; Hermes reports no cached-token counts, so cache rates are not compared. This replaces an earlier 2026-10-15 comparison against an older Carl.
+One run each; Hermes reports no cached-token counts, so cache rates are not compared. Hermes spent about two minutes on its first message after install, then answered in about two seconds. An earlier comparison on a patched Hermes with a deployment config is withdrawn: it was not stock.
 
 ## Principles
 
