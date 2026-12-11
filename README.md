@@ -24,7 +24,7 @@
 
 Carl is a bot gateway for people who run AI agents. One process on your own machine connects them to Telegram, Slack, Discord, a web app, an OpenAI-compatible API and a scheduler. Ask what they are doing from your phone, tell them what to do next, and tap **Run once** or **Deny** before anything risky runs.
 
-It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **197 ms** (6,105 ms on the Pi SDK it replaced), with 1 production package instead of 123 and 36% less idle RAM, same model and same 6/6 pass rate (measured 2026-12-11, table below).
+It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **211 ms** (5,857 ms on the Pi SDK it replaced), with 1 production package instead of 117 and 40% less idle RAM, same model and same 6/6 pass rate (measured 2026-12-11, table below).
 
 <table>
 <tr><td><b>Lives in your chats</b></td><td>Telegram, Slack and Discord from one process, one conversation per chat or thread. Voice notes, photos, files and PDFs. A message sent mid-turn joins that turn. In team groups it answers only when addressed.</td></tr>
@@ -33,7 +33,7 @@ It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **197 ms** 
 <tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, powered by <a href="https://github.com/michael-berardi/gauss">Gauss</a> (one zero-dependency engine — 0.8 MB installed, down from 163 MB and 123 packages). The web app uses no framework.</td></tr>
+<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, powered by <a href="https://github.com/michael-berardi/gauss">Gauss</a> (one zero-dependency engine — 0.62 MB installed, down from 118 MB and 117 packages). The web app uses no framework.</td></tr>
 </table>
 
 ## Install
@@ -84,20 +84,20 @@ Most bot frameworks send tens of thousands of tokens of instructions and tool sc
 
 Measured 2026-12-11 on the same 6-task gateway suite (paired and interleaved, same model, Claude Sonnet 5.5, and workspace), replacing the Pi SDK with Gauss delivered wins across footprint, startup, memory, tokens and speed, with the same 6/6 pass rate:
 
-| Metric | Carl 0.27.4 (Pi SDK) | Carl 0.28.5 (Gauss 0.4.2) | Delta |
+| Metric | Carl 0.27.4 (Pi SDK) | Carl 0.29.0 (Gauss 0.4.2) | Delta |
 |---|---:|---:|---:|
-| Installed dependencies (production) | 123 packages · 163 MB | **1 package · 0.8 MB** | **−99.5%** |
-| Cold `carl prompt` | 6,105 ms | **197 ms** | **31× faster** |
-| Gateway boot | 538 ms | **208 ms** | **2.6× faster** |
-| Idle / active gateway RAM | 157.3 / 132.1 MB | **100.8 / 96.2 MB** | **−36% / −27%** |
-| Total wall time (6 tasks) | 48.8 s | **35.5 s** | **−27.2%** |
-| Total prompt tokens | 65,663 | **58,231** | **−11.3%** |
-| Uncached input tokens | 13,937 | **7,472** | **−46.4%** |
-| Prompt cache hit rate | 78.8% | **87.2%** | **+8.4 pp** |
-| Long-context + compaction | 21.8 s · 26.3k tok | **12.1 s · 21.7k tok** | **−44.7% time** |
+| Installed dependencies (production) | 117 packages · 118.1 MB | **1 package · 0.62 MB** | **−99.5%** |
+| Cold `carl prompt` | 5,857 ms | **211 ms** | **28× faster** |
+| Gateway boot | 642 ms | **310 ms** | **2.1× faster** |
+| Idle / active gateway RAM | 161.5 / 132.6 MB | **97.3 / 92.0 MB** | **−40% / −31%** |
+| Total wall time (6 tasks) | 35.3 s | **26.1 s** | **−26.1%** |
+| Total prompt tokens | 70,622 | **57,767** | **−18.2%** |
+| Uncached input tokens | 11,506 | **1,740** | **−84.9%** |
+| Prompt cache hit rate | 83.7% | **97.0%** | **+13.3 pp** |
+| Long-context + compaction | 15.2 s · 26.3k tok | **8.7 s · 21.4k tok** | **−42.7% time** |
 | Accuracy / safety pass rate | 6/6 | **6/6** | **100%** |
 
-Wall time and cache rates depend on the provider's load that hour; the 2026-12-10 run of the same suite on Carl 0.28.0 gave the same direction (−21.2% time, 96.2% cache hit).
+Wall times and cache rates depend on the provider's load that hour. Two earlier runs of the same suite the same day and the day before (Carl 0.28.5 and 0.28.0) pointed the same way: 21% to 27% less wall time, 36% to 42% less idle RAM, and a 31× to 32× faster cold prompt.
 
 ## Principles
 
