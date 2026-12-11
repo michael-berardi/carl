@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.4 (2026-12-11)
+
+- Bumps the bundled Gauss runtime to v0.4.7. On the Antigravity provider, a long Carl `bash` call is now clamped below the MCP tool deadline and tells the agent to run long work detached (`nohup CMD > LOG 2>&1 &`) and poll it, instead of running past the deadline and reopening the session.
+- A command that prints the `gauss-tools failed to load` text late in its output no longer restarts a healthy session (Gauss checks the whole result).
+
 ## 0.29.3 (2026-12-11)
 
 - **Updated bundled runtime to Gauss `v0.4.6` (`package.json`, `package-lock.json`, `src/brain.ts`).** Picks up Antigravity ACP single-call `bash` timeout clamping below the HTTP MCP deadline (default 170s, with detached-work guidance), automatic same-turn ACP session/bridge recovery after MCP transport failures, unique per-session ACP `tool_use_id` prefixes, built-in finish guard, and `--session-id` startup launch-pin files. `Brain` now checks pre-0.28 legacy `.jsonl` sessions before `GaussAgent` writes an initial empty `transcript.json` on startup so legacy carry-over continues to work cleanly.

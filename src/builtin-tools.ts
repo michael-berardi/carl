@@ -147,6 +147,16 @@ function killGroup(child: ReturnType<typeof spawn>): void {
   }
 }
 
+function toolDeadlineNote(kind: "expired" | "stopped", effectiveS: number, requestedS: number, capS: number): string {
+  const limit = Number.isFinite(capS) ? `${Math.round(capS * 100) / 100}s` : `${Math.round(effectiveS * 100) / 100}s`;
+  const req = requestedS > effectiveS ? ` (requested ${requestedS}s)` : "";
+  const tail = "Run long work detached (`nohup CMD > LOG 2>&1 &`) and poll its log/PID instead of waiting in one bash call.";
+  if (kind === "expired") {
+    return `[tool deadline ${limit}${req}: the single-call tool deadline was already reached before this command started. ${tail}]`;
+  }
+  return `[tool deadline ${limit}${req}: the command exceeded the single-call tool deadline and was stopped to avoid wedging the tool bridge. ${tail}]`;
+}
+
 export function createBashToolDefinition(
   cwd: string,
   opts: {
@@ -171,11 +181,20 @@ export function createBashToolDefinition(
       required: ["command"],
       additionalProperties: false,
     },
-    async execute(_id, p, signal) {
+    async execute(_id, p, signal, _onUpdate, ctx) {
       const rawCmd = String(p.command ?? "");
       if (!rawCmd.trim()) throw new Error("command must be a non-empty string");
       if (signal?.aborted) throw new Error("stopped before it ran");
-      const timeoutS = Math.max(1, Math.min(86400, Number(p.timeout ?? p.timeout_s) || defaultTimeoutS));
+      const requestedS = Math.max(1, Math.min(86400, Number(p.timeout ?? p.timeout_s) || defaultTimeoutS));
+      // A provider with a single-call tool deadline (agy's MCP client) must not be outlived by one call.
+      const capS = Number(ctx?.maxToolTimeoutS) > 0 ? Number(ctx?.maxToolTimeoutS) : Infinity;
+      const deadlineS = Number(ctx?.deadlineAt) > 0 ? (Number(ctx?.deadlineAt) - Date.now()) / 1000 : Infinity;
+      const remainingS = Math.min(capS, deadlineS);
+      if (remainingS <= 0) {
+        return { content: [{ type: "text", text: toolDeadlineNote("expired", 0, requestedS, capS) }], isError: true, details: { exitCode: 124, timedOut: true, aborted: false } };
+      }
+      const timeoutS = Math.min(requestedS, remainingS);
+      const clampedByDeadline = timeoutS < requestedS;
       const baseCtx: BashSpawnContext = { command: rawCmd, cwd, env: { ...process.env } };
       const hooked = opts.spawnHook ? opts.spawnHook(baseCtx) : baseCtx;
       const runEnv: Record<string, string> = {};
@@ -253,7 +272,8 @@ export function createBashToolDefinition(
           const { code, signal: killedBy } = exited ?? { code: null, signal: null };
           let out = Buffer.concat(chunks).toString("utf8");
           if (truncated) out += "\n[output truncated at 4 MiB]";
-          if (timedOut) out = `${out}\n[timed out after ${timeoutS}s]`.trim();
+          if (timedOut && clampedByDeadline) out = `${out}\n${toolDeadlineNote("stopped", timeoutS, requestedS, capS)}`.trim();
+          else if (timedOut) out = `${out}\n[timed out after ${timeoutS}s]`.trim();
           else if (aborted) out = `${out}\n[aborted]`.trim();
           // A command ended by a signal (a crash, out of memory) has no exit code; it did not succeed.
           const exitCode = timedOut || aborted ? code || 124 : code ?? 128 + (killedBy ? constants.signals[killedBy] ?? 0 : 0);

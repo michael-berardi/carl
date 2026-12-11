@@ -35,6 +35,9 @@ export interface ToolContext {
   sessionId?: string;
   sessionDir?: string;
   signal?: AbortSignal;
+  // The provider's single-call tool cap (seconds) and this call's absolute deadline (ms epoch), when the provider sets one.
+  maxToolTimeoutS?: number;
+  deadlineAt?: number;
 }
 
 export interface ToolDefinition<TParams = any> {

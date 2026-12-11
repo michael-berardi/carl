@@ -946,13 +946,15 @@ export class Brain extends EventEmitter {
       description: t.description,
       parameters: t.parameters,
       annotations: t.annotations,
-      execute: async (id: string, params: any, signal?: AbortSignal) => {
+      execute: async (id: string, params: any, signal?: AbortSignal, hostCtx?: { maxToolTimeoutS?: number; deadlineAt?: number }) => {
         return await t.execute(id, params, signal, undefined, {
           sessionManager,
           cwd: this.cfg.workspace,
           sessionId,
           sessionDir: dir,
           signal,
+          ...(hostCtx?.maxToolTimeoutS ? { maxToolTimeoutS: hostCtx.maxToolTimeoutS } : {}),
+          ...(hostCtx?.deadlineAt ? { deadlineAt: hostCtx.deadlineAt } : {}),
         });
       },
     }));
