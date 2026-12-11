@@ -1,6 +1,6 @@
 {
   "name": "carl-gateway",
-  "version": "0.29.2",
+  "version": "0.29.3",
   "description": "Carl: a small, fast bot gateway for AI agents powered by Gauss. Telegram, Slack, Discord, a web app, an OpenAI-compatible API and schedules, with a kernel sandbox and a self-reflecting psyche.",
   "keywords": [
     "agent",
@@ -47,7 +47,7 @@
     "test:e2e": "CARL_MESSAGE_LOG_DIR=\"$(mktemp -d)/messages\" node --experimental-strip-types --no-warnings test/e2e.ts"
   },
   "dependencies": {
-    "gauss-harness": "https://github.com/michael-berardi/gauss/releases/download/v0.4.2/gauss-v0.4.2.tar.gz"
+    "gauss-harness": "https://github.com/michael-berardi/gauss/releases/download/v0.4.6/gauss-v0.4.6.tar.gz"
   },
   "devDependencies": {
     "@types/node": "22.15.21",

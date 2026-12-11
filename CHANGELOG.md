@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.3 (2026-12-11)
+
+- **Updated bundled runtime to Gauss `v0.4.6` (`package.json`, `package-lock.json`, `src/brain.ts`).** Picks up Antigravity ACP single-call `bash` timeout clamping below the HTTP MCP deadline (default 170s, with detached-work guidance), automatic same-turn ACP session/bridge recovery after MCP transport failures, unique per-session ACP `tool_use_id` prefixes, built-in finish guard, and `--session-id` startup launch-pin files. `Brain` now checks pre-0.28 legacy `.jsonl` sessions before `GaussAgent` writes an initial empty `transcript.json` on startup so legacy carry-over continues to work cleanly.
+
 ## 0.29.2 (2026-12-11)
 
 - **No change to the running gateway.** The multi-agent test now generates its API key per run instead of a literal key-shaped string, so secret scanners see nothing to flag. The README benchmarks were re-run stock against stock: Carl on the Pi SDK against Carl on Gauss, and Carl against Hermes Agent 0.21.5 (the earlier tuned-config and patched-Hermes numbers are withdrawn).

@@ -961,6 +961,8 @@ export class Brain extends EventEmitter {
     const maxChars = this.cfg.toolResultMaxChars;
 
     const toolsByName = new Map(baseTools.map((t) => [t.name, t]));
+    // Read any pre-0.28 legacy .jsonl before GaussAgent writes an initial empty transcript.json on startup.
+    const legacyImport = !inMemory && !fresh ? importLegacySession(dir) : [];
 
     const agent = new GaussAgent({
       // A Claude Code worker belongs to a running turn: run() takes one for each turn and gives it back.
@@ -1015,13 +1017,12 @@ export class Brain extends EventEmitter {
       if (fresh) {
         this.archiveTranscript(dir);
         agent.transcript.save(); // an empty one: a restart before the first message must not bring the old conversation back
-      } else if (!agent.loadSession()) {
-        const imported = importLegacySession(dir);
-        if (imported.length) {
-          agent.transcript.messages = imported;
-          agent.transcript.save();
-          this.log.info("conversation carried over from an earlier release", { key, messages: imported.length });
-        }
+      } else if (legacyImport.length) {
+        agent.transcript.messages = legacyImport;
+        agent.transcript.save();
+        this.log.info("conversation carried over from an earlier release", { key, messages: legacyImport.length });
+      } else {
+        agent.loadSession();
       }
     }
 
