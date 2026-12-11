@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.28.5 (2026-12-11)
+
+- **Telegram reconnects within 10 s after a network drop (`src/channels/telegram.ts`).** A DNS or offline failure (Wi-Fi blip, sleep/wake) used to back the poll off to 60 s, so UltraBot showed "Connecting" and logged `getUpdates failed (0)` for a minute after the network was already back. Network-level failures now wait at most 10 s; server errors (429/5xx) keep the 60 s cap. Recovery is logged (`telegram poll recovered`).
+
 ## 0.28.4 (2026-12-10)
 
 - **Updated bundled runtime to Gauss `v0.4.2` and aligned model context-window defaults (`package.json`, `src/model-registry.ts`, `src/providers/claude-code.ts`).** Models with omitted or unlisted context windows now resolve from on-file model catalogs via Gauss's `lookupModelContextWindow` and default to `1,000,000` tokens (`DEFAULT_CONTEXT_WINDOW`) instead of 200k/128k, and `claude-fable-5-2` (1M context) is registered on the `claude-code` route.

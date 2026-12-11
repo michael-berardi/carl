@@ -37,6 +37,16 @@ export function permanentSendFailure(error: unknown): boolean {
 /** Consecutive getUpdates failures before the channel reports "retrying" (a single dropped poll is not an outage). */
 export const POLL_FAILURES_BEFORE_RETRYING = 2;
 
+/**
+ * Wait before the next poll after `failures` in a row. A network-level failure (code 0: DNS, offline, sleep/wake) is local and
+ * clears the moment the link returns, so it backs off to 10s at most: a minute-long wait would leave the channel "Connecting"
+ * long after the network is back. Server-side errors (429, 5xx) keep the longer 60s cap so we do not hammer Telegram.
+ */
+export function pollBackoffMs(failures: number, err?: unknown): number {
+  const cap = err instanceof TelegramError && err.code === 0 ? 10_000 : 60_000;
+  return Math.min(cap, 1_000 * 2 ** Math.min(failures, 6));
+}
+
 export type CommandHandler = (args: string, chatId: number, key: string) => Promise<string>;
 
 export interface ChannelStatus {
@@ -181,7 +191,10 @@ export class TelegramChannel {
     while (!this.abort.signal.aborted) {
       try {
         const updates = await this.api.getUpdates(this.offset, this.abort.signal);
-        if (failures) this.setStatus("connected");
+        if (failures) {
+          this.setStatus("connected");
+          this.log.info("telegram poll recovered", { afterFailures: failures });
+        }
         failures = 0;
         for (const u of updates) {
           this.offset = u.update_id + 1;
@@ -215,7 +228,7 @@ export class TelegramChannel {
         } else if (failures >= POLL_FAILURES_BEFORE_RETRYING) {
           this.setStatus("retrying", err.message);
         }
-        const wait = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
+        const wait = pollBackoffMs(failures, err);
         this.log.warn("telegram poll failed; retrying", { error: err.message, waitMs: wait });
         await new Promise<void>((resolve) => {
           const done = () => { clearTimeout(t); this.abort.signal.removeEventListener("abort", done); resolve(); };

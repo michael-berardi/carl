@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { POLL_FAILURES_BEFORE_RETRYING, TelegramChannel } from "../src/channels/telegram.ts";
+import { POLL_FAILURES_BEFORE_RETRYING, pollBackoffMs, TelegramChannel } from "../src/channels/telegram.ts";
 import { loadConfig } from "../src/config.ts";
 import { Log } from "../src/log.ts";
 import { FakeTelegram } from "./fake-telegram.ts";
@@ -40,4 +40,13 @@ test("two dropped polls in a row report retrying, then connected again", async (
   await tg.waitFor(() => tg.polls >= start + 4, 20_000, "polling resumed after two drops");
   assert.ok(states.includes("retrying"), `states: ${states.join(",")}`);
   assert.equal(channel.status.state, "connected");
+});
+
+test("network-level poll failures back off to 10s at most; server errors keep 60s", async () => {
+  const { TelegramError } = await import("../src/channels/telegram-api.ts");
+  const net = new TelegramError("getUpdates", 0, "network");
+  assert.equal(pollBackoffMs(1, net), 2_000);
+  assert.equal(pollBackoffMs(6, net), 10_000);
+  assert.equal(pollBackoffMs(20, net), 10_000);
+  assert.equal(pollBackoffMs(20, new TelegramError("getUpdates", 502, "Bad Gateway")), 60_000);
 });
