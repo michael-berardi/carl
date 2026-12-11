@@ -98,7 +98,7 @@ export class Gateway {
   private cardTimer?: NodeJS.Timeout;
 
   readonly cfg: CarlConfig;
-  constructor(cfg: CarlConfig, opts: { verbose?: boolean } = {}) {
+  constructor(cfg: CarlConfig, opts: { verbose?: boolean; secondary?: boolean } = {}) {
     this.cfg = cfg;
     ensureHome(cfg);
     this.log = new Log(join(cfg.home, "logs", "carl.log"), opts.verbose);
@@ -134,7 +134,7 @@ export class Gateway {
       const ledger = new WorkLedger(cfg.home);
       return [groupHistoryTool(new GroupArchive(cfg.home), cfg.telegram.allowFrom, (chat) => ledger.lastQueued(chat)), ...workTools(cfg, ledger, (request, cause) => this.tellWorkQueueFailure(request, cause), (dir) => this.brain.workSenderFor(dir))];
     };
-    this.brain = new Brain(cfg, this.psyche, this.log, () => [...carlTools(this.psyche, this.scheduler, outbox, Object.keys(cfg.post.accounts).length ? this.post : undefined, this.brain.shellSandbox), ...moduleAskTools(cfg, asks), ...groupTools()], { shared: true });
+    this.brain = new Brain(cfg, this.psyche, this.log, () => [...carlTools(this.psyche, this.scheduler, outbox, Object.keys(cfg.post.accounts).length ? this.post : undefined, this.brain.shellSandbox), ...moduleAskTools(cfg, asks), ...groupTools()], { shared: true, secondary: opts.secondary });
     this.brain.replyCheck = workStatusCheck(cfg);
   }
 

@@ -2,10 +2,13 @@
 import type { CarlConfig } from "./config.ts";
 import type { GatewayPlugin } from "./gateway.ts";
 
-export async function loadPlugins(cfg: CarlConfig): Promise<GatewayPlugin[]> {
+/** `secondary`: an extra agent hosted by another agent's gateway. The process updates as one, so only the first agent runs the update plugin. */
+export async function loadPlugins(cfg: CarlConfig, opts: { secondary?: boolean } = {}): Promise<GatewayPlugin[]> {
   const plugins: GatewayPlugin[] = [];
-  const { UpdatePlugin } = await import("./update.ts");
-  plugins.push(new UpdatePlugin());
+  if (!opts.secondary) {
+    const { UpdatePlugin } = await import("./update.ts");
+    plugins.push(new UpdatePlugin());
+  }
   if (cfg.ultraterm) {
     const { UltraTermCompat } = await import("./compat/ultraterm.ts");
     plugins.push(new UltraTermCompat(cfg.ultraterm));

@@ -421,11 +421,11 @@ export class Brain extends EventEmitter {
   private agyBin?: string;
   private trusted: Record<string, string> = {};
   get resolvedPrograms(): Record<string, string> { return this.trusted; }
-  private readonly opts: { shared?: boolean };
+  private readonly opts: { shared?: boolean; secondary?: boolean };
   private get stateDir(): string { return this.opts.shared ? join(this.cfg.home, "state") : join(this.cfg.home, "state", "run", String(process.pid)); }
   get shellSandbox(): string | undefined { return this.sandboxProfile; }
 
-  constructor(cfg: CarlConfig, psyche: Psyche, log: Log, tools: () => ToolDefinition[], opts: { shared?: boolean } = {}) {
+  constructor(cfg: CarlConfig, psyche: Psyche, log: Log, tools: () => ToolDefinition[], opts: { shared?: boolean; secondary?: boolean } = {}) {
     super();
     this.opts = opts;
     this.cfg = cfg;
@@ -532,7 +532,8 @@ export class Brain extends EventEmitter {
     mkdirSync(this.cfg.workspace, { recursive: true, mode: 0o700 });
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
     sweepRunFolders(join(this.cfg.home, "state", "run"));
-    process.chdir(this.stateDir);
+    // The process has one working directory: the first agent in a multi-agent gateway owns it.
+    if (!this.opts.secondary) process.chdir(this.stateDir);
 
     const opEnv = { ...process.env, PATH: operatorPath() };
     this.claudeBin = this.cfg.claude.enabled ? resolveClaude(this.cfg.claude.command, opEnv) : undefined;

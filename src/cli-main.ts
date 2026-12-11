@@ -99,37 +99,59 @@ async function gateway(args: string[]): Promise<number> {
   const cfg = loadConfig();
   const gw = new Gateway(cfg, { verbose: values.verbose });
   for (const plugin of await loadPlugins(cfg)) gw.use(plugin);
+  // One gateway, many agents: each home listed in `agents` runs here as its own Gateway (own bot, persona, schedules, API port).
+  // The first is the lead: it updates the process, owns its working directory and answers signals for all of them.
+  const gateways: InstanceType<typeof Gateway>[] = [gw];
+  for (const home of cfg.agents) {
+    // A broken extra agent is logged and left out; it never keeps the lead agent from starting.
+    try {
+      const extra = loadConfig(home);
+      if (gateways.some((g) => g.cfg.home === extra.home)) throw new ConfigError(`${home} is listed twice or is the lead agent's own home`);
+      const other = new Gateway(extra, { verbose: values.verbose, secondary: true });
+      for (const plugin of await loadPlugins(extra, { secondary: true })) other.use(plugin);
+      gateways.push(other);
+    } catch (e) {
+      gw.log.error("agent not loaded; the gateway runs without it", { home, error: (e as Error).message });
+    }
+  }
+  const maxStopGrace = () => Math.max(...gateways.map((g) => g.scheduler.maxStopGraceMs()));
+  const stopAll = async (reason: string) => {
+    await Promise.all(gateways.map((g) => g.stop(reason).catch((e) => console.error(`carl: stop failed (${g.cfg.name}): ${(e as Error).message}`))));
+  };
+  const exitCode = () => Math.max(...gateways.map((g) => g.exitCode));
   let exiting = false;
   let restarting = false;
   const shutdown = async (signal: string) => {
     if (exiting) return;
     exiting = true;
-    const hard = setTimeout(() => process.exit(gw.exitCode || 1), shutdownHardTimeoutMs(gw.scheduler.maxStopGraceMs()));
+    const hard = setTimeout(() => process.exit(exitCode() || 1), shutdownHardTimeoutMs(maxStopGrace()));
     hard.unref();
-    await gw.stop(signal).catch((e) => console.error(`carl: stop failed: ${(e as Error).message}`));
-    process.exit(gw.exitCode);
+    await stopAll(signal);
+    process.exit(exitCode());
   };
-  // SIGUSR2 (sent by `carl update` and /update): restart on the installed code once nothing is running. The process
+  // SIGUSR2 (sent by `carl update` and /update): restart on the installed code once nothing is running in any agent. The process
   // re-executes its launcher in place, so the pid a supervisor watches stays the same; failing that, it exits 75 to be restarted.
   process.on("SIGUSR2", () => {
     if (exiting || restarting) return;
     restarting = true;
     gw.log.info("restart for an update requested; waiting until nothing is running");
     // Without this, back-to-back schedules keep the gateway busy and the restart never happens.
-    gw.scheduler.drain();
+    for (const g of gateways) g.scheduler.drain();
     // Chats and long jobs are not held, so the wait is bounded: past it the restart goes ahead the way a normal restart
     // does (interrupted schedules resume at the next start).
     const giveUpAt = Date.now() + UPDATE_RESTART_MAX_WAIT_MS;
     const wait = setInterval(async () => {
       if (exiting) return;
-      const busy = gw.brain.busyCount() || gw.scheduler.runningCount();
+      const chats = gateways.reduce((n, g) => n + g.brain.busyCount(), 0);
+      const schedules = gateways.reduce((n, g) => n + g.scheduler.runningCount(), 0);
+      const busy = chats || schedules;
       if (busy && Date.now() < giveUpAt) return;
-      if (busy) gw.log.warn("restart for an update: still busy after the wait limit; restarting now", { waitedMinutes: UPDATE_RESTART_MAX_WAIT_MS / 60_000, chats: gw.brain.busyCount(), schedules: gw.scheduler.runningCount() });
+      if (busy) gw.log.warn("restart for an update: still busy after the wait limit; restarting now", { waitedMinutes: UPDATE_RESTART_MAX_WAIT_MS / 60_000, chats, schedules });
       clearInterval(wait);
       exiting = true;
       // Same ceiling as a normal shutdown: a wedged turn or open stream cannot keep the old version running.
-      setTimeout(() => process.exit(75), shutdownHardTimeoutMs(gw.scheduler.maxStopGraceMs())).unref();
-      await gw.stop("restart for an update").catch((e) => console.error(`carl: stop failed: ${(e as Error).message}`));
+      setTimeout(() => process.exit(75), shutdownHardTimeoutMs(maxStopGrace())).unref();
+      await stopAll("restart for an update");
       const entry = process.env.CARL_ENTRY;
       try {
         if (entry && existsSync(entry)) process.execve!("/bin/sh", ["/bin/sh", entry, "gateway", ...args], process.env);
@@ -153,8 +175,19 @@ async function gateway(args: string[]): Promise<number> {
     await gw.start();
   } catch (e) {
     gw.log.error("carl failed to start", { error: (e as Error).message });
-    await gw.stop(`startup failed: ${(e as Error).message}`).catch(() => {});
+    await stopAll(`startup failed: ${(e as Error).message}`);
     return 78;
+  }
+  gateways[0].log.info("agents", { hosted: gateways.map((g) => g.cfg.name) });
+  // An extra agent that cannot start is logged and left out; it never takes the lead agent down with it.
+  for (const other of gateways.slice(1)) {
+    other.updates = gw.updates;
+    try {
+      await other.start();
+    } catch (e) {
+      other.log.error("agent failed to start; the gateway keeps running without it", { error: (e as Error).message });
+      await other.stop(`startup failed: ${(e as Error).message}`).catch(() => {});
+    }
   }
   await new Promise(() => {}); // run until a signal
   return 0;

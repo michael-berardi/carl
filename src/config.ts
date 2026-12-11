@@ -159,6 +159,8 @@ export interface CarlConfig {
   agentWritable: string[];
   /** MCP servers (by name in pi/mcp.json) that run outside the sandbox: the operator's own control tools. */
   trustedMcp: string[];
+  /** Homes of other agents this one gateway also runs (each its own carl.json, persona, bot token, schedules and API port). One process, one release, one update: no second gateway per agent. */
+  agents: string[];
   /** Self-update (src/update.ts): a daily look at the latest GitHub release (check), and installing it without asking (auto). */
   update: { check: boolean; auto: boolean };
 }
@@ -293,6 +295,7 @@ export function loadConfig(home = carlHome()): CarlConfig {
     shellEnv: strList(raw.shellEnv, "shellEnv"),
     agentWritable: strList(raw.agentWritable, "agentWritable").map((p) => abs(p, home)),
     trustedMcp: strList(raw.trustedMcp, "trustedMcp"),
+    agents: strList(raw.agents, "agents").map((p) => abs(p, home)),
     update: {
       check: raw.update?.check === undefined ? true : bool(raw.update.check, "update.check"),
       auto: raw.update?.auto === undefined ? false : bool(raw.update.auto, "update.auto"),

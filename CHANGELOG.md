@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.0 (2026-12-11)
+
+- **One gateway runs many agents (`agents` in `carl.json`; `src/cli-main.ts`, `src/gateway.ts`, `src/plugins.ts`).** List other agents' homes (`"agents": ["~/.carl-team"]`) and the one gateway process runs each as its own bot (own config, token, persona, schedules, API port) beside the first. There is no second gateway per agent, so no second install link to fall behind on updates: the first agent updates the process, the restart waits until every agent is idle, and all of them come back on the new release together. An extra agent that fails to load or start is logged and skipped. Documented in `docs/CONFIGURATION.md`.
+
 ## 0.28.5 (2026-12-11)
 
 - **Telegram reconnects within 10 s after a network drop (`src/channels/telegram.ts`).** A DNS or offline failure (Wi-Fi blip, sleep/wake) used to back the poll off to 60 s, so UltraBot showed "Connecting" and logged `getUpdates failed (0)` for a minute after the network was already back. Network-level failures now wait at most 10 s; server errors (429/5xx) keep the 60 s cap. Recovery is logged (`telegram poll recovered`).
