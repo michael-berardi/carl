@@ -15,6 +15,7 @@ export const API = "claude-code-cli";
 export const CLAUDE_MODELS: { id: string; name: string; native: string; contextWindow: number; maxTokens: number }[] = [
   { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", native: "claude-sonnet-5-5", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", native: "claude-opus-5-5", contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: "claude-fable-5-2", name: "Claude Fable 5.2", native: "claude-fable-5-2", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-fable-5-1", name: "Claude Fable 5.1", native: "claude-fable-5-1", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-sonnet-5", name: "Claude Sonnet 5", native: "claude-sonnet-5", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-opus-5", name: "Claude Opus 5", native: "claude-opus-5", contextWindow: 1_000_000, maxTokens: 64_000 },

@@ -179,3 +179,27 @@ test("the engine's errors are named so failover, retry and login checks know the
   assert.ok(!isTransientFailure("HTTP 429: usage limit reached"));
   assert.ok(!isTransientFailure("HTTP 400: bad request"));
 });
+
+test("model context windows resolve from on-file catalogs and default to 1M instead of 200k", (t) => {
+  const { dir } = home(t, {
+    providers: {
+      custom: {
+        baseUrl: "https://router.example.test/v1",
+        models: [{ id: "omitted-window-model" }],
+      },
+    },
+  });
+  writeFileSync(join(dir, "models-store.json"), JSON.stringify({
+    anthropic: { models: [{ id: "stored-small", contextWindow: 200_000 }, { id: "stored-huge", contextWindow: 2_000_000 }] },
+    custom: { models: [{ id: "omitted-window-model", contextWindow: 512_000 }] },
+  }));
+  const reg = new CarlModelRegistry({
+    authPath: join(dir, "auth.json"),
+    modelsPath: join(dir, "models.json"),
+    env: { HOME: dir },
+  });
+  assert.equal(reg.getModel("custom", "omitted-window-model")?.contextWindow, 512_000);
+  assert.equal(reg.getModel("anthropic", "stored-small")?.contextWindow, 200_000);
+  assert.equal(reg.getModel("anthropic", "stored-huge")?.contextWindow, 2_000_000);
+  assert.equal(reg.getModel("anthropic", "brand-new-unlisted")?.contextWindow, 1_000_000);
+});

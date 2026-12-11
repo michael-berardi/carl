@@ -6,10 +6,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  DEFAULT_CONTEXT_WINDOW,
   createAnthropicProvider,
   createGeminiProvider,
   createOpenAiChatProvider,
   createOpenAiResponsesProvider,
+  lookupModelContextWindow,
 } from "gauss-harness";
 import type { ModelSpec } from "./tool-types.ts";
 
@@ -208,7 +210,9 @@ export class CarlModelRegistry {
                 reasoning: Boolean(m.reasoning),
                 input: Array.isArray(m.input) ? m.input : ["text"],
                 cost: m.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: Number(m.contextWindow) || 128_000,
+                contextWindow: Number(m.contextWindow)
+                  || lookupModelContextWindow({ provider: id, model: m.id, baseUrl: m.baseUrl || baseUrl, env: this.contextLookupEnv() })
+                  || DEFAULT_CONTEXT_WINDOW,
                 maxTokens: Number(m.maxTokens) || 16_384,
               }))
           : base?.models ?? [];
@@ -283,11 +287,22 @@ export class CarlModelRegistry {
         reasoning: true,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 200_000,
+        contextWindow:
+          lookupModelContextWindow({ provider: providerId, model: modelId, baseUrl: prov.baseUrl, env: this.contextLookupEnv() })
+          || DEFAULT_CONTEXT_WINDOW,
         maxTokens: 16_384,
       };
     }
     return undefined;
+  }
+
+  private contextLookupEnv(): NodeJS.ProcessEnv {
+    if (this.env.PI_CODING_AGENT_DIR || this.env.GAUSS_MODELS_FILE !== undefined) return this.env;
+    const dir = dirname(this.modelsPath);
+    if (existsSync(join(dir, "models-store.json")) || existsSync(join(dir, "agy", "models-cache.json"))) {
+      return { ...this.env, PI_CODING_AGENT_DIR: dir };
+    }
+    return this.env;
   }
 
   /** The listed models that can be called now: those of a provider with a login. */

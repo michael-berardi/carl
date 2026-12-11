@@ -75,4 +75,30 @@ declare module "gauss-harness" {
   export function checkClaudeOverrides(env?: NodeJS.ProcessEnv): void;
   export function mapToolName(name: string): string;
   export function unmapToolName(name: string): string;
+  export const DEFAULT_CONTEXT_WINDOW: number;
+  export function contextWindowsCachePath(env?: NodeJS.ProcessEnv): string;
+  export function lookupModelContextWindow(opts?: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    baseUrl?: string;
+    config?: Record<string, any> | null;
+    env?: NodeJS.ProcessEnv;
+  }): number;
+  export function resolveModelContextWindow(opts?: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    baseUrl?: string;
+    explicit?: number | null;
+    config?: Record<string, any> | null;
+    fallback?: number;
+    env?: NodeJS.ProcessEnv;
+  }): { contextWindow: number; explicit: boolean };
+  export function recordLearnedContextWindow(opts?: {
+    provider?: string;
+    model?: string;
+    contextWindow?: number;
+    env?: NodeJS.ProcessEnv;
+  }): boolean;
 }
