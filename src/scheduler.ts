@@ -100,12 +100,15 @@ export class Scheduler {
   private jobs: Job[] = [];
   private timer?: NodeJS.Timeout;
   private readonly running = new Set<string>();
-  /** Jobs running now (a restart for an update waits for them). */
+  /** Jobs running now (a restart for an update waits for them). Every run is added when it starts and removed in its
+   *  finally block, so this is exactly the in-flight schedule runs. */
   runningCount(): number { return this.running.size; }
   /** Set while a restart for an update waits for running jobs: due jobs are not started, so the wait ends. Due slots
    *  stay due (nextRunAt is untouched) and run right after the restart. */
   private draining = false;
   drain(): void { this.draining = true; }
+  /** A restart for an update was deferred (work was still running): due jobs run normally again. */
+  undrain(): void { this.draining = false; }
   isDraining(): boolean { return this.draining; }
   /** Process groups of running command jobs, killed on stop. */
   readonly children = new Set<number>();

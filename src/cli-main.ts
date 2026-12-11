@@ -1,6 +1,7 @@
 // carl <command>: gateway | setup | update | init | status | doctor | ask | send | reflect | schedules
 import "./privacy.ts"; // first: private defaults before any SDK module loads
-import { shutdownHardTimeoutMs, UPDATE_RESTART_MAX_WAIT_MS } from "./shutdown.ts";
+import { shutdownHardTimeoutMs } from "./shutdown.ts";
+import { createUpdateRestart } from "./update-restart.ts";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -120,7 +121,6 @@ async function gateway(args: string[]): Promise<number> {
   };
   const exitCode = () => Math.max(...gateways.map((g) => g.exitCode));
   let exiting = false;
-  let restarting = false;
   const shutdown = async (signal: string) => {
     if (exiting) return;
     exiting = true;
@@ -131,23 +131,18 @@ async function gateway(args: string[]): Promise<number> {
   };
   // SIGUSR2 (sent by `carl update` and /update): restart on the installed code once nothing is running in any agent. The process
   // re-executes its launcher in place, so the pid a supervisor watches stays the same; failing that, it exits 75 to be restarted.
-  process.on("SIGUSR2", () => {
-    if (exiting || restarting) return;
-    restarting = true;
-    gw.log.info("restart for an update requested; waiting until nothing is running");
-    // Without this, back-to-back schedules keep the gateway busy and the restart never happens.
-    for (const g of gateways) g.scheduler.drain();
-    // Chats and long jobs are not held, so the wait is bounded: past it the restart goes ahead the way a normal restart
-    // does (interrupted schedules resume at the next start).
-    const giveUpAt = Date.now() + UPDATE_RESTART_MAX_WAIT_MS;
-    const wait = setInterval(async () => {
+  // A restart that is still waiting for running work past the wait limit is deferred, never forced: active runs are not killed.
+  const updateRestart = createUpdateRestart({
+    log: gw.log,
+    busy: () => ({
+      chats: gateways.reduce((n, g) => n + g.brain.busyCount(), 0),
+      schedules: gateways.reduce((n, g) => n + g.scheduler.runningCount(), 0),
+    }),
+    // Without the drain, back-to-back schedules keep the gateway busy and the restart never happens.
+    drain: () => { for (const g of gateways) g.scheduler.drain(); },
+    undrain: () => { for (const g of gateways) g.scheduler.undrain(); },
+    restart: async () => {
       if (exiting) return;
-      const chats = gateways.reduce((n, g) => n + g.brain.busyCount(), 0);
-      const schedules = gateways.reduce((n, g) => n + g.scheduler.runningCount(), 0);
-      const busy = chats || schedules;
-      if (busy && Date.now() < giveUpAt) return;
-      if (busy) gw.log.warn("restart for an update: still busy after the wait limit; restarting now", { waitedMinutes: UPDATE_RESTART_MAX_WAIT_MS / 60_000, chats, schedules });
-      clearInterval(wait);
       exiting = true;
       // Same ceiling as a normal shutdown: a wedged turn or open stream cannot keep the old version running.
       setTimeout(() => process.exit(75), shutdownHardTimeoutMs(maxStopGrace())).unref();
@@ -159,7 +154,12 @@ async function gateway(args: string[]): Promise<number> {
         console.error(`carl: cannot re-execute ${entry}: ${(e as Error).message}`);
       }
       process.exit(75);
-    }, 2_000);
+    },
+  });
+  for (const g of gateways) g.requestUpdateRestart = () => updateRestart.request();
+  process.on("SIGUSR2", () => {
+    if (exiting) return;
+    updateRestart.request();
   });
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));

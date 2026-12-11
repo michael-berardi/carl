@@ -82,6 +82,8 @@ export class Gateway {
   telegram?: TelegramChannel;
   /** Set by the update plugin: Telegram /update, its buttons and the portal all use the same actions. */
   updates?: UpdateControls;
+  /** Set by the CLI: ask for a restart on installed code. It waits for running work and is deferred, never forced. */
+  requestUpdateRestart?: () => boolean;
   private asks?: Asks;
   slack?: import("./channels/slack.ts").SlackChannel;
   discord?: import("./channels/discord.ts").DiscordChannel;
@@ -286,6 +288,7 @@ export class Gateway {
       startedAt: this.startedAt.toISOString(),
       model: this.cfg.model,
       activeRuns: this.brain.busyCount(),
+      activeSchedules: this.scheduler.runningCount(),
       conversations: this.brain.activeConversations().length,
       telegram: this.telegram?.status ?? { state: "off" },
       slack: this.slack?.status ?? { state: "off" },

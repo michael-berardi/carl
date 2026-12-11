@@ -430,6 +430,7 @@ interface State {
   skipped?: string;        // this version's notices are hidden; a newer version notifies again
   autoOfferDeclined?: boolean; // "Install future updates automatically?" was answered no (or auto turned off): never ask again
   previousAt?: number;     // when the rollback link was made, for the seven-day bound
+  restartPending?: string;  // a restart was deferred because work was running; the gateway retries it when idle
   installed?: { from: string; to: string; at: number };
   error?: string;
 }
@@ -479,17 +480,32 @@ export function autoLog(home: string, level: string, msg: string, data: Record<s
 const RESTARTS_ON_SIGNAL = "0.10.0";
 
 /** Ask the gateway on this home to restart on the installed code once it is idle. */
-function signalGateway(home: string): number | undefined {
+function signalGateway(home: string, target?: string): { pid?: number; deferred?: boolean } {
   try {
     const pid = Number(readFileSync(join(home, "state", "gateway.pid"), "utf8").trim());
-    if (!pid) return undefined;
-    const running = String(JSON.parse(readFileSync(join(home, "state", "status.json"), "utf8")).version ?? "");
-    if (!STABLE.test(running) || isNewer(RESTARTS_ON_SIGNAL, running)) return undefined;
+    if (!pid) return {};
+    const status = JSON.parse(readFileSync(join(home, "state", "status.json"), "utf8"));
+    const action = gatewayRestartAction(status);
+    if (action === "none") return {};
     const cmd = spawnSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 5_000 }).stdout ?? "";
-    if (!/main\.ts gateway/.test(cmd)) return undefined;
+    if (!/main\.ts gateway/.test(cmd)) return {};
+    // A busy gateway is never signalled: the signal starts a drain, and a run that just started must not be raced.
+    // The request is remembered instead, and the gateway asks for the restart itself on its next idle update tick.
+    if (action === "defer") {
+      writeState(home, { restartPending: target ?? "update" });
+      return { pid, deferred: true };
+    }
     process.kill(pid, "SIGUSR2");
-    return pid;
-  } catch { return undefined; }
+    return { pid };
+  } catch { return {}; }
+}
+
+/** What to do about the gateway on this home: signal it, defer while it runs work, or leave it alone. */
+export function gatewayRestartAction(status: { version?: string; activeRuns?: number; activeSchedules?: number }): "signal" | "defer" | "none" {
+  const running = String(status.version ?? "");
+  if (!STABLE.test(running) || isNewer(RESTARTS_ON_SIGNAL, running)) return "none";
+  const active = Number(status.activeRuns ?? 0) + Number(status.activeSchedules ?? 0);
+  return active > 0 ? "defer" : "signal";
 }
 
 /** The version a live gateway on this home runs, if one does. */
@@ -562,8 +578,9 @@ export async function updateCommand(args: string[], io: UpdateIO = {}): Promise<
     if (args.includes("--rollback")) {
       const to = rollback(inst);
       out(`Rolled back to ${basename(to)}.`);
-      const pid = signalGateway(home);
-      if (pid) out(`The gateway (pid ${pid}) restarts on it once nothing is running.`);
+      const sig = signalGateway(home, basename(to));
+      if (sig.deferred) out(`The gateway (pid ${sig.pid}) is running work; it restarts on it once nothing is running.`);
+      else if (sig.pid) out(`The gateway (pid ${sig.pid}) restarts on it once nothing is running.`);
       return 0;
     }
     // Retire the rollback copy once this version has run, unless a gateway here still runs the old code.
@@ -587,8 +604,8 @@ export async function updateCommand(args: string[], io: UpdateIO = {}): Promise<
     const done = await (io.installer ?? install)(rel, inst, repoSlug(inst.root));
     writeState(home, { installed: { from: done.from, to: done.to, at: Date.now() }, previousAt: inst.kind === "release" ? Date.now() : undefined });
     out(`Installed Carl ${done.to} (${done.path}).${inst.kind === "release" ? " Undo with: carl update --rollback" : ""}`);
-    const pid = signalGateway(home);
-    out(pid ? `The gateway (pid ${pid}) restarts on ${done.to} once nothing is running.` : "Start or restart the gateway to run it.");
+    const sig = signalGateway(home, done.to);
+    out(sig.deferred ? `The gateway (pid ${sig.pid}) is running work; it restarts on ${done.to} once nothing is running.` : sig.pid ? `The gateway (pid ${sig.pid}) restarts on ${done.to} once nothing is running.` : "Start or restart the gateway to run it.");
     // Asked once, on a TTY, after a successful install; "no" is remembered.
     if (interactive && !readAutoConfig(home) && !readState(home).autoOfferDeclined) {
       if (await ask("Install future updates automatically? [y/N] ", false)) {
@@ -659,6 +676,8 @@ export class UpdatePlugin implements GatewayPlugin {
       setCheck: (on) => this.setCheck(on),
     };
     const s = readState(home);
+    // A restart deferred by an earlier process (busy gateway) is stale once the gateway starts again.
+    if (s.restartPending) writeState(home, { restartPending: undefined });
     cleanupPrevious(home); // this version now runs (or seven days passed): the rollback copy goes
     if (s.installed && s.installed.to === VERSION) {
       writeState(home, { installed: undefined });
@@ -769,11 +788,18 @@ export class UpdatePlugin implements GatewayPlugin {
       this.latest = rel;
       writeState(gw.cfg.home, { checkedAt: this.clock.now(), latest: rel.version, error: undefined });
       if (!isNewer(rel.version, VERSION)) {
-        if (gw.cfg.update.auto) gw.log.info("auto-update skipped", { reason: "already current", version: rel.version });
+        if (readState(gw.cfg.home).restartPending) {
+          this.requestRestart();
+          delay = BUSY_RETRY_MS;
+        } else if (gw.cfg.update.auto) {
+          gw.log.info("auto-update skipped", { reason: "already current", version: rel.version });
+        }
       } else if (readState(gw.cfg.home).skipped === rel.version) {
         gw.log.info("update notice skipped", { reason: "version skipped", version: rel.version });
       } else if (!gw.cfg.update.auto) {
         this.notify(rel);
+        // A manual install (or rollback) that found the gateway busy left a restart request behind.
+        if (readState(gw.cfg.home).restartPending) { this.requestRestart(); delay = BUSY_RETRY_MS; }
       } else {
         // Auto-install must not depend on `checkedAt` or `notified`: either can come from a CLI check or a failed
         // earlier attempt. `installed` is written only after a real install, and the child signals the gateway to
@@ -784,8 +810,14 @@ export class UpdatePlugin implements GatewayPlugin {
           delay = BUSY_RETRY_MS;
         } else if (s.installed?.to === rel.version) {
           gw.log.info("auto-update skipped", { reason: "installed, waiting for restart", version: rel.version });
+          // Idle again: ask for the restart a busy gateway deferred, and check back in case it defers again.
+          this.requestRestart();
+          delay = BUSY_RETRY_MS;
+        } else if (s.restartPending && this.requestRestart()) {
+          delay = BUSY_RETRY_MS;
         } else {
           const r = await this.apply(rel);
+          if (r.deferred) delay = BUSY_RETRY_MS;
           if (!r.ok) this.notify(rel, r.text); // a failed auto-install falls back to the notice
         }
       }
@@ -796,14 +828,30 @@ export class UpdatePlugin implements GatewayPlugin {
     this.schedule(delay);
   }
 
+  /** Ask the gateway process to restart on the installed code. It waits for running work and defers rather than forcing. */
+  private requestRestart(): boolean {
+    const gw = this.gw!;
+    if (gw.brain.busyCount() > 0 || gw.scheduler.runningCount() > 0) return false;
+    if (gw.requestUpdateRestart) return gw.requestUpdateRestart();
+    return signalGateway(gw.cfg.home).pid !== undefined; // no gateway hook (a test or a standalone plugin): signal it
+  }
+
   /**
    * Install through `carl update` in a low-priority child process: npm runs there, so the gateway keeps answering
    * meanwhile. The child signals this gateway (SIGUSR2), which restarts on the new code once nothing is running.
    */
-  private async apply(rel: Release): Promise<{ ok: boolean; text: string }> {
+  private async apply(rel: Release): Promise<{ ok: boolean; text: string; deferred?: boolean }> {
     if (this.installing) return { ok: true, text: "An update is already being installed." };
-    this.installing = true;
     const gw = this.gw!;
+    // Re-checked here, not only in the tick: a run can start between the check and the install, and it must not be raced.
+    const chats = gw.brain.busyCount();
+    const schedules = gw.scheduler.runningCount();
+    if (chats > 0 || schedules > 0) {
+      gw.log.info("auto-update deferred", { reason: "runs active", version: rel.version, chats, schedules });
+      autoLog(gw.cfg.home, "info", "install deferred", { version: rel.version, chats, schedules });
+      return { ok: true, deferred: true, text: `Update to ${rel.version} deferred: ${chats} chat(s) and ${schedules} schedule(s) still running.` };
+    }
+    this.installing = true;
     autoLog(gw.cfg.home, "info", "install started", { version: rel.version });
     try {
       const entry = process.env.CARL_ENTRY;

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Gateway } from "../src/gateway.ts";
-import { UpdatePlugin } from "../src/update.ts";
+import { gatewayRestartAction, UpdatePlugin } from "../src/update.ts";
 import { VERSION } from "../src/version.ts";
 
 const DAY_MS = 24 * 3600_000;
@@ -159,4 +159,51 @@ test("auto-install is skipped when the release is installed but the gateway has 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("apply re-checks running work right before installing and defers instead of racing it", async () => {
+  const dir = home();
+  try {
+    // The tick's busy check passed, then a run started: apply must see it and install nothing.
+    const { gw, entries } = fakeGateway(dir, true, 1);
+    const plugin = new UpdatePlugin(fakeClock(Date.now()) as any);
+    plugin.start(gw);
+    const r = await (plugin as any).apply({ version: LATEST, tag: `v${LATEST}`, notes: "", url: "" });
+    assert.equal(r.deferred, true);
+    assert.equal(r.ok, true, "a deferral is not a failure and never notifies as one");
+    const deferred = entries.find((e) => e.msg === "auto-update deferred");
+    assert.equal(deferred?.data?.reason, "runs active");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an installed release re-requests the restart on the next idle tick and checks back soon", async () => {
+  const dir = home();
+  try {
+    const r = await withFakeGitHub(async () => {
+      putState(dir, { latest: LATEST, installed: { from: VERSION, to: LATEST, at: Date.now() } });
+      const clock = fakeClock(Date.now());
+      const { gw, entries } = fakeGateway(dir, true, 0);
+      let requested = 0;
+      (gw as any).requestUpdateRestart = () => { requested++; return true; };
+      const plugin = new UpdatePlugin(clock as any);
+      plugin.start(gw);
+      await (plugin as any).tick();
+      return { requested, entries, delays: clock.delays };
+    });
+    assert.equal(r.requested, 1, "the deferred restart is asked for again once the gateway is idle");
+    const skip = r.entries.find((e) => e.msg === "auto-update skipped");
+    assert.equal(skip?.data?.reason, "installed, waiting for restart");
+    assert.ok(r.delays.at(-1)! < DAY_MS, "it checks back soon in case the restart defers again");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the gateway is only signalled for a restart when it is idle", () => {
+  assert.equal(gatewayRestartAction({ version: VERSION }), "signal");
+  assert.equal(gatewayRestartAction({ version: VERSION, activeRuns: 1 }), "defer", "a running turn is never raced");
+  assert.equal(gatewayRestartAction({ version: VERSION, activeSchedules: 1 }), "defer", "a running schedule is never raced");
+  assert.equal(gatewayRestartAction({ version: "0.9.0" }), "none", "a gateway too old for SIGUSR2 is left alone");
 });

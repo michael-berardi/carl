@@ -123,5 +123,12 @@ test("a pending update restart holds new scheduled runs so the gateway can go id
   assert.equal(runs, 0, "an unforced run is held while draining");
   await s.runNow(job.id, { force: true });
   assert.equal(runs, 1, "the operator's forced run still goes through");
+  // A deferred restart clears the hold: due jobs run normally again.
+  s.undrain();
+  assert.equal(s.isDraining(), false);
+  (s as any).find(job.id).nextRunAt = Date.now() - 1_000;
+  await (s as any).tick();
+  await wait(50);
+  assert.equal(runs, 2, "after a deferred restart the due job runs again");
   await s.stop("test");
 });

@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.1 (2026-12-11)
+
+- **Auto-update restarts never interrupt active turns or schedule runs (`src/update-restart.ts`, `src/update.ts`, `src/cli-main.ts`, `src/scheduler.ts`, `src/gateway.ts`).** `UpdatePlugin.apply()` and `signalGateway()` re-check active chat turns and running schedules right before applying or signalling `SIGUSR2` (deferring via `restartPending` when busy), and the `SIGUSR2` restart handler now defers and undrains instead of force-exiting when active work is still running past `UPDATE_RESTART_MAX_WAIT_MS`.
+
 ## 0.29.0 (2026-12-11)
 
 - **One gateway runs many agents (`agents` in `carl.json`; `src/cli-main.ts`, `src/gateway.ts`, `src/plugins.ts`).** List other agents' homes (`"agents": ["~/.carl-team"]`) and the one gateway process runs each as its own bot (own config, token, persona, schedules, API port) beside the first. There is no second gateway per agent, so no second install link to fall behind on updates: the first agent updates the process, the restart waits until every agent is idle, and all of them come back on the new release together. An extra agent that fails to load or start is logged and skipped. Documented in `docs/CONFIGURATION.md`.
