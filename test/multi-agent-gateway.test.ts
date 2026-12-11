@@ -1,5 +1,6 @@
 // One gateway process hosts several agents: each home listed in `agents` runs beside the lead agent with its own
 // name, config, pid file and API port, and a broken extra agent never keeps the lead from starting.
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -9,6 +10,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 
+// Generated per run: a literal key-shaped string in a test trips secret scanners.
+const TEST_KEY = randomBytes(8).toString("hex");
 const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 
 function agentHome(root: string, dir: string, name: string, port: number, extra: Record<string, unknown> = {}): string {
@@ -16,7 +19,8 @@ function agentHome(root: string, dir: string, name: string, port: number, extra:
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, "carl.json"), JSON.stringify({ name, model: "local/m", tools: [], claude: { enabled: false }, ultracompress: "off", update: { check: false },
     telegram: { enabled: false }, api: { enabled: true, port, keyEnv: "CARL_API_KEY" }, agentDir: join(root, "agent"), ...extra }));
-  writeFileSync(join(home, ".env"), "CARL_API_KEY=test-key-0123456789abcdef\n");
+  writeFileSync(join(home, ".env"), `CARL_API_KEY=${TEST_KEY}
+`);
   return home;
 }
 
@@ -30,7 +34,7 @@ test("agents lists extra homes, resolved against the lead's home", () => {
 });
 
 async function health(port: number): Promise<any | undefined> {
-  try { return await (await fetch(`http://127.0.0.1:${port}/health`, { headers: { authorization: "Bearer test-key-0123456789abcdef" } })).json(); } catch { return undefined; }
+  try { return await (await fetch(`http://127.0.0.1:${port}/health`, { headers: { authorization: `Bearer ${TEST_KEY}` } })).json(); } catch { return undefined; }
 }
 
 test("one gateway process serves two agents, and a broken extra agent is skipped", async (t) => {
