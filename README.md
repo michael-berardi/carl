@@ -99,6 +99,22 @@ Measured 2026-12-11 on the same 6-task gateway suite (paired and interleaved, sa
 
 Wall times and cache rates depend on the provider's load that hour. Two earlier runs of the same suite the same day and the day before (Carl 0.28.5 and 0.28.0) pointed the same way: 21% to 27% less wall time, 36% to 42% less idle RAM, and a 31× to 32× faster cold prompt.
 
+### Against the Hermes gateway Carl replaced
+
+Hermes Agent 0.21.5 (the UltraBot configuration, same Claude Sonnet 5.5 on the same login, medium reasoning, its API server) against Carl 0.29.0, through each gateway's OpenAI-compatible API on the same fixture workspace, paired and interleaved, measured 2026-12-11. Both passed 6/6 checks:
+
+| Metric | Hermes 0.21.5 | Carl 0.29.0 | Delta |
+|---|---:|---:|---:|
+| Python / Node dependencies installed | 87 packages · 169 MB | **1 package · 0.62 MB** | **−99.6%** |
+| Gateway boot | 2,274 ms | **206 ms** | **11× faster** |
+| Idle / active gateway RAM | 307.1 / 254.1 MB | **96.3 / 61.1 MB** | **−69% / −76%** |
+| Total wall time (6 tasks) | 62.1 s | **31.1 s** | **−49.9%** |
+| Total prompt tokens | 512,908 | **62,697** | **−87.8%** |
+| Prompt tokens, "17 × 23" | 31,791 | **3,270** | **9.7× fewer** |
+| Long-context + compaction | 18.8 s · 191.9k tok | **8.9 s · 21.5k tok** | **−52.6% time** |
+
+One run each; Hermes reports no cached-token counts, so cache rates are not compared. This replaces an earlier 2026-10-15 comparison against an older Carl.
+
 ## Principles
 
 Carl is private, free and neutral.
