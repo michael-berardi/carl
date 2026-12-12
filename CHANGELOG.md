@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.8 (2026-12-12)
+
+- Updated the bundled runtime to Gauss 0.6.2. This keeps Carl on the current Gauss release; no change to Carl's gateway behavior.
+
 ## 0.29.7
 
 - Updated the bundled runtime to Gauss 0.6.1, which keeps direct OpenAI Responses requests associated with the same conversation when a session ID is supplied.
