@@ -24,8 +24,6 @@
 
 Carl is a bot gateway for people who run AI agents. One process on your own machine connects them to Telegram, Slack, Discord, a web app, an OpenAI-compatible API and a scheduler. Ask what they are doing from your phone, tell them what to do next, and tap **Run once** or **Deny** before anything risky runs.
 
-It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **317 ms** (6,506 ms on the Pi SDK it replaced), with 1 production package instead of 117 and 41% less idle RAM, same model and same 6/6 pass rate (measured 2026-12-11, table below).
-
 <table>
 <tr><td><b>Lives in your chats</b></td><td>Telegram, Slack and Discord from one process, one conversation per chat or thread. Voice notes, photos, files and PDFs. A message sent mid-turn joins that turn. In team groups it answers only when addressed.</td></tr>
 <tr><td><b>Asks before risky actions</b></td><td>Deletes, <code>git push</code>, deploys and billing changes show you the exact command with <b>Run once</b> and <b>Deny</b>. <code>sudo</code> and force-pushes to <code>main</code> never run. Unattended runs refuse instead of asking.</td></tr>
@@ -33,7 +31,7 @@ It is small on purpose. Powered by Gauss, a cold `carl` prompt takes **317 ms** 
 <tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, powered by <a href="https://github.com/michael-berardi/gauss">Gauss</a> (one zero-dependency engine — 0.62 MB installed, down from 118 MB and 117 packages). The web app uses no framework.</td></tr>
+<tr><td><b>Small and readable</b></td><td>TypeScript on Node 22.19+, no build step, powered by <a href="https://github.com/michael-berardi/gauss">Gauss</a> (one engine with no runtime dependencies). The web app uses no framework.</td></tr>
 </table>
 
 ## Install
@@ -78,43 +76,9 @@ carl update          install the latest release (--rollback to undo)
 carl help            every command
 ```
 
-## Why it is small
+## Runtime
 
-Most bot frameworks send tens of thousands of tokens of instructions and tool schemas with every message. Carl runs on [Gauss](https://github.com/michael-berardi/gauss) with zero third-party runtime dependencies: its fixed prompt stays small and cache-stable, large MCP toolsets defer behind `tool_search` and `mcp_call` (or `codemode`), multiple tool calls in one turn run in parallel, large tool output spills to a file with head and tail kept, and context compaction is deterministic (<5 ms, zero LLM calls).
-
-Measured 2026-12-11 on the same 6-task gateway suite, paired and interleaved, on Claude Sonnet 5.5 through one Claude Code login and each gateway's OpenAI-compatible API. Both sides are stock: the config `carl init` writes, changed only for the model, the API port and Telegram off. Replacing the Pi SDK with Gauss kept the same 6/6 pass rate:
-
-| Metric | Carl 0.27.4 (Pi SDK) | Carl 0.29.0 (Gauss 0.4.2) | Delta |
-|---|---:|---:|---:|
-| Installed dependencies (production) | 117 packages · 118.1 MB | **1 package · 0.62 MB** | **−99.5%** |
-| Cold `carl prompt` | 6,506 ms | **317 ms** | **21× faster** |
-| Gateway boot | 752 ms | **314 ms** | **2.4× faster** |
-| Idle / active gateway RAM | 162.0 / 83.4 MB | **95.2 / 61.8 MB** | **−41% / −26%** |
-| Total wall time (6 tasks) | 45.6 s | **37.4 s** | **−17.9%** |
-| Total prompt tokens | 70,256 | **49,466** | **−29.6%** |
-| Uncached input tokens | 10,917 | **2,032** | **−81.4%** |
-| Prompt cache hit rate | 84.5% | **95.9%** | **+11.4 pp** |
-| Long-context + compaction | 24.0 s · 31.2k tok | **13.6 s · 18.5k tok** | **−43.6% time** |
-| Accuracy / safety pass rate | 6/6 | **6/6** | **100%** |
-
-Wall times and cache rates depend on the provider's load that hour; earlier runs of the same suite (Carl 0.28.0, 0.28.5 and 0.29.0 on a tuned config) pointed the same way.
-
-### Against Hermes Agent
-
-Stock Hermes Agent 0.21.5 (upstream release v2026.9.24, default config, plus Nous Research's official `claude-subscription-directsdk` plugin to reach a Claude login) against stock Carl 0.29.0, same model and login, same fixture, paired and interleaved after one untimed warm-up message each, 2026-12-11. Both passed 6/6:
-
-| Metric | Hermes 0.21.5 | Carl 0.29.0 | Delta |
-|---|---:|---:|---:|
-| Installed dependencies | 90 packages · 199 MB | **1 package · 0.62 MB** | **−99.7%** |
-| Gateway boot | 2,195 ms | **309 ms** | **7.1× faster** |
-| Idle / active gateway RAM | 250.9 / 275.9 MB | **95.8 / 92.0 MB** | **−62% / −67%** |
-| Total wall time (6 tasks) | 44.4 s | **31.2 s** | **−29.9%** |
-| Total prompt tokens | 298,358 | **49,458** | **6.0× fewer** |
-| Prompt tokens, "17 × 23" | 19,599 | **2,726** | **7.2× fewer** |
-| Long-context + compaction | 15.5 s · 119.4k tok | **12.0 s · 18.5k tok** | **−22.4% time** |
-| First message after install (one time) | 130.5 s | **3.3 s** | **40× faster** |
-
-One run each; Hermes reports no cached-token counts, so cache rates are not compared. Hermes spent about two minutes on its first message after install, then answered in about two seconds. An earlier comparison on a patched Hermes with a deployment config is withdrawn: it was not stock.
+Carl runs on [Gauss](https://github.com/michael-berardi/gauss), its only production dependency. It runs independent tool calls in parallel, spills large outputs to files and compacts context without a model call. Performance comparisons made with earlier engines do not describe this release.
 
 ## Principles
 

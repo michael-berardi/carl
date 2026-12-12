@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.7
+
+- Updated the bundled runtime to Gauss 0.6.1, which keeps direct OpenAI Responses requests associated with the same conversation when a session ID is supplied.
+
 ## 0.29.6 (2026-12-12)
 
 - **Updated bundled runtime to Gauss `v0.6.0` (`package.json`, `package-lock.json`).** `/login` in a session and `gauss login` on the command line sign in with ChatGPT (OpenAI's ChatGPT-plan flow) and store the sign-in in the same owner-only `auth.json` entry Steak Pi uses, so one sign-in serves both; `/model` with no argument opens a filterable selection list of the models your sign-ins offer (ChatGPT account catalog, `agy` catalog, current model) with an effort list where the model has effort levels; a slash-command prefix with exactly one match runs on Enter. An expired ChatGPT sign-in is renewed with its refresh token under Steak Pi's own `auth.json.lock` (re-reading the file inside the lock and keeping every other entry) so Gauss and Steak Pi never revoke each other's rotated tokens, and a refused renewal names the cause and says to run `/login`.
