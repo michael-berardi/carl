@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.5 (2026-12-12)
+
+- **Updated bundled runtime to Gauss `v0.5.1` (`package.json`, `package-lock.json`).** On the Antigravity provider, `agy` model and effort selection now maps an effort-suffixed id to the session's base model plus its separate thought level and refuses an unoffered model or effort with a named error instead of silently running agy's default Gemini model; the `agy` model catalog and the separate Gemini subscription usage meter are available to the runtime. The `openai` provider at `api.openai.com` falls back to the ChatGPT-subscription sign-in Steak Pi already stores when no API key is configured, so a ChatGPT plan runs GPT models with no second login (read-only token, never logged, never sent to a custom base URL).
+
 ## 0.29.4 (2026-12-11)
 
 - Bumps the bundled Gauss runtime to v0.4.7. On the Antigravity provider, a long Carl `bash` call is now clamped below the MCP tool deadline and tells the agent to run long work detached (`nohup CMD > LOG 2>&1 &`) and poll it, instead of running past the deadline and reopening the session.
