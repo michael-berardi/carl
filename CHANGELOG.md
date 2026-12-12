@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.6 (2026-12-12)
+
+- **Updated bundled runtime to Gauss `v0.6.0` (`package.json`, `package-lock.json`).** `/login` in a session and `gauss login` on the command line sign in with ChatGPT (OpenAI's ChatGPT-plan flow) and store the sign-in in the same owner-only `auth.json` entry Steak Pi uses, so one sign-in serves both; `/model` with no argument opens a filterable selection list of the models your sign-ins offer (ChatGPT account catalog, `agy` catalog, current model) with an effort list where the model has effort levels; a slash-command prefix with exactly one match runs on Enter. An expired ChatGPT sign-in is renewed with its refresh token under Steak Pi's own `auth.json.lock` (re-reading the file inside the lock and keeping every other entry) so Gauss and Steak Pi never revoke each other's rotated tokens, and a refused renewal names the cause and says to run `/login`.
+
 ## 0.29.5 (2026-12-12)
 
 - **Updated bundled runtime to Gauss `v0.5.1` (`package.json`, `package-lock.json`).** On the Antigravity provider, `agy` model and effort selection now maps an effort-suffixed id to the session's base model plus its separate thought level and refuses an unoffered model or effort with a named error instead of silently running agy's default Gemini model; the `agy` model catalog and the separate Gemini subscription usage meter are available to the runtime. The `openai` provider at `api.openai.com` falls back to the ChatGPT-subscription sign-in Steak Pi already stores when no API key is configured, so a ChatGPT plan runs GPT models with no second login (read-only token, never logged, never sent to a custom base URL).
