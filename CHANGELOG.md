@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.9 (2026-12-13)
+
+- Updated the bundled runtime to Gauss `v0.8.0` (`package.json`, `package-lock.json`), picking up Gauss `0.7.0` and `0.8.0` updates (interactive slash commands, Antigravity ACP/headless/picker fixes, and non-blocking TUI update support).
+
 ## 0.29.8 (2026-12-12)
 
 - Updated the bundled runtime to Gauss 0.6.2. This keeps Carl on the current Gauss release; no change to Carl's gateway behavior.
