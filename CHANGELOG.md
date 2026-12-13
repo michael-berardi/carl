@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.11 (2026-12-13)
+
+- **Pre-stripped JavaScript runtime for installed releases (`tsconfig.build.json`, `scripts/build-dist.mjs`, `scripts/build-release.sh`, `bin/carl`).** Release bundles now ship pre-stripped ESM JavaScript in `dist/` alongside `src/`. `bin/carl` runs `dist/main.js` on plain Node without `--experimental-strip-types`, eliminating the ~33 MB runtime TypeScript-stripper WASM footprint (~48% lower dirty memory, ~37% lower RSS) and speeding up gateway and CLI startup by ~1.5×. Git checkouts keep running `src/main.ts` directly with zero build step (or `dist/main.js` with `CARL_USE_DIST=1`).
+- **Non-blocking startup (`src/providers/agy.ts`, `src/brain.ts`, `src/gateway.ts`).** `agyProviderConfig` now serves fresh cache, stale disk cache, or explicitly configured model IDs immediately and refreshes `agy models` asynchronously instead of blocking startup for several seconds; the initial storage sweep is deferred off the startup critical path; and enabled chat channels connect concurrently.
+
 ## 0.29.10 (2026-12-13)
 
 - **Prompt idle restart after deferred updates (`src/update.ts`).** When an external `carl update` or `carl update --rollback` defers signalling a busy gateway and records `restartPending` in `state/update.json`, the gateway now polls local update state every 15 seconds (with no network calls, even when periodic release checks are off) and restarts onto the newly installed release as soon as active runs and schedules finish, instead of waiting up to 24 hours for the next daily update tick. Rollbacks also clear any stale `installed` record.

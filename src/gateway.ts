@@ -215,9 +215,11 @@ export class Gateway {
     for (const p of this.plugins) await p.start(this);
     if (this.api) await this.api.start();
     this.hooks?.resume();
-    if (this.telegram) await this.telegram.start();
-    if (this.slack) await this.slack.start();
-    if (this.discord) await this.discord.start();
+    const channelStarts: Promise<void>[] = [];
+    if (this.telegram) channelStarts.push(this.telegram.start());
+    if (this.slack) channelStarts.push(this.slack.start());
+    if (this.discord) channelStarts.push(this.discord.start());
+    if (channelStarts.length) await Promise.all(channelStarts);
     if (hasPostAccounts) this.startPostDesk();
     if (this.brain.primaryUnavailable) {
       const u = this.brain.primaryUnavailable;

@@ -1,5 +1,5 @@
 // Google Antigravity CLI (agy) as a native Carl model route, powered by Gauss's AGY ACP shim.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -112,9 +112,63 @@ interface CacheState {
   expiresAt: number;
 }
 const memCache = new Map<string, CacheState>();
+const pendingRefresh = new Set<string>();
 
 export function clearAgyModelCache(): void {
   memCache.clear();
+  pendingRefresh.clear();
+}
+
+function readDiskCache(stateDir?: string): CacheState | undefined {
+  if (!stateDir) return undefined;
+  const cacheFile = join(stateDir, "agy-models-cache.json");
+  if (!existsSync(cacheFile)) return undefined;
+  try {
+    const disk = JSON.parse(readFileSync(cacheFile, "utf8")) as CacheState;
+    if (disk && Array.isArray(disk.models)) return disk;
+  } catch {}
+  return undefined;
+}
+
+function writeDiskCache(stateDir: string | undefined, next: CacheState): void {
+  if (!stateDir) return;
+  try {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, "agy-models-cache.json"), JSON.stringify(next), { mode: 0o600 });
+  } catch {}
+}
+
+/** Refresh the agy model cache without blocking the event loop (used on gateway startup). */
+export function refreshAgyModelsAsync(opts: AgyOptions = {}): void {
+  const bin = resolveAgy(opts.command, process.env);
+  if (!bin) return;
+  const key = bin;
+  if (pendingRefresh.has(key)) return;
+  pendingRefresh.add(key);
+  const child = execFile(
+    bin,
+    ["models"],
+    {
+      env: { ...process.env, ...DO_NOT_TRACK_ENV },
+      encoding: "utf8",
+      timeout: 15_000,
+    },
+    (err, stdout) => {
+      pendingRefresh.delete(key);
+      const now = Date.now();
+      if (err) {
+        opts.log?.("warn", "agy models probe failed", { error: err.message });
+        if (!memCache.has(key)) memCache.set(key, { models: [], expiresAt: now + MIN_FAIL_BACKOFF_MS });
+        return;
+      }
+      const models = parseAgyModelsOutput(stdout ?? "");
+      const next: CacheState = { models, expiresAt: now + POSITIVE_CACHE_MS };
+      memCache.set(key, next);
+      writeDiskCache(opts.stateDir, next);
+    },
+  );
+  // Never keep a short-lived CLI process or test runner alive waiting for background model discovery.
+  child.unref();
 }
 
 export function listAgyModelsSync(opts: AgyOptions = {}): AgyModelInfo[] {
@@ -124,15 +178,10 @@ export function listAgyModelsSync(opts: AgyOptions = {}): AgyModelInfo[] {
   const cached = memCache.get(key);
   if (cached && cached.expiresAt > now) return cached.models;
 
-  const cacheFile = opts.stateDir ? join(opts.stateDir, "agy-models-cache.json") : undefined;
-  if (cacheFile && existsSync(cacheFile)) {
-    try {
-      const disk = JSON.parse(readFileSync(cacheFile, "utf8")) as CacheState;
-      if (disk && Array.isArray(disk.models) && Number(disk.expiresAt) > now) {
-        memCache.set(key, disk);
-        return disk.models;
-      }
-    } catch {}
+  const disk = readDiskCache(opts.stateDir);
+  if (disk && Number(disk.expiresAt) > now) {
+    memCache.set(key, disk);
+    return disk.models;
   }
 
   if (!bin) return [];
@@ -146,12 +195,7 @@ export function listAgyModelsSync(opts: AgyOptions = {}): AgyModelInfo[] {
     const models = parseAgyModelsOutput(raw);
     const next: CacheState = { models, expiresAt: now + POSITIVE_CACHE_MS };
     memCache.set(key, next);
-    if (cacheFile && opts.stateDir) {
-      try {
-        mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-        writeFileSync(cacheFile, JSON.stringify(next), { mode: 0o600 });
-      } catch {}
-    }
+    writeDiskCache(opts.stateDir, next);
     return models;
   } catch (err) {
     opts.log?.("warn", "agy models probe failed", { error: (err as Error).message });
@@ -161,7 +205,28 @@ export function listAgyModelsSync(opts: AgyOptions = {}): AgyModelInfo[] {
 }
 
 export function agyProviderConfig(opts: AgyOptions = {}) {
-  const discovered = listAgyModelsSync(opts);
+  const bin = resolveAgy(opts.command, process.env);
+  const key = bin ?? opts.command ?? "agy";
+  const now = Date.now();
+  const cached = memCache.get(key);
+  let discovered: AgyModelInfo[];
+  if (cached && cached.expiresAt > now) {
+    discovered = cached.models;
+  } else {
+    const disk = readDiskCache(opts.stateDir);
+    if (disk && Number(disk.expiresAt) > now) {
+      memCache.set(key, disk);
+      discovered = disk.models;
+    } else if (disk || (opts.configuredModelIds && opts.configuredModelIds.length > 0)) {
+      // Avoid stalling gateway startup for several seconds on `agy models`: serve stale cache
+      // plus explicitly configured models immediately and refresh the cache asynchronously.
+      discovered = disk?.models ?? [];
+      refreshAgyModelsAsync(opts);
+    } else {
+      discovered = listAgyModelsSync(opts);
+    }
+  }
+
   const byId = new Map<string, AgyModelInfo>(discovered.map((m) => [m.id, m]));
   for (const ref of opts.configuredModelIds ?? []) {
     const id = ref.startsWith(`${PROVIDER}/`) ? ref.slice(PROVIDER.length + 1) : ref;

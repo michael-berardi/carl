@@ -1,6 +1,6 @@
 {
   "name": "carl-gateway",
-  "version": "0.29.10",
+  "version": "0.29.11",
   "description": "Carl: a small, fast bot gateway for AI agents powered by Gauss. Telegram, Slack, Discord, a web app, an OpenAI-compatible API and schedules, with a kernel sandbox and a self-reflecting psyche.",
   "keywords": [
     "agent",
@@ -31,6 +31,7 @@
   "files": [
     "bin",
     "src",
+    "dist",
     "scripts",
     "README.md",
     "PRIVACY.md",
@@ -41,6 +42,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
+    "build": "node scripts/build-dist.mjs",
     "test": "CARL_MESSAGE_LOG_DIR=\"$(mktemp -d)/messages\" node --experimental-strip-types --no-warnings --test 'test/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm test",

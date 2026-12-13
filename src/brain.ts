@@ -654,7 +654,12 @@ export class Brain extends EventEmitter {
 
     this.sweeper = setInterval(() => this.disposeIdle(), 60_000);
     this.sweeper.unref();
-    this.sweepStorage();
+    // Defer the initial disk walk so startup binds the API and channels immediately.
+    this.initialSweepTimer = setTimeout(() => {
+      this.initialSweepTimer = undefined;
+      if (!this.closing) this.sweepStorage();
+    }, 5_000);
+    this.initialSweepTimer.unref();
     this.storageSweeper = setInterval(() => this.sweepStorage(), 60 * 60_000);
     this.storageSweeper.unref();
   }
@@ -1649,6 +1654,7 @@ export class Brain extends EventEmitter {
     await this.releaseConversationProviders(convo);
   }
 
+  private initialSweepTimer?: ReturnType<typeof setTimeout>;
   private storageSweeper?: ReturnType<typeof setInterval>;
   private closing = false;
 
@@ -1668,6 +1674,7 @@ export class Brain extends EventEmitter {
 
   async shutdown(timeoutMs = 5_000): Promise<void> {
     if (this.sweeper) clearInterval(this.sweeper);
+    if (this.initialSweepTimer) clearTimeout(this.initialSweepTimer);
     if (this.storageSweeper) clearInterval(this.storageSweeper);
     this.closing = true; // turns finishing below must not start workers nobody will use
     const running: Promise<unknown>[] = [...this.conversations.values()].filter((c) => c.pending).map((c) => c.pending!);

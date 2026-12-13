@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the download assets for the current commit into <out> (default dist/release):
-#   carl.tar.gz   the source bundle (git archive of HEAD plus a COMMIT file), unpacked and installed by install.sh and `carl update`
+#   carl.tar.gz   the release bundle (git archive of HEAD, pre-stripped dist/, and a COMMIT file), unpacked and installed by install.sh and `carl update`
 #   install.sh, install.ps1   the installers
 #   SHA256SUMS    checksums of the three files above
 # Usage: scripts/build-release.sh [out-dir]   (run from a clean checkout of the release tag)
@@ -13,6 +13,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/carl-build.XXXXXX"); trap 'rm -rf "$stage"' EXIT
 git archive --format=tar HEAD | tar -x -C "$stage"
 rm -rf "$stage/test" "$stage/.gitleaksignore" "$stage/docs/assets"
+node scripts/build-dist.mjs --out "$stage/dist"
 printf '%s\n' "$commit" > "$stage/COMMIT"
 # Deterministic: sorted names, fixed owner and times.
 ( cd "$stage" && find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' > "$stage.list" )

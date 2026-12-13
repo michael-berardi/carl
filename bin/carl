@@ -1,5 +1,7 @@
 #!/bin/sh
-# Carl launcher: Node >= 22.19 runs the TypeScript sources directly (type stripping, no build step).
+# Carl launcher: installed releases run pre-stripped dist/main.js directly on Node >= 22.19
+# (no runtime TypeScript stripper / WASM overhead). Git checkouts run src/main.ts directly
+# with type stripping so source edits take effect without a build step (set CARL_USE_DIST=1 to use dist/).
 # System tools by absolute path. Node: the release's own `node` (an installed release links the host's bundled Node beside
 # bin/, and the owner-report guard checks that the running gateway is exactly that executable); otherwise node from PATH.
 # The path Carl was started through, before links resolve: self-update moves that link (src/update.ts).
@@ -16,5 +18,8 @@ if [ -e "$root/node" ] || [ -L "$root/node" ]; then
   # with <release>/node exactly, so never "bin/../node"), or stop with the cause; never fall back to another Node silently.
   if [ -f "$root/node" ] && [ -x "$root/node" ]; then node="$root/node"
   else echo "carl: $root/node exists but is not an executable file (broken link?); reinstall this release" >&2; exit 127; fi
+fi
+if [ -f "$root/dist/main.js" ] && { [ -f "$root/COMMIT" ] || [ ! -d "$root/.git" ] || [ "${CARL_USE_DIST:-}" = "1" ]; }; then
+  exec "$node" "$root/dist/main.js" "$@"
 fi
 exec "$node" --experimental-strip-types --no-warnings=ExperimentalWarning "$root/src/main.ts" "$@"
