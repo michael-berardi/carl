@@ -201,10 +201,11 @@ test("an installed release re-requests the restart on the next idle tick and che
   }
 });
 
-test("the gateway is only signalled for a restart when it is idle", () => {
+test("the gateway signals on resumable schedules and defers only on active turns or blocking schedules", () => {
   assert.equal(gatewayRestartAction({ version: VERSION }), "signal");
+  assert.equal(gatewayRestartAction({ version: VERSION, activeSchedules: 2 }), "signal", "resumable schedules are paused cleanly and resumed on restart");
   assert.equal(gatewayRestartAction({ version: VERSION, activeRuns: 1 }), "defer", "a running turn is never raced");
-  assert.equal(gatewayRestartAction({ version: VERSION, activeSchedules: 1 }), "defer", "a running schedule is never raced");
+  assert.equal(gatewayRestartAction({ version: VERSION, blockingSchedules: 1 }), "defer", "a non-resumable blocking schedule is never raced");
   assert.equal(gatewayRestartAction({ version: "0.9.0" }), "none", "a gateway too old for SIGUSR2 is left alone");
 });
 
@@ -240,6 +241,29 @@ test("a deferred restartPending written externally triggers promptly once idle w
     } finally {
       plugin.stop();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resumable running schedules do not block pending update restarts, while blocking schedules do", () => {
+  const dir = home();
+  try {
+    let blocking = 0;
+    let requested = 0;
+    const { gw } = fakeGateway(dir, false, 0);
+    (gw.scheduler as any).runningCount = () => 2;
+    (gw.scheduler as any).blockingCount = () => blocking;
+    (gw as any).requestUpdateRestart = () => { requested++; return true; };
+    const plugin = new UpdatePlugin(fakeClock(Date.now()) as any, 0);
+    plugin.start(gw);
+    putState(dir, { restartPending: LATEST });
+    assert.equal(plugin.checkPendingRestart(), true, "resumable schedules pause and resume cleanly across an update restart");
+    assert.equal(requested, 1);
+
+    blocking = 1;
+    assert.equal(plugin.checkPendingRestart(), false, "non-resumable blocking schedules still hold the restart");
+    assert.equal(requested, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

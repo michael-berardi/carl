@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.12 (2026-12-13)
+
+- **Pause and resume scheduled jobs across updates (`src/scheduler.ts`, `src/update.ts`, `src/cli-main.ts`, `src/gateway.ts`).** Resumable scheduled jobs (command and non-post built-in schedules) no longer delay updates until completion: updates now pause them cleanly with their `stopGraceSeconds`, restart onto the new release, and automatically resume them on startup without spending `maxResumes`. Checkpointed command jobs that trap `SIGTERM` and exit 0 during a planned stop are now preserved as `interrupted` so they resume reliably instead of waiting for their next cron slot. Active chat turns and non-resumable scheduled posts still hold restarts.
+- **Pre-stripped `dist/main.js` process matching and live schedule visibility (`src/update.ts`, `src/gateway.ts`, `src/cli-main.ts`).** `signalGateway`, `isCarl`, and `carl app --install` now match both `dist/main.js` and `src/main.ts`, and `health()`/`status.json` now expose `blockingSchedules` and `runningSchedules`.
+
 ## 0.29.11 (2026-12-13)
 
 - **Pre-stripped JavaScript runtime for installed releases (`tsconfig.build.json`, `scripts/build-dist.mjs`, `scripts/build-release.sh`, `bin/carl`).** Release bundles now ship pre-stripped ESM JavaScript in `dist/` alongside `src/`. `bin/carl` runs `dist/main.js` on plain Node without `--experimental-strip-types`, eliminating the ~33 MB runtime TypeScript-stripper WASM footprint (~48% lower dirty memory, ~37% lower RSS) and speeding up gateway and CLI startup by ~1.5×. Git checkouts keep running `src/main.ts` directly with zero build step (or `dist/main.js` with `CARL_USE_DIST=1`).

@@ -132,3 +132,29 @@ test("a pending update restart holds new scheduled runs so the gateway can go id
   assert.equal(runs, 2, "after a deferred restart the due job runs again");
   await s.stop("test");
 });
+
+test("a checkpointed command schedule that exits 0 on SIGTERM during an update restart is marked interrupted and resumed on next start", async () => {
+  const home = mkdtempSync(join(tmpdir(), "carl-update-resume-"));
+  const marker = join(home, "marker");
+  const s1 = make(home);
+  const job = s1.add({ name: "scrape", when: "@daily", command: slowScript(home, marker), deliver: "none", stopGraceSeconds: 5 });
+  const run = s1.runNow(job.id);
+  await ready(marker);
+  assert.equal(s1.runningCount(), 1);
+  assert.equal(s1.blockingCount(), 0, "command schedules are resumable and do not block updates");
+  assert.equal(s1.runningJobs()[0]?.name, "scrape");
+
+  await s1.stop("restart for an update");
+  await run;
+  assert.ok(existsSync(marker), "TERM handler wrote its checkpoint before exiting 0");
+  const saved = s1.get(job.id);
+  assert.equal(saved.lastStatus, "interrupted", "clean exit 0 after SIGTERM during stop must still be marked interrupted");
+  assert.equal(Scheduler.plannedStop(saved.lastError), true, "recorded as a planned update restart");
+
+  // Next gateway startup automatically resumes the paused schedule without spending maxResumes.
+  const s2 = make(home);
+  const resumed = s2.get(job.id);
+  assert.equal(resumed.plannedResumes, 1, "planned resume counter incremented");
+  assert.equal(resumed.resumeCount, 0, "crash resume budget untouched");
+  assert.ok(resumed.nextRunAt !== undefined && resumed.nextRunAt <= Date.now() + 1_000, "resumed immediately on startup");
+});

@@ -100,9 +100,28 @@ export class Scheduler {
   private jobs: Job[] = [];
   private timer?: NodeJS.Timeout;
   private readonly running = new Set<string>();
-  /** Jobs running now (a restart for an update waits for them). Every run is added when it starts and removed in its
-   *  finally block, so this is exactly the in-flight schedule runs. */
+  /** Jobs running now. Every run is added when it starts and removed in its finally block. */
   runningCount(): number { return this.running.size; }
+  /** Running jobs that cannot safely be paused and resumed across an update restart (e.g. scheduled social posts). */
+  blockingCount(): number {
+    let n = 0;
+    for (const id of this.running) {
+      const job = this.jobs.find((j) => j.id === id);
+      if (job?.post) n++;
+    }
+    return n;
+  }
+  /** Snapshot of currently running scheduled jobs (for status.json and UI visibility). */
+  runningJobs(): { id: string; name: string; kind: "command" | "prompt" | "builtin" | "post"; startedAt?: number }[] {
+    const out: { id: string; name: string; kind: "command" | "prompt" | "builtin" | "post"; startedAt?: number }[] = [];
+    for (const id of this.running) {
+      const job = this.jobs.find((j) => j.id === id);
+      if (!job) continue;
+      const kind = job.post ? "post" : job.command ? "command" : job.builtin ? "builtin" : "prompt";
+      out.push({ id: job.id, name: job.name, kind, startedAt: job.lastRunAt });
+    }
+    return out;
+  }
   /** Set while a restart for an update waits for running jobs: due jobs are not started, so the wait ends. Due slots
    *  stay due (nextRunAt is untouched) and run right after the restart. */
   private draining = false;
@@ -129,6 +148,8 @@ export class Scheduler {
   static readonly GATE_MAX_SKIP_MINUTES = 360;
   /** Per process group: the job that started it and the shutdown grace it asked for (ms; undefined keeps the default). */
   private readonly childGrace = new Map<number, { id: string; name: string; graceMs?: number }>();
+  /** Jobs whose process group received SIGTERM/SIGKILL during stop(); even a clean exit 0 from a checkpoint handler still resumes. */
+  private readonly signaledOnStop = new Set<string>();
   /** Jobs whose next start is a restart rerun scheduled by `load()` (so `run()` keeps their resumeCount). */
   private readonly pendingResume = new Set<string>();
   private stopping = false;
@@ -462,9 +483,9 @@ export class Scheduler {
           try { process.kill(-pid, "SIGKILL"); killed.set(pid, {}); } catch {}
           continue;
         }
-        if (now >= plan.termAt && !termed.has(pid)) { try { process.kill(-pid, "SIGTERM"); } catch {} termed.add(pid); }
+        if (now >= plan.termAt && !termed.has(pid)) { if (plan.id) this.signaledOnStop.add(plan.id); try { process.kill(-pid, "SIGTERM"); } catch {} termed.add(pid); }
         if (now >= plan.killAt) {
-          if (!killed.has(pid)) { try { process.kill(-pid, "SIGKILL"); killed.set(pid, plan); } catch {} }
+          if (!killed.has(pid)) { if (plan.id) this.signaledOnStop.add(plan.id); try { process.kill(-pid, "SIGKILL"); killed.set(pid, plan); } catch {} }
           continue;
         }
         waiting = true;
@@ -638,6 +659,7 @@ export class Scheduler {
       const slot = Date.parse(job.when.replace(/^once\s+/i, ""));
       if (!Number.isNaN(slot) && Date.now() < slot) { this.log.info("post job not run: its slot has not arrived", { id: job.id }); return; }
     }
+    this.signaledOnStop.delete(job.id);
     this.running.add(job.id);
     const startedAt = Date.now();
     let usage: RunUsage = {};
@@ -720,12 +742,20 @@ export class Scheduler {
       } else {
         throw new Error("job has neither prompt, command nor builtin");
       }
-      job.lastStatus = "ok";
-      job.lastError = undefined;
-      job.netRetries = undefined;
-      job.resumed = undefined;
-      job.resumeCount = undefined;
-      job.plannedResumes = undefined;
+      if (this.stopping && !job.post && this.signaledOnStop.has(job.id)) {
+        // A checkpointed command job handled SIGTERM cleanly and exited 0 during a planned stop:
+        // record it as interrupted so it resumes automatically when the new gateway starts.
+        this.markInterrupted(job);
+        output = "";
+        this.log.info("schedule paused for restart; it resumes at the next start", { id: job.id, name: job.name });
+      } else {
+        job.lastStatus = "ok";
+        job.lastError = undefined;
+        job.netRetries = undefined;
+        job.resumed = undefined;
+        job.resumeCount = undefined;
+        job.plannedResumes = undefined;
+      }
     } catch (e) {
       // A failed model run still spent tokens; its runner attaches the usage to the error.
       const spent = (e as { usage?: unknown }).usage;

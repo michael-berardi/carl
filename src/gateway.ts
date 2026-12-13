@@ -291,6 +291,8 @@ export class Gateway {
       model: this.cfg.model,
       activeRuns: this.brain.busyCount(),
       activeSchedules: this.scheduler.runningCount(),
+      blockingSchedules: this.scheduler.blockingCount(),
+      runningSchedules: this.scheduler.runningJobs(),
       conversations: this.brain.activeConversations().length,
       telegram: this.telegram?.status ?? { state: "off" },
       slack: this.slack?.status ?? { state: "off" },
@@ -584,7 +586,7 @@ export function collectBehaviourReplies(entries: any[], key: string, sinceMs: nu
 function isCarl(pid: number): boolean {
   try {
     const cmd = execFileSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 5_000 });
-    return /carl|main\.ts gateway/.test(cmd);
+    return /carl|main\.[tj]s gateway/.test(cmd);
   } catch {
     return true; // cannot tell: be safe and treat it as running
   }

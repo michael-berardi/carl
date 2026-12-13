@@ -136,7 +136,9 @@ async function gateway(args: string[]): Promise<number> {
     log: gw.log,
     busy: () => ({
       chats: gateways.reduce((n, g) => n + g.brain.busyCount(), 0),
-      schedules: gateways.reduce((n, g) => n + g.scheduler.runningCount(), 0),
+      // Only non-resumable schedules (such as live social posts) hold an update restart;
+      // resumable command/builtin schedules are cleanly paused with stopGraceSeconds and resumed after restart.
+      schedules: gateways.reduce((n, g) => n + g.scheduler.blockingCount(), 0),
     }),
     // Without the drain, back-to-back schedules keep the gateway busy and the restart never happens.
     drain: () => { for (const g of gateways) g.scheduler.drain(); },
@@ -607,7 +609,7 @@ async function app(args: string[]): Promise<number> {
       console.error("carl app --install creates a macOS app; elsewhere, open the web app and use the browser's Install menu.");
       return 64;
     }
-    const self = realpathSync(process.argv[1]).replace(/src\/main\.ts$/, "bin/carl");
+    const self = realpathSync(process.argv[1]).replace(/(?:src|dist)\/main\.[tj]s$/, "bin/carl");
     const dir = join(process.env.HOME ?? "", "Applications", "Carl.app", "Contents");
     mkdirSync(join(dir, "MacOS"), { recursive: true });
     writeFileSync(join(dir, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>

@@ -488,7 +488,7 @@ function signalGateway(home: string, target?: string): { pid?: number; deferred?
     const action = gatewayRestartAction(status);
     if (action === "none") return {};
     const cmd = spawnSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 5_000 }).stdout ?? "";
-    if (!/main\.ts gateway/.test(cmd)) return {};
+    if (!/main\.[tj]s gateway/.test(cmd)) return {};
     // A busy gateway is never signalled: the signal starts a drain, and a run that just started must not be raced.
     // The request is remembered instead, and the gateway polls for it locally and restarts as soon as it is idle.
     if (action === "defer") {
@@ -500,11 +500,13 @@ function signalGateway(home: string, target?: string): { pid?: number; deferred?
   } catch { return {}; }
 }
 
-/** What to do about the gateway on this home: signal it, defer while it runs work, or leave it alone. */
-export function gatewayRestartAction(status: { version?: string; activeRuns?: number; activeSchedules?: number }): "signal" | "defer" | "none" {
+/** What to do about the gateway on this home: signal it, defer while uninterruptible work runs, or leave it alone.
+ *  Resumable scheduled jobs (command/builtin schedules) do not defer updates: the restart pauses them with their
+ *  stopGraceSeconds and resumes them automatically on the new release. */
+export function gatewayRestartAction(status: { version?: string; activeRuns?: number; activeSchedules?: number; blockingSchedules?: number }): "signal" | "defer" | "none" {
   const running = String(status.version ?? "");
   if (!STABLE.test(running) || isNewer(RESTARTS_ON_SIGNAL, running)) return "none";
-  const active = Number(status.activeRuns ?? 0) + Number(status.activeSchedules ?? 0);
+  const active = Number(status.activeRuns ?? 0) + Number(status.blockingSchedules ?? 0);
   return active > 0 ? "defer" : "signal";
 }
 
@@ -832,7 +834,7 @@ export class UpdatePlugin implements GatewayPlugin {
         // earlier attempt. `installed` is written only after a real install, and the child signals the gateway to
         // restart on the new code once nothing is running.
         const s = readState(gw.cfg.home);
-        if (gw.brain.busyCount() > 0 || gw.scheduler.runningCount() > 0) {
+        if (gw.brain.busyCount() > 0 || (gw.scheduler.blockingCount?.() ?? 0) > 0) {
           gw.log.info("auto-update skipped", { reason: "runs active", version: rel.version });
           delay = BUSY_RETRY_MS;
         } else if (s.installed?.to === rel.version) {
@@ -858,7 +860,7 @@ export class UpdatePlugin implements GatewayPlugin {
   /** Ask the gateway process to restart on the installed code. It waits for running work and defers rather than forcing. */
   private requestRestart(): boolean {
     const gw = this.gw!;
-    if (gw.brain.busyCount() > 0 || gw.scheduler.runningCount() > 0) return false;
+    if (gw.brain.busyCount() > 0 || (gw.scheduler.blockingCount?.() ?? 0) > 0) return false;
     if (gw.requestUpdateRestart) return gw.requestUpdateRestart();
     return signalGateway(gw.cfg.home).pid !== undefined; // no gateway hook (a test or a standalone plugin): signal it
   }
@@ -872,7 +874,7 @@ export class UpdatePlugin implements GatewayPlugin {
     const gw = this.gw!;
     // Re-checked here, not only in the tick: a run can start between the check and the install, and it must not be raced.
     const chats = gw.brain.busyCount();
-    const schedules = gw.scheduler.runningCount();
+    const schedules = gw.scheduler.blockingCount?.() ?? 0;
     if (chats > 0 || schedules > 0) {
       gw.log.info("auto-update deferred", { reason: "runs active", version: rel.version, chats, schedules });
       autoLog(gw.cfg.home, "info", "install deferred", { version: rel.version, chats, schedules });
@@ -882,7 +884,12 @@ export class UpdatePlugin implements GatewayPlugin {
     autoLog(gw.cfg.home, "info", "install started", { version: rel.version });
     try {
       const entry = process.env.CARL_ENTRY;
-      const argv = entry ? ["/bin/sh", entry, "update"] : [process.execPath, "--experimental-strip-types", "--no-warnings", join(ROOT, "src", "main.ts"), "update"];
+      const distMain = join(ROOT, "dist", "main.js");
+      const argv = entry
+        ? ["/bin/sh", entry, "update"]
+        : existsSync(distMain)
+          ? [process.execPath, distMain, "update"]
+          : [process.execPath, "--experimental-strip-types", "--no-warnings", join(ROOT, "src", "main.ts"), "update"];
       const child = spawn(argv[0], argv.slice(1), { env: { ...process.env, CARL_HOME: gw.cfg.home }, stdio: ["ignore", "pipe", "pipe"] });
       try { if (child.pid) setPriority(child.pid, 10); } catch {}
       let out = "";
