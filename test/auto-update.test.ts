@@ -207,3 +207,40 @@ test("the gateway is only signalled for a restart when it is idle", () => {
   assert.equal(gatewayRestartAction({ version: VERSION, activeSchedules: 1 }), "defer", "a running schedule is never raced");
   assert.equal(gatewayRestartAction({ version: "0.9.0" }), "none", "a gateway too old for SIGUSR2 is left alone");
 });
+
+test("a deferred restartPending written externally triggers promptly once idle without waiting for the daily tick", async () => {
+  const dir = home();
+  try {
+    let busy = 1;
+    let requested = 0;
+    const { gw } = fakeGateway(dir, false, 0);
+    // Simulate checks disabled AND nextGatewayCheckAt a full day away: the local poll must still pick up restartPending.
+    (gw.cfg.update as any).check = false;
+    (gw.brain as any).busyCount = () => busy;
+    (gw as any).requestUpdateRestart = () => { requested++; return true; };
+
+    const plugin = new UpdatePlugin(fakeClock(Date.now()) as any, 15);
+    plugin.start(gw);
+    try {
+      // External `carl update` defers while the gateway is busy and writes restartPending to update.json.
+      putState(dir, { nextGatewayCheckAt: Date.now() + DAY_MS, restartPending: LATEST });
+      assert.equal(plugin.checkPendingRestart(), false, "never restarts while a run is active");
+      assert.equal(requested, 0);
+
+      // Once idle, the local poll requests the restart promptly without waiting for tick() or network.
+      busy = 0;
+      await new Promise((ok) => setTimeout(ok, 60));
+      assert.ok(requested >= 1, `expected prompt idle restart poll, got requested=${requested}`);
+
+      // A stale marker naming the already-running VERSION does not loop-restart.
+      requested = 0;
+      putState(dir, { restartPending: VERSION });
+      assert.equal(plugin.checkPendingRestart(), false);
+      assert.equal(requested, 0);
+    } finally {
+      plugin.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

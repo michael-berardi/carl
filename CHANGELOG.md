@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.10 (2026-12-13)
+
+- **Prompt idle restart after deferred updates (`src/update.ts`).** When an external `carl update` or `carl update --rollback` defers signalling a busy gateway and records `restartPending` in `state/update.json`, the gateway now polls local update state every 15 seconds (with no network calls, even when periodic release checks are off) and restarts onto the newly installed release as soon as active runs and schedules finish, instead of waiting up to 24 hours for the next daily update tick. Rollbacks also clear any stale `installed` record.
+
 ## 0.29.9 (2026-12-13)
 
 - Updated the bundled runtime to Gauss `v0.8.0` (`package.json`, `package-lock.json`), picking up Gauss `0.7.0` and `0.8.0` updates (interactive slash commands, Antigravity ACP/headless/picker fixes, and non-blocking TUI update support).

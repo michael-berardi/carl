@@ -490,7 +490,7 @@ function signalGateway(home: string, target?: string): { pid?: number; deferred?
     const cmd = spawnSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 5_000 }).stdout ?? "";
     if (!/main\.ts gateway/.test(cmd)) return {};
     // A busy gateway is never signalled: the signal starts a drain, and a run that just started must not be raced.
-    // The request is remembered instead, and the gateway asks for the restart itself on its next idle update tick.
+    // The request is remembered instead, and the gateway polls for it locally and restarts as soon as it is idle.
     if (action === "defer") {
       writeState(home, { restartPending: target ?? "update" });
       return { pid, deferred: true };
@@ -577,6 +577,7 @@ export async function updateCommand(args: string[], io: UpdateIO = {}): Promise<
     const inst = detectInstall();
     if (args.includes("--rollback")) {
       const to = rollback(inst);
+      writeState(home, { installed: undefined });
       out(`Rolled back to ${basename(to)}.`);
       const sig = signalGateway(home, basename(to));
       if (sig.deferred) out(`The gateway (pid ${sig.pid}) is running work; it restarts on it once nothing is running.`);
@@ -634,6 +635,8 @@ const SYSTEM_CLOCK: UpdateClock = { now: () => Date.now(), after: (fn, ms) => se
 
 /** A busy gateway rechecks soon instead of installing under active runs, or waiting a whole day. */
 const BUSY_RETRY_MS = 10 * 60_000;
+/** How often the gateway checks local update state for a deferred restart (no network). */
+const RESTART_POLL_MS = 15_000;
 
 /** The actions behind /update, the notice's buttons and the web app's Updates section. */
 export interface UpdateControls {
@@ -653,12 +656,17 @@ export class UpdatePlugin implements GatewayPlugin {
   readonly name = "update";
   private timer?: NodeJS.Timeout;
   private noticeTimer?: NodeJS.Timeout;
+  private restartTimer?: NodeJS.Timeout;
   private gw?: Gateway;
   private installing = false;
   private latest?: Release;
   private readonly clock: UpdateClock;
+  private readonly restartPollMs: number;
 
-  constructor(clock: UpdateClock = SYSTEM_CLOCK) { this.clock = clock; }
+  constructor(clock: UpdateClock = SYSTEM_CLOCK, restartPollMs = RESTART_POLL_MS) {
+    this.clock = clock;
+    this.restartPollMs = restartPollMs;
+  }
 
   start(gw: Gateway): void {
     this.gw = gw;
@@ -685,6 +693,10 @@ export class UpdatePlugin implements GatewayPlugin {
       this.noticeTimer = setTimeout(() => { this.noticeTimer = undefined; this.tell(`Carl updated: ${s.installed!.from} → ${VERSION}.`); }, 5_000);
       this.noticeTimer.unref();
     }
+    if (this.restartPollMs > 0) {
+      this.restartTimer = setInterval(() => { this.checkPendingRestart(); }, this.restartPollMs);
+      this.restartTimer.unref();
+    }
     if (!checksEnabled(gw.cfg)) {
       if (gw.cfg.update.auto) gw.log.info("auto-update skipped", { reason: "checks disabled" });
       return;
@@ -695,8 +707,22 @@ export class UpdatePlugin implements GatewayPlugin {
   stop(): void {
     if (this.timer) clearTimeout(this.timer);
     if (this.noticeTimer) clearTimeout(this.noticeTimer);
+    if (this.restartTimer) clearInterval(this.restartTimer);
     this.timer = undefined;
     this.noticeTimer = undefined;
+    this.restartTimer = undefined;
+  }
+
+  /** Check local update state for a deferred restart and trigger it as soon as nothing is running. */
+  checkPendingRestart(): boolean {
+    const gw = this.gw;
+    if (!gw) return false;
+    const s = readState(gw.cfg.home);
+    const pending =
+      (typeof s.restartPending === "string" && s.restartPending.length > 0 && s.restartPending !== VERSION) ||
+      (typeof s.installed?.to === "string" && s.installed.to.length > 0 && s.installed.to !== VERSION && s.installed.from === VERSION);
+    if (!pending) return false;
+    return this.requestRestart();
   }
 
   /** Persist the gateway's own next-check deadline before arming the timer, so a restart resumes it. */
@@ -755,7 +781,8 @@ export class UpdatePlugin implements GatewayPlugin {
     const gw = this.gw!;
     setUpdateConfig(gw.cfg.home, "check", on);
     gw.cfg.update.check = on;
-    this.stop();
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
     if (checksEnabled(gw.cfg)) this.schedule(60_000);
     return `Update checks are ${on ? "on" : "off"}.`;
   }
