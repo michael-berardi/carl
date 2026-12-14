@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.3 (2026-12-14)
+
+- **Update `gauss-harness` to Gauss 0.11.4** — includes USAP task validation, JSON fallback, ACP tool-deadline auto-detach, and resilient `todo` op aliases (0.11.3), plus Antigravity ACP between-turn dynamic tool sync, clean MCP client notification/`prompts/list`/`resources/read` handling, idempotent repeat `load_tools`, bounded single-retry recovery for stale 404 ACP conversation entities, and tolerant `todo`/`usap_subagents` input normalization (0.11.4).
+
 ## 0.30.2 (2026-12-14)
 
 - **Automatic health-gated retry for failed schedules.** When a non-post, non-builtin schedule fails (`lastStatus = "error"`), Carl now queues up to 2 bounded automatic recovery retries (5m / 10m backoff, or 30s after startup recovery) gated on gateway and UltraBot health (`isHealthyForScheduleRetry`). While unhealthy, retries defer without burning attempts and wake immediately once a healthy state is established (`onHealthy()`).
