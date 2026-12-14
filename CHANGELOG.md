@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.13 (2026-12-13)
+
+- **Update `gauss-harness` to Gauss 0.9.0** — brings built-in UltraCompress deterministic compaction, lossless recall, automatic topic-shift auto-compress (V6.1 tuned defaults), live Antigravity ACP prompt cache percentage, 1.3 s hold-delete input clear, and `/new` / `/clear` / `/compact` slash-command fixes.
+
 ## 0.29.12 (2026-12-13)
 
 - **Pause and resume scheduled jobs across updates (`src/scheduler.ts`, `src/update.ts`, `src/cli-main.ts`, `src/gateway.ts`).** Resumable scheduled jobs (command and non-post built-in schedules) no longer delay updates until completion: updates now pause them cleanly with their `stopGraceSeconds`, restart onto the new release, and automatically resume them on startup without spending `maxResumes`. Checkpointed command jobs that trap `SIGTERM` and exit 0 during a planned stop are now preserved as `interrupted` so they resume reliably instead of waiting for their next cron slot. Active chat turns and non-resumable scheduled posts still hold restarts.
