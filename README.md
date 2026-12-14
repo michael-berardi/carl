@@ -80,6 +80,8 @@ carl help            every command
 
 Carl runs on [Gauss](https://github.com/michael-berardi/gauss), its only production dependency. It runs independent tool calls in parallel, spills large outputs to files and compacts context without a model call. Performance comparisons made with earlier engines do not describe this release.
 
+If Carl makes supervising your agents easier from your phone, starring the repo helps others find it. Rough edges → [open an issue](https://github.com/michael-berardi/carl/issues).
+
 ## Principles
 
 Carl is private, free and neutral.
@@ -130,5 +132,7 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 MIT. Powered by [Gauss](https://github.com/michael-berardi/gauss) (MIT).
 
 ---
+
+**Works well with** [Gauss](https://github.com/michael-berardi/gauss) (harness & SDK) · [UltraCompress](https://github.com/michael-berardi/ultracompress) (session compaction) · [USAP](https://github.com/michael-berardi/ultraterm-subagent-protocol) (subagent delegation) · [All projects →](https://github.com/michael-berardi)
 
 Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/carl/): free, private, open-source tools for working with AI agents.
