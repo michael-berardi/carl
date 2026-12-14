@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.2 (2026-12-14)
+
+- **Automatic health-gated retry for failed schedules.** When a non-post, non-builtin schedule fails (`lastStatus = "error"`), Carl now queues up to 2 bounded automatic recovery retries (5m / 10m backoff, or 30s after startup recovery) gated on gateway and UltraBot health (`isHealthyForScheduleRetry`). While unhealthy, retries defer without burning attempts and wake immediately once a healthy state is established (`onHealthy()`).
+
 ## 0.30.1 (2026-12-14)
 
 - **Update `gauss-harness` to Gauss 0.11.2** — includes Antigravity ACP 170 s bash deadline guidance and clean MCP `resources/list` handling (0.11.0), raw terminal mouse/CSI sequence stripping before readline so clicks never leak into the composer (0.11.1), and the rounded-box pinned Plan panel overhaul with composer spacing, accurate hit-testing, and todo state-machine parity (0.11.2).

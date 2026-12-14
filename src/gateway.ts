@@ -3,6 +3,7 @@ import { refuseUnconfiguredChat } from "./send-target.ts";
 import { execFileSync } from "node:child_process";
 import type { ToolDefinition } from "./tool-types.ts";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { assistantText, Brain, listSessionFiles, transcriptEntries } from "./brain.ts";
 import { chunkMarkdown } from "./channels/format.ts";
@@ -121,6 +122,8 @@ export class Gateway {
       notify: async (text) => {
         await this.send("home", text);
       },
+      // Health gate for automatic retry of failed schedules: wait until both this gateway and UltraBot are healthy.
+      isHealthy: () => this.isHealthyForScheduleRetry(),
       // Command jobs run under the shell sandbox too: the scripts and tools they call are ones the agent can change.
       commandSandbox: () => ({ wrap: (argv) => sandboxArgv(this.brain.shellSandbox, argv), env: cleanEnv(cfg), cwd: cfg.workspace }),
     });
@@ -155,7 +158,7 @@ export class Gateway {
       const token = secret(this.cfg.home, this.cfg.telegram.tokenEnv, this.cfg.envFiles);
       if (!token) throw new Error(`telegram is enabled but ${this.cfg.telegram.tokenEnv} is not set (environment or ${join(this.cfg.home, ".env")})`);
       this.telegram = new TelegramChannel(this.cfg, token, this.brain, this.log, ultravox);
-      this.telegram.onStatus = () => this.writeStatus();
+      this.telegram.onStatus = () => { this.writeStatus(); if (this.telegram?.status.state === "connected") this.scheduler.onHealthy(); };
       if (this.asks) { const asks = this.asks; this.telegram.expecting = (chat, member) => asks.waitingOn(chat, member); }
       this.registerCommands(this.telegram);
       const tg = this.telegram;
@@ -234,6 +237,7 @@ export class Gateway {
     this.scheduler.start();
     this.writeStatus();
     this.statusTimer = setInterval(() => this.writeStatus(), 15_000);
+    this.scheduler.onHealthy();
     this.statusTimer.unref();
     this.log.info("carl ready", { telegram: this.telegram?.status.state ?? "off", api: this.api?.status.state ?? "off" });
   }
@@ -299,6 +303,28 @@ export class Gateway {
       discord: this.discord?.status ?? { state: "off" },
       api: this.api ? { ...this.api.status, port: this.cfg.api.port } : { state: "off" },
     };
+  }
+
+  /** True once this gateway (and primary UltraBot when running as a secondary bot) is healthy enough to retry failed schedules. */
+  isHealthyForScheduleRetry(): boolean {
+    if (this.scheduler.isDraining()) return false;
+    if (this.cfg.telegram.enabled && this.telegram?.status.state !== "connected") return false;
+    const primaryHome = join(homedir(), ".carl");
+    if (this.cfg.home !== primaryHome) {
+      const primaryStatus = join(primaryHome, "state", "status.json");
+      if (existsSync(primaryStatus)) {
+        try {
+          const st = JSON.parse(readFileSync(primaryStatus, "utf8")) as { state?: string; updatedAt?: string; telegram?: { state?: string } };
+          if (st.state !== "running") return false;
+          const age = st.updatedAt ? Date.now() - Date.parse(st.updatedAt) : Number.NaN;
+          if (!Number.isFinite(age) || age > 120_000) return false;
+          if (st.telegram?.state && st.telegram.state !== "off" && st.telegram.state !== "connected") return false;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   writeStatus(state = "running", reason?: string): void {
