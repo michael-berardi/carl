@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.15 (2026-12-14)
+
+- **Update `gauss-harness` to Gauss 0.10.0** — brings zero-cost lazy Plan/Todo and USAP parallel subagents for Gauss interactive TUI (headless/programmatic Carl stays pure with zero extra tools), TUI click-to-expand tool steps and collapsible pinned Plan panel, and dynamic MCP `notifications/tools/list_changed` on Antigravity ACP.
+
 ## 0.29.14 (2026-12-13)
 
 - **Update `gauss-harness` to Gauss 0.9.1** — fixes Antigravity ACP 10 KiB MCP output spill / double-truncation (caps non-error tool output to 9,800 UTF-8 bytes), adds native Antigravity ACP image delivery via `session/prompt`, MCP `tools/call`, and edited `$GAUSS_TRANSCRIPT` without resetting sessions, advertises the 170 s `bash` `timeout_s` ceiling in the tool schema, and fixes parallel `tool_use` coalescing across interleaved usage events.
