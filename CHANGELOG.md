@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.1 (2026-12-14)
+
+- **Update `gauss-harness` to Gauss 0.11.2** — includes Antigravity ACP 170 s bash deadline guidance and clean MCP `resources/list` handling (0.11.0), raw terminal mouse/CSI sequence stripping before readline so clicks never leak into the composer (0.11.1), and the rounded-box pinned Plan panel overhaul with composer spacing, accurate hit-testing, and todo state-machine parity (0.11.2).
+
 ## 0.30.0 (2026-12-14)
 
 - **Update `gauss-harness` to Gauss 0.10.0** — brings zero-cost lazy Plan/Todo and USAP parallel subagents for Gauss interactive TUI (headless/programmatic Carl stays pure with zero extra tools), TUI click-to-expand tool steps and collapsible pinned Plan panel, and dynamic MCP `notifications/tools/list_changed` on Antigravity ACP.
