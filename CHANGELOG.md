@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.29.14 (2026-12-13)
+
+- **Update `gauss-harness` to Gauss 0.9.1** — fixes Antigravity ACP 10 KiB MCP output spill / double-truncation (caps non-error tool output to 9,800 UTF-8 bytes), adds native Antigravity ACP image delivery via `session/prompt`, MCP `tools/call`, and edited `$GAUSS_TRANSCRIPT` without resetting sessions, advertises the 170 s `bash` `timeout_s` ceiling in the tool schema, and fixes parallel `tool_use` coalescing across interleaved usage events.
+
 ## 0.29.13 (2026-12-13)
 
 - **Update `gauss-harness` to Gauss 0.9.0** — brings built-in UltraCompress deterministic compaction, lossless recall, automatic topic-shift auto-compress (V6.1 tuned defaults), live Antigravity ACP prompt cache percentage, 1.3 s hold-delete input clear, and `/new` / `/clear` / `/compact` slash-command fixes.
