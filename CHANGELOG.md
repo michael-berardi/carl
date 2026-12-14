@@ -2,7 +2,7 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
-## 0.29.15 (2026-12-14)
+## 0.30.0 (2026-12-14)
 
 - **Update `gauss-harness` to Gauss 0.10.0** — brings zero-cost lazy Plan/Todo and USAP parallel subagents for Gauss interactive TUI (headless/programmatic Carl stays pure with zero extra tools), TUI click-to-expand tool steps and collapsible pinned Plan panel, and dynamic MCP `notifications/tools/list_changed` on Antigravity ACP.
 
