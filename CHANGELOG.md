@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.4 (2026-12-14)
+
+- **Update `gauss-harness` to Gauss 0.11.5** — fixes `todo` numeric step/ID/dotted targeting and MCP schema hints in `load_tools`, guarantees `todo`/lazy tools and todo finish-guard prompts are never injected in headless/piped runs (interactive TTY head only), and polishes narrow-pane TUI Todo panel rendering and retried `todo` burst recovery.
+
 ## 0.30.3 (2026-12-14)
 
 - **Update `gauss-harness` to Gauss 0.11.4** — includes USAP task validation, JSON fallback, ACP tool-deadline auto-detach, and resilient `todo` op aliases (0.11.3), plus Antigravity ACP between-turn dynamic tool sync, clean MCP client notification/`prompts/list`/`resources/read` handling, idempotent repeat `load_tools`, bounded single-retry recovery for stale 404 ACP conversation entities, and tolerant `todo`/`usap_subagents` input normalization (0.11.4).
