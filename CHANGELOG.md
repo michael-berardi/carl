@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.5 (2026-12-15)
+
+- **Update `gauss-harness` to Gauss 0.11.6** — hardens `scripts/install.sh` session/writer locking, ownership, and downgrade safety; adds durable automatic-update busy deferral with serialized cache merging and single-winner retry on final session close; fixes `todo` shorthand op keys, flat itemless phases, and strict 1-based bulk validation; persists redacted `lastError` records in `meta.json` and structured tool outcomes through compaction; and returns HTTP 202 for id-less MCP JSON-RPC notifications.
+
 ## 0.30.4 (2026-12-14)
 
 - **Update `gauss-harness` to Gauss 0.11.5** — fixes `todo` numeric step/ID/dotted targeting and MCP schema hints in `load_tools`, guarantees `todo`/lazy tools and todo finish-guard prompts are never injected in headless/piped runs (interactive TTY head only), and polishes narrow-pane TUI Todo panel rendering and retried `todo` burst recovery.
