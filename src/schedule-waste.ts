@@ -36,6 +36,12 @@ export interface RunRecord {
   error?: string;
   /** A command job's exit code, when it failed with one. */
   exitCode?: number;
+  /** POSIX signal name when a command was terminated by a signal (e.g. SIGTERM, SIGKILL). */
+  signal?: string;
+  /** True when a command or runner failed due to timeout. */
+  timedOut?: boolean;
+  /** Path to the detailed failure log file where stdout/stderr/stack were recorded. */
+  errorLog?: string;
   /** Model tokens the run spent: input and output, cache reads excluded. */
   tokensIn?: number;
   tokensOut?: number;
@@ -93,6 +99,9 @@ function parseRecord(raw: unknown): RunRecord | undefined {
   if (isCount(r.outputChars)) rec.outputChars = r.outputChars;
   if (typeof r.error === "string" && r.error) rec.error = r.error.slice(0, 500);
   if (Number.isInteger(r.exitCode) && isCount(r.exitCode)) rec.exitCode = r.exitCode;
+  if (typeof r.signal === "string" && r.signal) rec.signal = r.signal.slice(0, 32);
+  if (r.timedOut === true) rec.timedOut = true;
+  if (typeof r.errorLog === "string" && r.errorLog) rec.errorLog = r.errorLog.slice(0, 500);
   if (isCount(r.tokensIn)) rec.tokensIn = r.tokensIn;
   if (isCount(r.tokensOut)) rec.tokensOut = r.tokensOut;
   if (isCount(r.cost)) rec.cost = r.cost;

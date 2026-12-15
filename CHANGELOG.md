@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.6 (2026-12-15)
+
+- **Detailed scheduled job failure logging and cause reporting.** Command schedules now capture `stdout` and `stderr` separately, decode POSIX signal exit codes (e.g. `exit 143 (SIGTERM)`), preserve the final error line in multi-line tracebacks, retain captured output on timeout, and always guarantee a non-empty cause when a schedule fails. Every failed schedule run or delivery is now logged with full context (`exitCode`, `signal`, `durationMs`, `failureStreak`, `stderr`, `stdout`, stack trace) to `CARL_HOME/logs/schedule-errors.log`, structured `carl.log` events, and `state/schedule-runs.jsonl`, and surfaces `last_error`, `last_delivery_error`, and real `failure_streak` to the UltraTerm compatibility API.
+
 ## 0.30.5 (2026-12-15)
 
 - **Update `gauss-harness` to Gauss 0.11.6** — hardens `scripts/install.sh` session/writer locking, ownership, and downgrade safety; adds durable automatic-update busy deferral with serialized cache merging and single-winner retry on final session close; fixes `todo` shorthand op keys, flat itemless phases, and strict 1-based bulk validation; persists redacted `lastError` records in `meta.json` and structured tool outcomes through compaction; and returns HTTP 202 for id-less MCP JSON-RPC notifications.

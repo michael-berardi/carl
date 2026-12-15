@@ -1,6 +1,6 @@
 // Schedules: one JSON file, a 20-second tick, one catch-up run after downtime (never a burst).
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { nextRun, parseSchedule } from "./cron.ts";
 import type { Log } from "./log.ts";
@@ -94,7 +94,11 @@ export interface Job {
   errorRetries?: number;
   /** When an automatic health-gated retry after an error is due (epoch ms). */
   errorRetryAt?: number;
+  /** Consecutive failed runs; incremented on error and cleared on ok. */
+  failureStreak?: number;
   lastError?: string;
+  /** Delivery error when the job ran but its output could not be delivered; cleared on next ok run. */
+  lastDeliveryError?: string;
   nextRunAt?: number;
 }
 
@@ -165,7 +169,7 @@ export class Scheduler {
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lastError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "failureStreak", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
   static readonly NET_RETRY_MS = 2 * 60_000;
@@ -191,6 +195,8 @@ export class Scheduler {
     this.seen = new Map(jobs.map((j) => [j.id, this.snapshotJob(j)]));
   }
   private readonly file: string;
+  private readonly errorLogFile: string;
+  static readonly ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024;
   /** Recorded run history and the blockers already raised from it (never the schedules themselves). */
   private readonly history: RunHistory;
   private readonly wasteJournal: WasteJournal;
@@ -216,6 +222,7 @@ export class Scheduler {
     this.log = log;
     this.runners = runners;
     this.file = join(home, "schedules.json");
+    this.errorLogFile = join(home, "logs", "schedule-errors.log");
     this.history = new RunHistory(home);
     this.wasteJournal = new WasteJournal(home);
     this.load();
@@ -576,7 +583,7 @@ export class Scheduler {
     for (const j of this.jobs) {
       if (j.builtin !== builtin || !j.enabled) continue;
       // A paused job's last failure is no longer actionable; UltraTerm would keep showing it as a failed schedule.
-      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; changed = true;
+      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; changed = true;
     }
     if (changed) this.save();
   }
@@ -735,6 +742,10 @@ export class Scheduler {
     let netRetryAt: number | undefined;
     let errorRetryAt: number | undefined;
     let progressCode: number | undefined;
+    let failureExitCode: number | undefined;
+    let failureSignal: string | undefined;
+    let failureTimedOut = false;
+    let failureErrorLog: string | undefined;
     const wasErrorRetry = typeof job.errorRetryAt === "number";
     try {
       const isResume = this.pendingResume.delete(job.id);
@@ -747,7 +758,7 @@ export class Scheduler {
       job.errorRetryAt = undefined;
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
-      if (!job.post) job.lastError = undefined;
+      if (!job.post) { job.lastError = undefined; job.lastDeliveryError = undefined; }
       job.lastRunAt = Date.now();
       // The slot this run took is used up: the next run is the following slot, from the moment it starts. Left on the
       // started slot, a long run (a 55-minute render) showed its own start time as a missed run ("1 schedule overdue")
@@ -815,6 +826,8 @@ export class Scheduler {
       } else {
         job.lastStatus = "ok";
         job.lastError = undefined;
+        job.lastDeliveryError = undefined;
+        job.failureStreak = undefined;
         job.netRetries = undefined;
         job.errorRetries = undefined;
         job.errorRetryAt = undefined;
@@ -848,6 +861,8 @@ export class Scheduler {
         job.netRetries = undefined;
         job.errorRetries = undefined;
         job.errorRetryAt = undefined;
+        job.failureStreak = undefined;
+        job.lastDeliveryError = undefined;
         job.lastStatus = "ok";
         job.lastError = undefined;
         job.resumed = undefined;
@@ -859,10 +874,33 @@ export class Scheduler {
       } else {
         job.netRetries = undefined;
         job.lastStatus = "error";
-        job.lastError = (e as Error).message.slice(0, 500);
+        job.failureStreak = (job.failureStreak ?? 0) + 1;
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        const kind = job.post ? "post" : job.builtin ? "builtin" : job.command ? "command" : "prompt";
+        const errMsg = formatFailureMessage(e);
+        job.lastError = errMsg.slice(0, 500);
         job.resumed = undefined;
         job.resumeCount = undefined;
         job.plannedResumes = undefined;
+        if (e instanceof CommandFailureError) {
+          failureExitCode = e.exitCode;
+          failureSignal = e.signal;
+          failureTimedOut = e.timedOut;
+        } else {
+          failureExitCode = job.command ? exitCodeOf(job.lastError) : undefined;
+          failureTimedOut = /\btimed out\b|\bno result after\b/i.test(job.lastError);
+        }
+        failureErrorLog = this.logScheduleFailure(job, {
+          kind,
+          phase: "run",
+          startedAt,
+          durationMs,
+          error: e,
+          message: errMsg,
+          exitCode: failureExitCode,
+          signal: failureSignal,
+          timedOut: failureTimedOut,
+        });
         if (job.post && (e as { final?: boolean }).final) job.noRetry = true;
         if (!job.post && !job.builtin && !job.noRetry && (job.errorRetries ?? 0) < Scheduler.ERROR_RETRIES) {
           job.errorRetries = (job.errorRetries ?? 0) + 1;
@@ -872,7 +910,18 @@ export class Scheduler {
         // Housekeeping built-ins (not scheduled posts, whose failure the operator must see): a failure stays in the log, lastStatus and lastError for status, /schedules
         // and doctor, but it is never pushed into the operator's chat. A built-in's successful output is unchanged.
         output = job.builtin && !job.post ? "" : `Schedule "${job.name}" failed: ${job.lastError}`;
-        this.log.error("schedule failed", { id: job.id, error: job.lastError });
+        this.log.error("schedule failed", {
+          id: job.id,
+          name: job.name,
+          kind,
+          durationMs,
+          failureStreak: job.failureStreak,
+          ...(failureExitCode !== undefined ? { exitCode: failureExitCode } : {}),
+          ...(failureSignal ? { signal: failureSignal } : {}),
+          ...(failureTimedOut ? { timedOut: true } : {}),
+          error: job.lastError,
+          ...(failureErrorLog ? { errorLog: failureErrorLog } : {}),
+        });
       }
     } finally {
       this.running.delete(job.id);
@@ -897,20 +946,110 @@ export class Scheduler {
     if (silent && job.lastStatus === "ok") this.log.info("schedule finished silently", { id: job.id, name: job.name });
     if (!skip && output.trim()) {
       await this.runners.deliver(job, output).catch((e) => {
-        job.lastError = `ran, but delivery failed: ${(e as Error).message}`.slice(0, 500);
-        this.log.error("schedule delivery failed", { id: job.id, error: (e as Error).message });
+        const deliveryMsg = formatFailureMessage(e);
+        job.lastDeliveryError = deliveryMsg.slice(0, 500);
+        job.lastError = `ran, but delivery failed: ${deliveryMsg}`.slice(0, 500);
+        const kind = job.post ? "post" : job.builtin ? "builtin" : job.command ? "command" : "prompt";
+        const errorLog = this.logScheduleFailure(job, {
+          kind,
+          phase: "delivery",
+          startedAt,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          error: e,
+          message: job.lastError,
+        });
+        this.log.error("schedule delivery failed", {
+          id: job.id,
+          name: job.name,
+          kind,
+          error: deliveryMsg,
+          ...(errorLog ? { errorLog } : {}),
+        });
         try { this.save(); } catch {}
       });
     }
     if (skipped) { this.recordGateSkip(job, startedAt); return; }
-    this.recordRun(job, { startedAt, output, usage, progressCode }); // on success `output` is the run's own text (a failure is not hashed)
+    this.recordRun(job, {
+      startedAt,
+      output,
+      usage,
+      progressCode,
+      exitCode: failureExitCode,
+      signal: failureSignal,
+      timedOut: failureTimedOut || undefined,
+      errorLog: failureErrorLog,
+    }); // on success `output` is the run's own text (a failure is not hashed)
     // Cheap (reads the bounded history, no model call): a schedule that keeps wasting runs is raised as a blocker, once.
     // Not while stopping: a run a restart cut short says nothing about its schedule, and the process is about to exit.
     if (!this.stopping) this.checkWaste();
   }
 
+  /** Persist full diagnostic details of every failed schedule run or delivery so failures can always be debugged with their cause. */
+  private logScheduleFailure(job: Job, info: {
+    kind: string;
+    phase: "run" | "delivery";
+    startedAt: number;
+    durationMs: number;
+    error: unknown;
+    message: string;
+    exitCode?: number;
+    signal?: string;
+    timedOut?: boolean;
+  }): string | undefined {
+    try {
+      mkdirSync(join(this.errorLogFile, ".."), { recursive: true, mode: 0o700 });
+      if ((statSync(this.errorLogFile, { throwIfNoEntry: false })?.size ?? 0) > Scheduler.ERROR_LOG_MAX_BYTES) {
+        renameSync(this.errorLogFile, `${this.errorLogFile}.1`);
+      }
+      const now = new Date();
+      const stamp = `${now.toISOString().slice(0, 10)} ${now.toISOString().slice(11, 19)},${String(now.getUTCMilliseconds()).padStart(3, "0")}`;
+      const lines: string[] = [
+        `${stamp} ERROR [schedule:${job.id}] ${job.name} (${info.kind}, ${info.phase}): ${info.message.replace(/\s+/g, " ").trim()}`,
+        `  when: ${job.when} | duration_ms: ${info.durationMs} | failure_streak: ${job.failureStreak ?? 0}`,
+      ];
+      if (info.exitCode !== undefined || info.signal || info.timedOut) {
+        const parts: string[] = [];
+        if (info.exitCode !== undefined) parts.push(`exit_code: ${info.exitCode}`);
+        if (info.signal) parts.push(`signal: ${info.signal}`);
+        if (info.timedOut) parts.push("timed_out: true");
+        lines.push(`  ${parts.join(" | ")}`);
+      }
+      if (job.command) lines.push(`  command: ${job.command.replace(/\s+/g, " ").trim().slice(0, 500)}`);
+      if (info.error instanceof CommandFailureError) {
+        const stderr = info.error.stderr.trim();
+        const stdout = info.error.stdout.trim();
+        if (stderr) {
+          lines.push("  stderr:");
+          for (const l of stderr.slice(-16_000).split(/\r?\n/)) lines.push(`    ${l}`);
+        }
+        if (stdout) {
+          lines.push("  stdout:");
+          for (const l of stdout.slice(-8_000).split(/\r?\n/)) lines.push(`    ${l}`);
+        }
+        if (!stderr && !stdout) lines.push("  output: (none)");
+      } else if (info.error instanceof Error && info.error.stack) {
+        lines.push("  stack:");
+        for (const l of info.error.stack.slice(0, 4_000).split(/\r?\n/)) lines.push(`    ${l}`);
+      }
+      appendFileSync(this.errorLogFile, `${lines.join("\n")}\n`, { mode: 0o600 });
+      return this.errorLogFile;
+    } catch (e) {
+      this.log.warn("cannot write schedule failure log", { id: job.id, error: (e as Error).message });
+      return undefined;
+    }
+  }
+
   /** One history record per finished run: status, outcome, output hash, exit code and usage, never the output itself. */
-  private recordRun(job: Job, o: { startedAt: number; output: string; usage: RunUsage; progressCode?: number }): void {
+  private recordRun(job: Job, o: {
+    startedAt: number;
+    output: string;
+    usage: RunUsage;
+    progressCode?: number;
+    exitCode?: number;
+    signal?: string;
+    timedOut?: boolean;
+    errorLog?: string;
+  }): void {
     try {
       const status = job.lastStatus === "error" ? "error" : job.lastStatus === "interrupted" ? "interrupted" : "ok";
       const text = o.output.trim();
@@ -925,13 +1064,16 @@ export class Scheduler {
         : job.deliver === "none" ? undefined
         : "changed";
       const error = status !== "ok" ? job.lastError : undefined;
-      const exitCode = o.progressCode ?? (job.command && status === "error" ? exitCodeOf(error) : undefined);
+      const exitCode = o.progressCode ?? o.exitCode ?? (job.command && status === "error" ? exitCodeOf(error) : undefined);
       const rec: RunRecord = {
         at: o.startedAt, endedAt: Date.now(), id: job.id, name: job.name, status,
         ...(outcome ? { outcome } : {}),
         ...(status === "ok" ? { outputHash: outputHash(text), outputChars: text.length } : {}),
         ...(error ? { error } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(status === "error" && o.signal ? { signal: o.signal } : {}),
+        ...(status === "error" && o.timedOut ? { timedOut: true } : {}),
+        ...(status === "error" && o.errorLog ? { errorLog: o.errorLog } : {}),
         ...(o.usage.tokensIn !== undefined ? { tokensIn: o.usage.tokensIn } : {}),
         ...(o.usage.tokensOut !== undefined ? { tokensOut: o.usage.tokensOut } : {}),
         ...(o.usage.cost !== undefined ? { cost: o.usage.cost } : {}),
@@ -1018,32 +1160,144 @@ export class Scheduler {
   }
 }
 
+const POSIX_EXIT_SIGNALS: Record<number, string> = {
+  129: "SIGHUP",
+  130: "SIGINT",
+  131: "SIGQUIT",
+  134: "SIGABRT",
+  137: "SIGKILL",
+  139: "SIGSEGV",
+  141: "SIGPIPE",
+  143: "SIGTERM",
+};
+
+/** POSIX signal name for shell exit codes 128+N (e.g. 143 -> SIGTERM), or undefined. */
+export function signalNameForExit(code: number | undefined): string | undefined {
+  return typeof code === "number" ? POSIX_EXIT_SIGNALS[code] : undefined;
+}
+
+/** Always returns a non-empty cause string for any thrown value. */
+export function formatFailureMessage(error: unknown): string {
+  if (error instanceof Error) {
+    const msg = error.message.trim();
+    if (msg) return msg;
+    return error.name ? `${error.name} (no error message reported)` : "unknown schedule error (no message reported)";
+  }
+  const text = String(error ?? "").trim();
+  return text || "unknown schedule error (no message reported)";
+}
+
+/**
+ * Extract a concise, high-signal failure summary from captured stderr/stdout.
+ * Prefers stderr over stdout and always preserves the final non-empty error line intact (so tracebacks
+ * never cut off right before the actual exception like FileNotFoundError).
+ */
+export function summarizeFailureOutput(stderr: string, stdout: string, maxChars = 360): string {
+  const source = stderr.trim() || stdout.trim();
+  if (!source) return "";
+  const lines = source.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+  if (!lines.length) return "";
+  const tail = lines.slice(-6);
+  const joined = tail.join("\n");
+  if (joined.length <= maxChars) return joined;
+  const last = tail[tail.length - 1]!.trim();
+  if (last.length >= maxChars) return last.slice(0, maxChars);
+  const kept = [last];
+  let budget = maxChars - last.length;
+  for (let i = tail.length - 2; i >= 0; i--) {
+    const line = tail[i]!.trim();
+    if (line.length + 1 <= budget) {
+      kept.unshift(line);
+      budget -= line.length + 1;
+    } else {
+      break;
+    }
+  }
+  return kept.join("\n");
+}
+
+export class CommandFailureError extends Error {
+  readonly exitCode?: number;
+  readonly signal?: string;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  constructor(message: string, details: { exitCode?: number; signal?: string; timedOut?: boolean; durationMs: number; stdout: string; stderr: string }) {
+    super(message);
+    this.name = "CommandFailureError";
+    this.exitCode = details.exitCode;
+    this.signal = details.signal;
+    this.timedOut = !!details.timedOut;
+    this.durationMs = details.durationMs;
+    this.stdout = details.stdout;
+    this.stderr = details.stderr;
+  }
+}
+
 export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }, onSpawn?: (pid: number) => void): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!sandbox) return reject(new Error("command schedules run only in the gateway, where they run inside the shell sandbox"));
     const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10 * 60_000;
+    const startedAt = Date.now();
     const argv = sandbox.wrap(["/bin/bash", "-lc", command]);
     const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], detached: true, env: sandbox.env, cwd: sandbox.cwd });
     if (child.pid) { groups?.add(child.pid); onSpawn?.(child.pid); }
     child.on("exit", () => child.pid && groups?.delete(child.pid));
-    let out = "";
-    const cap = (text: string) => { if (out.length < 200_000) out += text; };
-    // Decoded as a stream: a letter or emoji cut in two between reads must not reach the operator as "��".
-    for (const s of [child.stdout, child.stderr]) s.setEncoding("utf8").on("data", cap);
+    let combined = "";
+    let stdout = "";
+    let stderr = "";
+    const capCombined = (text: string) => { if (combined.length < 200_000) combined += text; };
+    const capStdout = (text: string) => { if (stdout.length < 200_000) stdout += text; capCombined(text); };
+    const capStderr = (text: string) => { if (stderr.length < 200_000) stderr += text; capCombined(text); };
+    // Decoded as a stream: a letter or emoji cut in two between reads must not reach the operator as replacement chars.
+    child.stdout.setEncoding("utf8").on("data", capStdout);
+    child.stderr.setEncoding("utf8").on("data", capStderr);
+    let settled = false;
     let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       try { process.kill(-child.pid!, "SIGTERM"); } catch {}
       killTimer = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} }, 5_000);
       killTimer.unref();
-      reject(new Error(`command timed out after ${ms / 1000}s`));
+      const tail = summarizeFailureOutput(stderr, stdout, 300);
+      reject(new CommandFailureError(`command timed out after ${ms / 1000}s${tail ? `: ${tail}` : ""}`, {
+        timedOut: true,
+        signal: "SIGTERM",
+        durationMs: Math.max(0, Date.now() - startedAt),
+        stdout,
+        stderr,
+      }));
     }, ms);
     timer.unref();
     const clearTimers = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
-    child.on("error", (e) => { clearTimers(); reject(e); });
+    child.on("error", (e) => {
+      clearTimers();
+      if (settled) return;
+      settled = true;
+      reject(e);
+    });
     child.on("close", (code, signal) => {
       clearTimers();
-      if (code === 0) resolve(out.trim());
-      else reject(new Error(`${code === null ? `killed by signal ${signal ?? "unknown"}` : `exit ${code}`}${out.trim() ? `: ${out.trim().slice(-400)}` : ""}`));
+      if (settled) return;
+      settled = true;
+      if (code === 0) resolve(combined.trim());
+      else {
+        const inferredSignal = signal ?? (typeof code === "number" ? signalNameForExit(code) : undefined);
+        const head = code === null
+          ? `killed by signal ${signal ?? "unknown"}`
+          : `exit ${code}${inferredSignal ? ` (${inferredSignal})` : ""}`;
+        const summary = summarizeFailureOutput(stderr, stdout, 360);
+        const message = `${head}${summary ? `: ${summary}` : ": no output"}`;
+        reject(new CommandFailureError(message, {
+          exitCode: code ?? undefined,
+          signal: inferredSignal,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          stdout,
+          stderr,
+        }));
+      }
     });
   });
 }

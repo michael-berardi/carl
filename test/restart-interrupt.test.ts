@@ -177,7 +177,7 @@ test("a restart note is not a failure: the rerun clears it, and only an error ca
   assert.equal(again.get(job.id).lastStatus, "ok");
   await again.stop("SIGTERM", 500);
   const src = readFileSync(new URL("../src/compat/ultraterm.ts", import.meta.url), "utf8");
-  assert.match(src, /last_error: j\.lastStatus === "error" \? \(j\.lastError \?\? null\) : null/);
+  assert.match(src, /last_error: j\.lastStatus === "error" \? \(j\.lastError\?\.trim\(\) \|\| "[^"]+"\) : null/);
 });
 
 test("a running job's next run is the following slot, never the slot it already started", async () => {
