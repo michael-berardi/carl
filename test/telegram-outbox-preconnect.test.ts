@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "../src/config.ts";
 import { Log } from "../src/log.ts";
 import { TelegramApi, TelegramError, preConnectCause } from "../src/channels/telegram-api.ts";
+import { chunkMarkdown } from "../src/channels/format.ts";
+import { Gateway } from "../src/gateway.ts";
 const channelURL = new URL("../src/channels/telegram.ts", import.meta.url).href;
 const hook = registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL === channelURL && specifier === "../brain.ts") return { url: "data:text/javascript,export function toolsRanAfter() { return false; }", shortCircuit: true };
@@ -94,4 +96,119 @@ test("two flushers log held-reply expiry once per state change", async (t) => {
   writeFileSync(file, JSON.stringify(items));
   for (const ch of channels) { (ch as any).outbox = undefined; await ch.flushOutbox(); }
   assert.equal(expiryWarnings().length, 2, "a later state change warns once more");
+});
+
+// A failure that provably never left the machine (TLS handshake drop, connect-syscall timeout) must be a plain
+// failure the outbox retries, not an "unknown delivery" held for the operator and dropped after 24 h.
+test("preConnectCause: TLS handshake drops and connect-syscall timeouts are pre-connect; post-send resets stay unknown", async () => {
+  // Real TLS FIN before ServerHello (Node: "Client network socket disconnected before secure TLS connection was established")
+  const tlsFin = createServer((c) => c.end()).listen(0, "127.0.0.1");
+  await new Promise((r) => tlsFin.once("listening", r));
+  const finErr = await fetch(`https://127.0.0.1:${(tlsFin.address() as any).port}/`, { method: "POST", body: "{}" }).catch((e) => e);
+  tlsFin.close();
+  assert.equal(preConnectCause(finErr), "TLS_HANDSHAKE_DISCONNECTED");
+
+  // Real TLS RST after ClientHello: surfaces as read ECONNRESET, proven unsent by undici's own request lifecycle
+  const tlsRst = createServer((c) => c.once("data", () => c.resetAndDestroy())).listen(0, "127.0.0.1");
+  await new Promise((r) => tlsRst.once("listening", r));
+  const rstErr = await fetch(`https://127.0.0.1:${(tlsRst.address() as any).port}/`, { method: "POST", body: "{}" }).catch((e) => e);
+  tlsRst.close();
+  assert.equal(preConnectCause(rstErr), "PRE_SEND_ECONNRESET");
+
+  // Real HTTP RST after headers were written must fail closed as unknown
+  const httpRst = createServer((c) => c.once("data", () => c.resetAndDestroy())).listen(0, "127.0.0.1");
+  await new Promise((r) => httpRst.once("listening", r));
+  const postSendErr = await fetch(`http://127.0.0.1:${(httpRst.address() as any).port}/`, { method: "POST", body: "{}" }).catch((e) => e);
+  httpRst.close();
+  assert.equal(preConnectCause(postSendErr), undefined, "a reset after HTTP headers were sent is ambiguous");
+
+  // Syscall scope: connect() failures are pre-connect, read() failures are not
+  assert.equal(preConnectCause({ cause: { code: "ETIMEDOUT", syscall: "connect" } }), "connect:ETIMEDOUT");
+  assert.equal(preConnectCause({ cause: { code: "ECONNRESET", syscall: "connect" } }), "connect:ECONNRESET");
+  assert.equal(preConnectCause({ cause: { code: "ETIMEDOUT", syscall: "read" } }), undefined);
+  assert.equal(preConnectCause({ cause: { code: "ECONNRESET", syscall: "read" } }), undefined);
+  // Happy Eyeballs AggregateError: pre-connect only when EVERY attempt is pre-connect
+  assert.equal(preConnectCause({ cause: { errors: [{ code: "ETIMEDOUT", syscall: "connect" }, { code: "ENETUNREACH" }] } }), "connect:ETIMEDOUT");
+  assert.equal(preConnectCause({ cause: { errors: [{ code: "ECONNRESET", syscall: "read" }, { code: "ENETUNREACH" }] } }), undefined);
+});
+
+test("sendMessage retries a provably-unsent failure and delivers, instead of holding it", async (t) => {
+  const api = new TelegramApi(token);
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts++;
+    if (attempts === 1) {
+      const err: any = new TypeError("fetch failed");
+      err.cause = Object.assign(new Error("Client network socket disconnected before secure TLS connection was established"), { code: "ECONNRESET" });
+      throw err;
+    }
+    return Response.json({ ok: true, result: { message_id: 77 } });
+  });
+  const msg = await api.sendMessage(1, "hello");
+  assert.equal(msg.message_id, 77);
+  assert.equal(attempts, 2, "an unsent TLS handshake failure is retried within the bounded budget");
+});
+
+test("an ambiguous post-send failure is never retried and keeps its cause detail", async (t) => {
+  const api = new TelegramApi(token);
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts++;
+    const err: any = new TypeError("fetch failed");
+    err.cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+    throw err;
+  });
+  const err = await api.sendMessage(1, "hello").catch((e: unknown) => e);
+  assert.equal(attempts, 1, "an ambiguous post-send failure is never retried");
+  assert.ok(err instanceof TelegramError);
+  assert.equal(err.status, "unknown");
+  assert.match(err.message, /UND_ERR_SOCKET: other side closed/);
+});
+
+test("sendMessage failing during a real TLS handshake is a plain failure (not unknown)", async () => {
+  const tlsRst = createServer((c) => c.once("data", () => c.resetAndDestroy())).listen(0, "127.0.0.1");
+  await new Promise((r) => tlsRst.once("listening", r));
+  const api = new TelegramApi(token) as any;
+  api.base = `https://127.0.0.1:${(tlsRst.address() as any).port}/bot`;
+  const err = await api.call("sendMessage", { chat_id: 1, text: "x" }, { retries: 0 }).catch((e: unknown) => e);
+  tlsRst.close();
+  assert.ok(err instanceof TelegramError);
+  assert.equal(err.status, "failed");
+  assert.match(err.message, /PRE_SEND_ECONNRESET: not sent/);
+});
+
+test("gateway queues only the unsent chunks when a later chunk fails", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "carl-gw-chunks-"));
+  mkdirSync(join(home, "state"));
+  writeFileSync(join(home, "carl.json"), JSON.stringify({ model: "provider-a/model-1", telegram: { allowFrom: [1], homeChat: 1, stream: false } }));
+  const cfg = loadConfig(home);
+  const gw = new Gateway(cfg);
+  const ch = new TelegramChannel(cfg, token, {} as any, new Log(undefined));
+  t.after(async () => { await ch.stop(); rmSync(home, { recursive: true, force: true }); });
+  gw.telegram = ch;
+  let calls = 0;
+  t.mock.method(ch.api, "sendMessage", async () => {
+    calls++;
+    if (calls === 1) return { message_id: 1 };
+    throw new TelegramError("sendMessage", 0, "network or response error: fetch failed (ECONNRESET: not sent)", undefined, "failed");
+  });
+  const text = "a".repeat(3_500) + "\n\n" + "b".repeat(3_500);
+  const chunks = chunkMarkdown(text);
+  assert.equal(chunks.length, 2, "the fixture is two Telegram chunks");
+  const out = await (gw as any).sendTelegramText(1, text);
+  assert.match(out, /1 part already delivered; .*queued for retry/);
+  const queued = JSON.parse(readFileSync(join(home, "state", "outbox.json"), "utf8"));
+  assert.equal(queued.length, 1);
+  assert.deepEqual(queued[0].chunks, [chunks[1]], "the already-delivered first chunk is not queued again");
+});
+
+test("preConnectCause: a cyclic chain terminates and any ambiguous attempt keeps the aggregate unknown", () => {
+  const cyclic: any = { code: "ECONNRESET", syscall: "read" };
+  cyclic.errors = [cyclic];
+  assert.equal(preConnectCause(cyclic), undefined, "a self-referencing errors list must not recurse forever");
+  const selfCause: any = {};
+  selfCause.cause = selfCause;
+  assert.equal(preConnectCause(selfCause), undefined);
+  // A wrapper code must never overrule one attempt that may have been sent
+  assert.equal(preConnectCause({ cause: { code: "ENETUNREACH", errors: [{ code: "ECONNRESET", syscall: "read" }, { code: "ENETUNREACH" }] } }), undefined);
 });

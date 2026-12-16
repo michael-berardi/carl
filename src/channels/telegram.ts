@@ -1006,7 +1006,7 @@ export class TelegramChannel {
   }
 
   /** Send Markdown as Telegram HTML, chunked; falls back to plain text when Telegram rejects the HTML. */
-  async sendMarkdown(chatId: number, md: string, o: { replyTo?: number; threadId?: number; buttons?: InlineButton[][]; silent?: boolean } = {}): Promise<TgMessage[]> {
+  async sendMarkdown(chatId: number, md: string, o: { replyTo?: number; threadId?: number; buttons?: InlineButton[][]; silent?: boolean; onChunkSent?: () => void } = {}): Promise<TgMessage[]> {
     const sent: TgMessage[] = [];
     const chunks = chunkMarkdown(md);
     for (let i = 0; i < chunks.length; i++) {
@@ -1019,6 +1019,7 @@ export class TelegramChannel {
         if (!(e instanceof TelegramError) || e.code !== 400 || e.status !== "failed") throw e;
         sent.push(await this.api.sendMessage(chatId, safeSliceHead(htmlToPlain(html), 4096), opts));
       }
+      o.onChunkSent?.();
     }
     return sent;
   }

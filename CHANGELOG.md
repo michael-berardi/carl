@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.7 (2026-12-16)
+
+- **A Telegram send that never left the machine is retried, not held as an unknown delivery (`src/channels/telegram-api.ts`, `src/channels/telegram.ts`, `src/gateway.ts`).** Node's fetch reports only `fetch failed`; a TLS handshake drop or reset (which surfaces as `ECONNRESET`), or a connect-syscall timeout, was not recognized as provably unsent, so a reply was held for reconciliation instead of retried and was dropped after 24 h. The request lifecycle now tells whether HTTP headers were ever written: failures strictly before that point are plain failures, retried within the bounded budget and then by the outbox with backoff, while a failure after headers stays unknown and keeps its underlying cause in the error reason. A multi-chunk send also records the chunks Telegram accepted, so a retry queues only the remaining chunks instead of reposting delivered ones.
+
 ## 0.30.6 (2026-12-15)
 
 - **Detailed scheduled job failure logging and cause reporting.** Command schedules now capture `stdout` and `stderr` separately, decode POSIX signal exit codes (e.g. `exit 143 (SIGTERM)`), preserve the final error line in multi-line tracebacks, retain captured output on timeout, and always guarantee a non-empty cause when a schedule fails. Every failed schedule run or delivery is now logged with full context (`exitCode`, `signal`, `durationMs`, `failureStreak`, `stderr`, `stdout`, stack trace) to `CARL_HOME/logs/schedule-errors.log`, structured `carl.log` events, and `state/schedule-runs.jsonl`, and surfaces `last_error`, `last_delivery_error`, and real `failure_streak` to the UltraTerm compatibility API.

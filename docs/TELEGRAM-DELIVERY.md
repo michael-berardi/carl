@@ -7,9 +7,17 @@ bounded retries and honor `retry_after`; a delay above 60 seconds is returned to
 HTML-to-plain-text fallback runs only after an explicit HTTP/Bot API 400 refusal, not a timeout or server error.
 
 A send that fails before the request leaves the machine (DNS failure, connection refused, host or network
-unreachable, connect timeout, TLS setup) never reached Telegram, so it is a plain failure: the outbox retries it with
-backoff, and the error names the cause (`ECONNREFUSED: not sent`). Only a failure after the request may have reached
-Telegram (a reset, a read timeout, an unreadable response, HTTP 5xx) is "unknown".
+unreachable, connect timeout, TLS handshake drop or reset, or any undici failure before HTTP headers were written)
+never reached Telegram, so it is a plain failure: `TelegramApi` retries it within its bounded budget, and if it still
+cannot connect the outbox retries it with backoff while the error names the cause (`ECONNREFUSED: not sent`). Only a
+failure after HTTP headers may have been written (a post-send reset, a read timeout, an unreadable response, HTTP 5xx)
+is "unknown"; its underlying network cause is kept in the error reason for the operator log.
+
+A multi-chunk send records each chunk Telegram accepted: when a later chunk fails, only the remaining chunks are
+queued, so a retry never posts an already-delivered chunk twice.
+
+The "not sent" proof assumes HTTP/1.1, undici's default (Carl uses no custom dispatcher and does not enable HTTP/2).
+Enabling HTTP/2 would require re-verifying that a send is still announced before any bytes are written.
 
 The gateway outbox keeps uncertain replies with `status: "unknown"` and the request identity. Restarting Carl or
 flushing the outbox does not resend them. A held reply that is still unresolved 24 hours after it was queued is

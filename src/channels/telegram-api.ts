@@ -1,4 +1,5 @@
 // Minimal Telegram Bot API client: fetch, bounded retries, 429 back-off. No dependencies.
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { downloadCapped, MAX_FILE_BYTES } from "./attachment.ts";
@@ -9,15 +10,110 @@ function blobOf(data: Uint8Array): Blob {
   return new Blob([data.buffer instanceof ArrayBuffer ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data)]);
 }
 
+/*
+ * Node's fetch (undici) reports only a generic "fetch failed"; the interesting failure is its cause. Observing the
+ * request lifecycle tells whether that error happened strictly before HTTP headers were written (DNS, TCP connect,
+ * TLS handshake) or after the request may already have reached Telegram. Fail closed: an error tied to a request
+ * that did send headers is never treated as unsent, and neither is one we did not see created.
+ */
+const createdRequests = new WeakSet<object>();
+const sentHeaders = new WeakSet<object>();
+const unsentErrors = new WeakSet<object>();
+const maybeSentErrors = new WeakSet<object>();
+
+diagnosticsChannel("undici:request:create").subscribe((message: unknown) => {
+  const request = (message as { request?: object } | null)?.request;
+  if (request && typeof request === "object") createdRequests.add(request);
+});
+diagnosticsChannel("undici:client:sendHeaders").subscribe((message: unknown) => {
+  const request = (message as { request?: object } | null)?.request;
+  if (request && typeof request === "object") sentHeaders.add(request);
+});
+diagnosticsChannel("undici:request:error").subscribe((message: unknown) => {
+  const { request, error } = (message as { request?: object; error?: object } | null) ?? {};
+  if (!error || typeof error !== "object") return;
+  if (request && typeof request === "object" && createdRequests.has(request) && !sentHeaders.has(request)) unsentErrors.add(error);
+  else maybeSentErrors.add(error);
+});
+
 /** Error codes that prove a request never reached the server: it was not sent, so retrying cannot duplicate it. */
-const PRE_CONNECT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_FAIL", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EHOSTDOWN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN"]);
+const PRE_CONNECT_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_FAIL",
+  "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EHOSTDOWN", "EADDRNOTAVAIL",
+  "UND_ERR_CONNECT_TIMEOUT", "ERR_SOCKET_CONNECTION_TIMEOUT", "ERR_TLS_HANDSHAKE_TIMEOUT",
+  "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "ERR_SSL_WRONG_VERSION_NUMBER", "ERR_SSL_NO_PROTOCOLS_AVAILABLE", "ERR_SSL_UNSUPPORTED_PROTOCOL",
+]);
+
+/** Node's TLS client emits this message only before a secure connection exists: no HTTP bytes were written. */
+const TLS_PRE_HANDSHAKE_RE = /disconnected before secure TLS connection was established/i;
+
+/** Syscalls that fail strictly before a connection exists. */
+const PRE_CONNECT_SYSCALLS = new Set(["connect", "getaddrinfo"]);
+
+function directPreConnectCause(e: any): string | undefined {
+  if (!e || typeof e !== "object") return undefined;
+  const code = typeof e.code === "string" && e.code ? e.code : undefined;
+  const syscall = typeof e.syscall === "string" ? e.syscall : undefined;
+  const tlsBeforeHandshake = typeof e.message === "string" && TLS_PRE_HANDSHAKE_RE.test(e.message);
+  // A read/write failure may have reached the server; only an explicit pre-handshake TLS message overrides that.
+  if (syscall && !PRE_CONNECT_SYSCALLS.has(syscall)) return tlsBeforeHandshake ? "TLS_HANDSHAKE_DISCONNECTED" : undefined;
+  if (tlsBeforeHandshake) return "TLS_HANDSHAKE_DISCONNECTED";
+  if (code && PRE_CONNECT_CODES.has(code)) return code;
+  if (syscall && PRE_CONNECT_SYSCALLS.has(syscall)) return code ? `${syscall}:${code}` : syscall;
+  return undefined;
+}
 
 /** The pre-connect error code behind a fetch failure, or undefined when the request may have reached the server. */
 export function preConnectCause(error: unknown): string | undefined {
-  for (let e: any = error, depth = 0; e && depth < 4; e = e.cause, depth++) {
-    const codes = [e.code, ...(Array.isArray(e.errors) ? e.errors.map((x: any) => x?.code) : [])];
-    const hit = codes.find((code) => typeof code === "string" && PRE_CONNECT_CODES.has(code));
-    if (hit) return hit;
+  if (provenMaybeSent(error)) return undefined; // fail closed, even if a nested code looks pre-connect
+  return classifyPreConnect(error, 0, new Set<object>());
+}
+
+/** Any error in the chain whose request had already written HTTP headers: the request may have reached Telegram. */
+function provenMaybeSent(error: unknown): boolean {
+  const seen = new Set<object>();
+  const walk = (e: any, depth: number): boolean => {
+    if (!e || typeof e !== "object" || depth >= 5 || seen.has(e)) return false;
+    seen.add(e);
+    if (maybeSentErrors.has(e)) return true;
+    if (Array.isArray(e.errors) && e.errors.some((x: any) => walk(x, depth + 1))) return true;
+    return walk(e.cause, depth + 1);
+  };
+  return walk(error, 0);
+}
+
+function classifyPreConnect(error: unknown, depth: number, seen: Set<object>): string | undefined {
+  const e: any = error;
+  if (!e || typeof e !== "object" || depth >= 5 || seen.has(e)) return undefined;
+  seen.add(e);
+  if (Array.isArray(e.errors) && e.errors.length > 0) {
+    // Happy Eyeballs reports every attempt: pre-connect only when ALL of them are (any other may have been sent).
+    const subCauses = e.errors.map((x: any) => classifyPreConnect(x, depth + 1, seen));
+    return subCauses.every((c: string | undefined): c is string => typeof c === "string") ? subCauses[0] : undefined;
+  }
+  const direct = directPreConnectCause(e);
+  if (direct) return direct;
+  if (unsentErrors.has(e)) return typeof e.code === "string" && e.code ? `PRE_SEND_${e.code}` : "PRE_SEND";
+  return classifyPreConnect(e.cause, depth + 1, seen);
+}
+
+/** Concise cause detail for a fetch failure, so the log does not stop at a bare "fetch failed". */
+function fetchCauseDetail(error: unknown): string | undefined {
+  for (let e: any = (error as any)?.cause, depth = 0; e && depth < 4; e = e.cause, depth++) {
+    const code = typeof e.code === "string" && e.code ? e.code : undefined;
+    const message = typeof e.message === "string" && e.message.trim() ? e.message.trim() : undefined;
+    let detail: string | undefined;
+    if (code && message && !message.includes(code)) detail = `${code}: ${message}`;
+    else if (message) detail = message;
+    else if (code) detail = code;
+    else if (Array.isArray(e.errors) && e.errors.length) {
+      const inner = e.errors.map((x: any) => x?.code || x?.message).filter(Boolean).slice(0, 3).join(", ");
+      if (inner) detail = inner;
+    }
+    if (detail) return detail.replace(/\/bot\d+:[\w-]+/g, "/bot[REDACTED]").slice(0, 200);
   }
   return undefined;
 }
@@ -152,11 +248,16 @@ export class TelegramApi {
         const value: unknown = await res.json();
         json = value && typeof value === "object" ? value : {};
       } catch (e) {
-        // A failure before the request left this machine (DNS, refused or unreachable connection, TLS setup) means
-        // Telegram never saw it: that is a plain failure, safe to retry, not an "unknown delivery" to hold for the
-        // operator. Only a failure after the request may have reached Telegram (reset, timeout, bad body) is unknown.
+        // A failure before the request left this machine (DNS, refused or unreachable connection, TLS handshake, or
+        // any undici failure before HTTP headers were written) means Telegram never saw it: that is a plain failure,
+        // safe to retry, not an "unknown delivery" to hold for the operator. Only a failure after the request may have
+        // reached Telegram (reset after headers, timeout, bad body) is unknown.
         const cause = preConnectCause(e);
-        if (!read || opts.signal?.aborted || attempt >= retries) throw new TelegramError(method, 0, `network or response error: ${(e as Error).message}${cause ? ` (${cause}: not sent)` : ""}`, undefined, cause ? "failed" : "unknown");
+        const retryable = read || cause !== undefined; // reads may be replayed; a write only when provably not sent
+        if (!retryable || opts.signal?.aborted || attempt >= retries) {
+          const detail = cause ? `${cause}: not sent` : fetchCauseDetail(e);
+          throw new TelegramError(method, 0, `network or response error: ${(e as Error).message}${detail ? ` (${detail})` : ""}`, undefined, cause ? "failed" : "unknown");
+        }
         await sleep(1_000 * 2 ** attempt, opts.signal);
         continue;
       }

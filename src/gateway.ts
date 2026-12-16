@@ -393,15 +393,21 @@ export class Gateway {
   }
 
   private async sendTelegramText(chatId: number, text: string, threadId?: number): Promise<string> {
+    let chunksSent = 0;
     try {
-      const sent = await this.telegram!.sendMarkdown(chatId, text, { threadId });
+      const sent = await this.telegram!.sendMarkdown(chatId, text, { threadId, onChunkSent: () => { chunksSent++; } });
       return `Delivered (${sent.length} message${sent.length === 1 ? "" : "s"}).`;
     } catch (e) {
-      this.telegram!.enqueue(chatId, chunkMarkdown(text), threadId, e);
-      if (e instanceof TelegramError && e.status === "unknown") return `Telegram outcome unknown (request ${e.requestId}); held for reconciliation, not retried.`;
+      const unknown = e instanceof TelegramError && e.status === "unknown";
+      this.log.error(unknown ? "outbound message outcome unknown; held for reconciliation" : "outbound message delivery failed", { chatId, error: (e as Error).message, chunksSent });
+      // Only what did not go out is queued: chunks Telegram already took are not sent twice.
+      this.telegram!.enqueue(chatId, chunkMarkdown(text).slice(chunksSent), threadId, e);
+      // Say what already went out, so a caller with a partial delivery never resends the whole text.
+      const sentNote = chunksSent > 0 ? `${chunksSent} part${chunksSent === 1 ? "" : "s"} already delivered; ` : "";
+      if (unknown) return `${sentNote}Telegram outcome unknown for the rest (request ${e.requestId}); held for reconciliation, not retried.`;
       const pending = this.telegram!.pendingCount();
-      return pending ? `Telegram refused it for now (${(e as Error).message}); queued for retry with backoff (${pending} pending).`
-        : `Telegram will never accept it (${(e as Error).message}); not queued.`;
+      return pending ? `${sentNote}Telegram refused the rest for now (${(e as Error).message}); queued for retry with backoff (${pending} pending).`
+        : `${sentNote}Telegram will never accept the rest (${(e as Error).message}); not queued.`;
     }
   }
 
