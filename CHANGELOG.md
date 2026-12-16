@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.8 (2026-12-16)
+
+- **Update `gauss-harness` to Gauss 0.11.7** — adds boxed pinned USAP Subagents TUI panel with `Ctrl+G` toggle, `openai-codex` provider alias, and paginated single-worker `usap_hub` retrieval; fixes USAP worker truthfulness (`maxTurnsReached` and truncated stop reasons), UTF-8 byte-bounded summaries, quote-aware telemetry redaction, cross-provider gateway isolation, MCP catalog hash/rollback tracking, ACP RPC close/steering clamping, ID-only `todo init`, Finish Guard false positives, lazy interactive session persistence, and TUI physical viewport hit-testing.
+
 ## 0.30.7 (2026-12-16)
 
 - **A Telegram send that never left the machine is retried, not held as an unknown delivery (`src/channels/telegram-api.ts`, `src/channels/telegram.ts`, `src/gateway.ts`).** Node's fetch reports only `fetch failed`; a TLS handshake drop or reset (which surfaces as `ECONNRESET`), or a connect-syscall timeout, was not recognized as provably unsent, so a reply was held for reconciliation instead of retried and was dropped after 24 h. The request lifecycle now tells whether HTTP headers were ever written: failures strictly before that point are plain failures, retried within the bounded budget and then by the outbox with backoff, while a failure after headers stays unknown and keeps its underlying cause in the error reason. A multi-chunk send also records the chunks Telegram accepted, so a retry queues only the remaining chunks instead of reposting delivered ones.
