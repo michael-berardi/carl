@@ -25,7 +25,7 @@ import { adoptTrustedPath, executableChain, installProfile, NO_EXEC, operatorPat
 import { resolveClaude, claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
 import { agyProviderConfig, closeAgySessions, PROVIDER as AGY_PROVIDER, resolveAgy } from "./providers/agy.ts";
 import { isProviderAccessFailure } from "./provider-failure.ts";
-import { cooldownMs, createRouter, isExhaustion, isTransientFailure, nameLocalCause, providerErrorText } from "./router.ts";
+import { benchModelCooldown, cooldownMs, createRouter, isExhaustion, isTransientFailure, nameLocalCause, providerErrorText } from "./router.ts";
 import { type Approver, guardedFileOps, guardedReadOps, shellGuard } from "./guard.ts";
 import { looksLikeCorrection, type Psyche } from "./psyche.ts";
 import { isWorkGroup, WORK_REQUEST_NOTED, type TurnSender } from "./work.ts";
@@ -1397,9 +1397,8 @@ export class Brain extends EventEmitter {
           return { retry: true };
         };
         if (!this.routerReady || convo.modelRef !== "carl/auto" || !isExhaustion({ stopReason: "error", errorMessage: named })) return again();
-        const ms = cooldownMs(named);
-        const until = Date.now() + ms;
-        if (ms > 0) this.routerState.set(activeRef, until);
+        const chain = [this.effectivePrimary(), ...this.fallbackRefs];
+        const { ms, until } = benchModelCooldown(this.routerState, activeRef, named, chain);
         // Only switch when this failed step produced no visible text (a partial answer belongs to the model that wrote it).
         if (attemptStreamedText) return null;
         // An input filter judges the message, not the model: another model may well answer it, and this one is not benched.
@@ -1726,8 +1725,7 @@ export class Brain extends EventEmitter {
       if (run.ok) return run.text;
       const failed = { stopReason: "error" as const, errorMessage: run.error };
       if (!this.routerReady || !chain.includes(ref) || !isExhaustion(failed)) throw new Error(run.error);
-      const until = Date.now() + cooldownMs(failed.errorMessage);
-      this.routerState.set(ref, until);
+      const { until } = benchModelCooldown(this.routerState, ref, failed.errorMessage, chain);
       const next = !run.wrote && attempt < this.fallbackRefs.length ? this.nextFallback(ref) : undefined;
       if (!next) throw new Error(run.error);
       const reason = failed.errorMessage.slice(0, 200);

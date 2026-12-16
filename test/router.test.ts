@@ -206,3 +206,61 @@ test("an organization that disallows OAuth is a provider-access failure, not a b
   assert.ok(isProviderAccessFailure("Claude upstream error (HTTP 403): OAuth authentication is currently not allowed for this organization."));
   assert.ok(!isProviderAccessFailure("Tool web_fetch is not allowed for this organization"));
 });
+
+test("router: ended subscription 403 benches all models on that provider and falls back to the next tier", () => {
+  const events: Array<{ from: string; to: string; reason: string }> = [];
+  const models: Record<string, any> = {
+    "opencode-go/subq-savant-1.4-free": { provider: "opencode-go", id: "subq-savant-1.4-free" },
+    "opencode-go/deepseek-v4.1-flash": { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    "claude-code/claude-sonnet-5-5": { provider: "claude-code", id: "claude-sonnet-5-5" },
+    "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto": { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017:exacto" },
+  };
+  const router = createRouter({
+    primary: "opencode-go/subq-savant-1.4-free",
+    fallbacks: [
+      "opencode-go/deepseek-v4.1-flash",
+      "claude-code/claude-sonnet-5-5",
+      "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto",
+    ],
+    resolve: (r) => models[r],
+    events: { onFallback: (from, to, reason) => events.push({ from, to, reason }) },
+  });
+  const subEnded = 'OpenAI Responses API HTTP 403: {"error":{"type":"permission_error","message":"The OpenCode Go subscription for this API key\'s workspace has ended."}}';
+  assert.equal(isExhaustion({ stopReason: "error", errorMessage: subEnded }), true);
+  assert.equal(cooldownMs(subEnded), 6 * 3_600_000);
+  const picked = router.route({
+    reason: "retry",
+    thinkingLevel: "medium",
+    failed: { model: models["opencode-go/subq-savant-1.4-free"], message: { role: "assistant", stopReason: "error", errorMessage: subEnded, content: [] } },
+  });
+  assert.equal(picked.model.provider, "claude-code");
+  assert.equal(picked.model.id, "claude-sonnet-5-5");
+  assert.ok((router.exhaustedUntil.get("opencode-go/subq-savant-1.4-free") ?? 0) > Date.now());
+  assert.ok((router.exhaustedUntil.get("opencode-go/deepseek-v4.1-flash") ?? 0) > Date.now());
+  assert.equal(router.current(), "claude-code/claude-sonnet-5-5");
+  // Generic 403 permission denial stays unbenched
+  assert.equal(isExhaustion({ stopReason: "error", errorMessage: "HTTP 403 Forbidden: invalid api key" }), false);
+});
+
+test("router: OpenRouter 404 unavailable-for-free benches only that free model and keeps paid siblings eligible", () => {
+  const models: Record<string, any> = {
+    "openrouter/meta/muse-ember-1.1:free": { provider: "openrouter", id: "meta/muse-ember-1.1:free" },
+    "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto": { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017:exacto" },
+  };
+  const router = createRouter({
+    primary: "openrouter/meta/muse-ember-1.1:free",
+    fallbacks: ["openrouter/deepseek/deepseek-v4.1-flash-1017:exacto"],
+    resolve: (r) => models[r],
+    events: { onFallback: () => {} },
+  });
+  const err404 = 'OpenRouter API HTTP 404: {"error":{"message":"This model is unavailable for free. The paid version is available now - use this slug instead: meta/muse-ember-1.1","code":404}}';
+  assert.equal(isExhaustion({ stopReason: "error", errorMessage: err404 }), true);
+  const picked = router.route({
+    reason: "retry",
+    thinkingLevel: "medium",
+    failed: { model: models["openrouter/meta/muse-ember-1.1:free"], message: { role: "assistant", stopReason: "error", errorMessage: err404, content: [] } },
+  });
+  assert.equal(picked.model.id, "deepseek/deepseek-v4.1-flash-1017:exacto");
+  assert.ok((router.exhaustedUntil.get("openrouter/meta/muse-ember-1.1:free") ?? 0) > Date.now());
+  assert.equal(router.exhaustedUntil.get("openrouter/deepseek/deepseek-v4.1-flash-1017:exacto"), undefined);
+});

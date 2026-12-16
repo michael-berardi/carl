@@ -18,11 +18,59 @@ const NO_ENDPOINTS = /no endpoints? (?:available|found)|no available (?:endpoint
 // An organization that has stopped allowing subscription (OAuth) sign-in, e.g. Claude's HTTP 403 "OAuth authentication is
 // currently not allowed for this organization." Scoped to the OAuth wording so other org-policy errors are not matched.
 export const OAUTH_DISALLOWED = /\boauth(?: authentication)? is (?:currently )?not allowed\b/i;
+// A workspace/account subscription or plan has ended, expired, been cancelled, or had billing suspended
+// (e.g. OpenCode Go HTTP 403 permission_error: "The OpenCode Go subscription for this API key's workspace has ended.").
+// Distinct from model-only deprecation because every model sharing that provider/workspace fails together.
+export const SUBSCRIPTION_ENDED = /\b(?:subscription|plan|workspace\s+subscription|entitlement)\b[^\n]{0,80}\b(?:has\s+ended|ended|has\s+expired|expired|was\s+cancell?ed|has\s+been\s+cancell?ed|cancell?ed|is\s+inactive|inactive|suspended)\b|\bbilling\s+(?:is\s+)?(?:suspended|inactive|disabled|ended)\b/i;
 // The signed-in account's plan cannot run this model, or the provider retired/removed it (410 ModelDeprecated,
-// "Model X isn't included in ..."). Like a quota refusal it is the provider saying no before any output, so the next
-// model in the chain answers instead of every run failing.
-const PLAN_REFUSED_TEXT = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\()\b410\b|\bModelDeprecated\b|model[^\n]{0,80}(?:has been|is)\s+deprecated|model[^\n]{0,80}(?:isn['’]t|is not)\s+included\s+in\b|provider is not configured\b|model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
-const PLAN_REFUSED = { test: (text: string) => PLAN_REFUSED_TEXT.test(text) || OAUTH_DISALLOWED.test(text) };
+// "Model X isn't included in ...", OpenRouter 404 "This model is unavailable for free"). Like a quota refusal it is
+// the provider saying no before any output, so the next model in the chain answers instead of every run failing.
+const PLAN_REFUSED_TEXT = /(?:^|(?:http(?:\/\d(?:\.\d)?)?|status|code)\s*[:=]?\s*|\()\b410\b|\bModelDeprecated\b|model[^\n]{0,80}(?:has been|is)\s+deprecated|model[^\n]{0,80}(?:isn['’]t|is not)\s+included\s+in\b|\b(?:this\s+)?model\s+is\s+unavailable\s+for\s+free\b|provider is not configured\b|model is not supported when using \w+ with a [\w ]+account|not (?:available|supported) (?:on|for) (?:your|this) (?:plan|account)|requires? a (?:paid|pro|plus|team) (?:plan|subscription)/i;
+const PLAN_REFUSED = { test: (text: string) => PLAN_REFUSED_TEXT.test(text) || OAUTH_DISALLOWED.test(text) || SUBSCRIPTION_ENDED.test(text) };
+
+/** True when a provider error applies to the entire provider/workspace entitlement, not only one model slug. */
+/** True when a free-tier model slug was retired / made paid-only (e.g. OpenRouter 404 "This model is unavailable for free"). */
+export function isModelUnavailableForFree(message: string | undefined): boolean {
+  return typeof message === "string" && /\b(?:this\s+)?model\s+is\s+unavailable\s+for\s+free\b/i.test(message);
+}
+
+export function isProviderEntitlementFailure(message: string | undefined): boolean {
+  if (typeof message !== "string") return false;
+  return SUBSCRIPTION_ENDED.test(message) || OAUTH_DISALLOWED.test(message);
+}
+
+/**
+ * Record a model cooldown in `exhaustedUntil`. When the failure is a workspace/provider-wide entitlement
+ * refusal (e.g. ended subscription), sibling models sharing the same provider prefix in `chain` are benched
+ * together so failover skips straight past every dead model on that provider.
+ */
+export function benchModelCooldown(
+  exhaustedUntil: Map<string, number>,
+  failedRef: string,
+  errorMessage: string,
+  chain: readonly string[],
+  now = Date.now(),
+): { ms: number; until: number; benched: string[] } {
+  const ms = cooldownMs(errorMessage, now);
+  const until = now + ms;
+  if (ms <= 0) return { ms, until, benched: [] };
+  const benched: string[] = [failedRef];
+  exhaustedUntil.set(failedRef, until);
+  if (isProviderEntitlementFailure(errorMessage)) {
+    const slash = failedRef.indexOf("/");
+    if (slash > 0) {
+      const prefix = failedRef.slice(0, slash + 1);
+      for (const ref of chain) {
+        if (ref !== failedRef && ref.startsWith(prefix)) {
+          const prev = exhaustedUntil.get(ref) ?? 0;
+          if (until > prev) exhaustedUntil.set(ref, until);
+          benched.push(ref);
+        }
+      }
+    }
+  }
+  return { ms, until, benched };
+}
 // A provider's input inspection refused the request before output: an HTTP 400 whose error code or type names content
 // inspection, moderation or safety filtering (data_inspection_failed, content_policy_violation, ...). Matched by that
 // shape only, never by provider name.
@@ -173,9 +221,17 @@ export function createRouter(opts: { primary: string | (() => string); fallbacks
   const fallbacksOf = () => (typeof opts.fallbacks === "function" ? opts.fallbacks() : opts.fallbacks);
   return {
     exhaustedUntil,
-    /** The model a new user turn would start on now: the first available link of the chain. */
+    /** The model a new user turn would start on now: the first available link of the chain,
+     *  or if every link is cooling down, the usable link whose cooldown expires soonest. */
     current(): string {
-      return [primaryOf(), ...fallbacksOf().filter((f) => f !== primaryOf())].find(available) ?? primaryOf();
+      const chain = [primaryOf(), ...fallbacksOf().filter((f) => f !== primaryOf())];
+      const ready = chain.find(available);
+      if (ready) return ready;
+      const usableChain = chain.filter(usable);
+      if (usableChain.length) {
+        return usableChain.reduce((best, r) => ((exhaustedUntil.get(r) ?? 0) < (exhaustedUntil.get(best) ?? 0) ? r : best), usableChain[0]);
+      }
+      return primaryOf();
     },
     route(request: any) {
       const chain = [primaryOf(), ...fallbacksOf().filter((f) => f !== primaryOf())];
@@ -185,11 +241,10 @@ export function createRouter(opts: { primary: string | (() => string); fallbacks
         // Move the work only when the failure produced nothing: a partial answer or a started tool call belongs to
         // the model that wrote it. A failed retry arrives here with the failed message stripped from `messages`.
         const silent = !hasAssistantOutput(request.failed.message);
-        const ms = cooldownMs(named);
-        exhaustedUntil.set(failed, Date.now() + ms);
+        const { until } = benchModelCooldown(exhaustedUntil, failed, named, chain);
         const next = silent ? chain.find((r) => r !== failed && available(r)) : undefined;
         if (next) {
-          opts.events.onFallback(failed, next, named.slice(0, 200), Date.now() + ms, opts.metered?.(next) ?? false);
+          opts.events.onFallback(failed, next, named.slice(0, 200), until, opts.metered?.(next) ?? false);
           return { model: opts.resolve(next), thinkingLevel: request.thinkingLevel };
         }
         // The failure came after output: finish this turn on the model that started it (its caches and tool calls
@@ -201,7 +256,11 @@ export function createRouter(opts: { primary: string | (() => string); fallbacks
       if (request.reason !== "user" && sticky && available(ref(sticky.model))) {
         return { model: sticky.model, thinkingLevel: request.thinkingLevel };
       }
-      const pick = chain.find(available) ?? primaryOf();
+      const usableChain = chain.filter(usable);
+      const pick = chain.find(available)
+        ?? (usableChain.length
+          ? usableChain.reduce((best, r) => ((exhaustedUntil.get(r) ?? 0) < (exhaustedUntil.get(best) ?? 0) ? r : best), usableChain[0])
+          : primaryOf());
       return { model: opts.resolve(pick), thinkingLevel: request.thinkingLevel };
     },
   };
