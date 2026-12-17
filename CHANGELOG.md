@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.12 (2026-12-17)
+
+- **Update `gauss-harness` to Gauss 0.11.9** — adds `action: "help"` to `usap_subagents` and `usap_hub`, adds common hub action aliases (`stop`/`abort`/`kill`, `ls`/`runs`, `get`/`inspect`/`check`/`poll`, `await`/`join`) and empty-run status messaging, fixes misleading `provider/model` schema hints, strips redundant same-provider model prefixes (preserving gateway opacity and explicit cross-provider routing) with preserved routing hints on cross-provider slash-model failures, fixes TUI labels for invalid `usap_subagents` actions, and surfaces `/login` (`gauss login`) in OpenAI Responses missing-auth errors.
+
 ## 0.30.11 (2026-12-16)
 
 - **Update `gauss-harness` to Gauss 0.11.8** — deduplicates redundant matching leading phase numbers in the TODO panel and text output, scopes `usap_subagents` burst recovery by normalized dispatch goal (and hub action/runId), displays `invalid tasksJson` without duplicating the tool prefix in TUI errors, unwraps leading `cd`/setup prefixes in USAP active tool hints, surfaces live `currentTool` in `usap_hub` status/wait headers, adds redacted error snippets for invalid `tasksJson`, documents `SUPPORTED_PROVIDERS` in the `usap_subagents` schema, and warns bounded workers ahead of `maxTurns`.
