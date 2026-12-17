@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.11 (2026-12-16)
+
+- **Update `gauss-harness` to Gauss 0.11.8** — deduplicates redundant matching leading phase numbers in the TODO panel and text output, scopes `usap_subagents` burst recovery by normalized dispatch goal (and hub action/runId), displays `invalid tasksJson` without duplicating the tool prefix in TUI errors, unwraps leading `cd`/setup prefixes in USAP active tool hints, surfaces live `currentTool` in `usap_hub` status/wait headers, adds redacted error snippets for invalid `tasksJson`, documents `SUPPORTED_PROVIDERS` in the `usap_subagents` schema, and warns bounded workers ahead of `maxTurns`.
+
 ## 0.30.8 (2026-12-16)
 
 - **Update `gauss-harness` to Gauss 0.11.7** — adds boxed pinned USAP Subagents TUI panel with `Ctrl+G` toggle, `openai-codex` provider alias, and paginated single-worker `usap_hub` retrieval; fixes USAP worker truthfulness (`maxTurnsReached` and truncated stop reasons), UTF-8 byte-bounded summaries, quote-aware telemetry redaction, cross-provider gateway isolation, MCP catalog hash/rollback tracking, ACP RPC close/steering clamping, ID-only `todo init`, Finish Guard false positives, lazy interactive session persistence, and TUI physical viewport hit-testing.
