@@ -64,13 +64,13 @@ test("failed schedule retries are bounded by ERROR_RETRIES", async () => {
   });
   const job = s.add({ name: "daily-broken", when: "@daily", prompt: "fail", deliver: "home" });
   for (let i = 1; i <= Scheduler.ERROR_RETRIES; i++) {
-    await s.runNow(job.id);
+    await s.runNow(job.id, { manual: false });
     assert.equal(s.get(job.id).errorRetries, i);
     assert.ok(typeof s.get(job.id).errorRetryAt === "number");
   }
   // One more failure exhausts the retry budget and falls back to the normal daily cadence.
   const before = Date.now();
-  await s.runNow(job.id);
+  await s.runNow(job.id, { manual: false });
   const state = s.get(job.id);
   assert.equal(state.errorRetries, Scheduler.ERROR_RETRIES);
   assert.equal(state.errorRetryAt, undefined);

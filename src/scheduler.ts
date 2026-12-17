@@ -100,6 +100,8 @@ export interface Job {
   lockRetryAt?: number;
   /** Consecutive failed runs; incremented on error and cleared on ok. */
   failureStreak?: number;
+  /** True only while the currently running pass was dispatched as an automatic recovery retry. */
+  activeRetry?: boolean;
   lastError?: string;
   /** Delivery error when the job ran but its output could not be delivered; cleared on next ok run. */
   lastDeliveryError?: string;
@@ -173,7 +175,7 @@ export class Scheduler {
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lockRetries", "lockRetryAt", "failureStreak", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lockRetries", "lockRetryAt", "failureStreak", "activeRetry", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
   static readonly NET_RETRY_MS = 2 * 60_000;
@@ -186,6 +188,8 @@ export class Scheduler {
   static readonly LOCK_RETRIES = 6;
   /** Re-check cadence while a failed schedule waits for UltraBot/gateway health to recover. */
   static readonly HEALTH_WAIT_MS = 60_000;
+  /** How long an automatic retry stays flagged as "retrying" once running cleanly; past this window it is a healthy running pass. */
+  static readonly ACTIVE_RETRY_WINDOW_MS = 10 * 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
   private persisted = new Set<string>();
   /** Ids this instance removed (never adopted back from a stale read). */
@@ -248,6 +252,7 @@ export class Scheduler {
     if (this.passive) return; // the CLI reads; it must not mark the gateway's running jobs interrupted or rewrite their timing
     for (const job of this.jobs) {
       const wasRunning = job.lastStatus === "running";
+      if (wasRunning || job.lastStatus !== "running") job.activeRetry = undefined;
       // A scheduled post keeps its own retry rules (a click that started is never repeated); it waits for its retry slot.
       const interrupted = wasRunning && !!job.post;
       if (interrupted) {
@@ -593,7 +598,7 @@ export class Scheduler {
     for (const j of this.jobs) {
       if (j.builtin !== builtin || !j.enabled) continue;
       // A paused job's last failure is no longer actionable; UltraTerm would keep showing it as a failed schedule.
-      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; delete j.lockRetries; delete j.lockRetryAt; changed = true;
+      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; delete j.lockRetries; delete j.lockRetryAt; delete j.activeRetry; changed = true;
     }
     if (changed) this.save();
   }
@@ -639,6 +644,7 @@ export class Scheduler {
     job.errorRetryAt = undefined;
     job.lockRetries = undefined;
     job.lockRetryAt = undefined;
+    job.activeRetry = undefined;
     if (enabled) job.nextRunAt = this.next(job, Date.now());
     this.save();
   }
@@ -665,9 +671,12 @@ export class Scheduler {
     return job;
   }
 
-  /** Run a job now. `force` (the operator's portal, never the agent) lets a post job run before its slot. */
-  async runNow(id: string, opts: { force?: boolean } = {}): Promise<void> {
-    await this.execute(this.find(id), opts.force);
+  /**
+   * Run a job now. `force` (the operator's portal, never the agent) lets a post job run before its slot.
+   * Manual runs (`manual`, default true) start clean by clearing stale failureStreak / errorRetries / lockRetries.
+   */
+  async runNow(id: string, opts: { force?: boolean; manual?: boolean } = {}): Promise<void> {
+    await this.execute(this.find(id), { force: opts.force, manual: opts.manual ?? true });
   }
 
   /** Called when the gateway/UltraBot transitions to healthy: wakes any failed schedule waiting on health. */
@@ -726,7 +735,9 @@ export class Scheduler {
     if (moved) { try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); } }
   }
 
-  private async execute(job: Job, force = false): Promise<void> {
+  private async execute(job: Job, opts: { force?: boolean; manual?: boolean } = {}): Promise<void> {
+    const force = !!opts.force;
+    const manual = !!opts.manual;
     if (this.running.has(job.id)) return;
     if (this.draining && !force) { this.log.info("schedule held: a restart for an update is pending", { id: job.id, name: job.name }); return; }
     if (job.post) {
@@ -764,8 +775,9 @@ export class Scheduler {
     const prevError = job.lastError;
     const prevDeliveryError = job.lastDeliveryError;
     const prevFailureStreak = job.failureStreak;
-    const wasErrorRetry = typeof job.errorRetryAt === "number";
-    const wasLockRetry = typeof job.lockRetryAt === "number";
+    const wasErrorRetry = !manual && typeof job.errorRetryAt === "number";
+    const wasLockRetry = !manual && typeof job.lockRetryAt === "number";
+    const wasFailureRecovery = prevStatus === "error" || (prevFailureStreak ?? 0) > 0;
     try {
       const isResume = this.pendingResume.delete(job.id);
       if (!job.post && !isResume) {
@@ -776,6 +788,15 @@ export class Scheduler {
       job.netRetryAt = undefined; // this run is the retry (or a normal run): no longer waiting
       job.errorRetryAt = undefined;
       job.lockRetryAt = undefined;
+      if (manual && !job.post) {
+        // An operator-triggered recovery run starts clean instead of inheriting stale failure/retry counters.
+        job.failureStreak = undefined;
+        job.errorRetries = undefined;
+        job.lockRetries = undefined;
+        job.activeRetry = undefined;
+      } else {
+        job.activeRetry = (wasErrorRetry || (wasLockRetry && wasFailureRecovery)) ? true : undefined;
+      }
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
       if (!job.post) { job.lastError = undefined; job.lastDeliveryError = undefined; }
@@ -975,6 +996,7 @@ export class Scheduler {
         });
       }
     } finally {
+      job.activeRetry = undefined;
       this.running.delete(job.id);
       for (const pid of this.childGrace.keys()) if (!this.children.has(pid)) this.childGrace.delete(pid);
       try {
@@ -1387,4 +1409,26 @@ export function isActiveOwnerSkip(output: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes("\n")) return false;
   return ACTIVE_OWNER_SKIP_RE.test(trimmed);
+}
+
+/**
+ * Whether a schedule is genuinely in an automatic retry state: either waiting in error/lock backoff
+ * or freshly running an automatic retry pass (never a manual run, normal scheduled run, or healthy
+ * long-running pass past ACTIVE_RETRY_WINDOW_MS).
+ */
+export function isJobRetrying(job: Job, now = Date.now()): boolean {
+  if (!job.enabled || job.lastDeliveryError) return false;
+  if (job.lastStatus === "running") {
+    if (!job.activeRetry) return false;
+    if (typeof job.lastRunAt === "number" && now - job.lastRunAt >= Scheduler.ACTIVE_RETRY_WINDOW_MS) return false;
+    return (job.failureStreak ?? 0) > 0;
+  }
+  if (job.lastStatus === "error") {
+    const retryAt = typeof job.errorRetryAt === "number"
+      ? job.errorRetryAt
+      : (typeof job.lockRetryAt === "number" ? job.lockRetryAt : undefined);
+    if (retryAt === undefined) return false;
+    return now - retryAt <= Scheduler.ACTIVE_RETRY_WINDOW_MS;
+  }
+  return false;
 }

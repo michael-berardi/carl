@@ -88,8 +88,8 @@ test("failed command schedule logs exit code, POSIX signal, stderr, stdout, and 
   assert.equal(runs[0].signal, "SIGTERM");
   assert.equal(runs[0].errorLog, errLogPath);
 
-  // Second consecutive failure increments failureStreak.
-  await s.runNow(job.id);
+  // Second consecutive scheduled failure increments failureStreak.
+  await s.runNow(job.id, { manual: false });
   assert.equal(s.get(job.id).failureStreak, 2);
   await s.stop("test");
 });

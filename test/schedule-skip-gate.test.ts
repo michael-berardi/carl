@@ -171,7 +171,7 @@ test("active-owner lock skip rejects ordinary output, preserves delivery errors,
   writeFileSync(jobsFile, JSON.stringify(raw, null, 2));
 
   const s2 = new Scheduler(dir, log, runners);
-  await s2.runNow(retry.id);
+  await s2.runNow(retry.id, { manual: false });
   const retryAfter = s2.list().find((j) => j.id === retry.id)!;
   assert.equal(retryAfter.lastDeliveryError, "telegram 502", "prior delivery error must survive lock skip");
   assert.equal(retryAfter.failureStreak, 2, "prior failure streak must survive lock skip");
@@ -181,7 +181,7 @@ test("active-owner lock skip rejects ordinary output, preserves delivery errors,
   s2.onHealthy();
   assert.equal(s2.list().find((j) => j.id === retry.id)!.nextRunAt, beforeHealthy, "onHealthy() must not bypass lock backoff");
   // Second consecutive lock skip must keep lockRetryAt (not lose recovery backoff)
-  await s2.runNow(retry.id);
+  await s2.runNow(retry.id, { manual: false });
   const retrySecond = s2.list().find((j) => j.id === retry.id)!;
   assert.equal(retrySecond.lockRetries, 2, "second consecutive lock skip increments lockRetries");
   assert.equal(typeof retrySecond.lockRetryAt, "number", "second consecutive lock skip preserves lockRetryAt");

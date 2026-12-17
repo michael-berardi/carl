@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TranscriptEvent } from "../brain.ts";
 import type { Gateway, GatewayPlugin } from "../gateway.ts";
+import { isJobRetrying, type Job } from "../scheduler.ts";
 import { json } from "../server.ts";
 import { COMMIT, VERSION } from "../version.ts";
 
@@ -324,13 +325,7 @@ export class UltraTermCompat implements GatewayPlugin {
     api.route("POST", /^\/api\/sessions\/[^/]+\/model-selection$/, async (req, res, url, body) => this.selectModel(req.headers, res, segment(url, 3), body));
 
     // Schedules.
-    const jobView = (j: ReturnType<typeof gw.scheduler.list>[number]) => ({
-      id: j.id, name: j.name, prompt: j.prompt ?? null, script: j.command ?? j.builtin ?? null, schedule_display: j.when, schedule: { display: j.when },
-      state: j.enabled ? (j.lastStatus === "running" ? "running" : "scheduled") : "paused", enabled: j.enabled,
-      next_run_at: j.nextRunAt ? new Date(j.nextRunAt).toISOString() : null, last_run_at: j.lastRunAt ? new Date(j.lastRunAt).toISOString() : null,
-      last_status: j.lastStatus ?? null, last_error: j.lastStatus === "error" ? (j.lastError?.trim() || "Scheduled job failed (no error message reported; check schedule-errors.log)") : null, last_delivery_error: j.lastDeliveryError ?? null, failure_streak: j.lastStatus === "error" ? Math.max(1, j.failureStreak ?? 1) : j.lastStatus === "running" ? Math.max(0, j.failureStreak ?? 0) : 0,
-      deliver: j.deliver, no_agent: !j.prompt, paused_reason: j.enabled ? null : "paused", repeat: { completed: null },
-    });
+    const jobView = (j: ReturnType<typeof gw.scheduler.list>[number]) => formatCompatJob(j);
     api.route("GET", /^\/api\/jobs$/, (_q, res, url) => {
       const all = url.searchParams.get("include_disabled") === "true";
       json(res, 200, { jobs: gw.scheduler.list().filter((j) => all || j.enabled).map(jobView) });
@@ -654,4 +649,26 @@ function segment(url: URL, i: number): string {
   } catch {
     throw Object.assign(new Error("bad URL encoding in the path"), { status: 400 });
   }
+}
+
+/** Project a Carl Job onto UltraTerm's Hermes-compatible /api/jobs payload. */
+export function formatCompatJob(j: Job, now = Date.now()) {
+  const retrying = isJobRetrying(j, now);
+  const retryAt = j.lastStatus === "error" && retrying
+    ? (typeof j.errorRetryAt === "number" ? j.errorRetryAt : typeof j.lockRetryAt === "number" ? j.lockRetryAt : null)
+    : null;
+  return {
+    id: j.id, name: j.name, prompt: j.prompt ?? null, script: j.command ?? j.builtin ?? null, schedule_display: j.when, schedule: { display: j.when },
+    state: j.enabled ? (j.lastStatus === "running" ? "running" : "scheduled") : "paused", enabled: j.enabled,
+    next_run_at: j.nextRunAt ? new Date(j.nextRunAt).toISOString() : null, last_run_at: j.lastRunAt ? new Date(j.lastRunAt).toISOString() : null,
+    last_status: j.lastStatus ?? null,
+    last_error: j.lastStatus === "error" ? (j.lastError?.trim() || "Scheduled job failed (no error message reported; check schedule-errors.log)") : null,
+    last_delivery_error: j.lastDeliveryError ?? null,
+    failure_streak: j.lastStatus === "error"
+      ? Math.max(1, j.failureStreak ?? 1)
+      : (j.lastStatus === "running" && retrying ? Math.max(1, j.failureStreak ?? 1) : 0),
+    retrying,
+    retry_at: retryAt ? new Date(retryAt).toISOString() : null,
+    deliver: j.deliver, no_agent: !j.prompt, paused_reason: j.enabled ? null : "paused", repeat: { completed: null },
+  };
 }
