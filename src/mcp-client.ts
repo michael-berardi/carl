@@ -326,6 +326,44 @@ export class McpHub {
     return [...this.discovered];
   }
 
+  /** Deferred direct MCP tools (when >12 direct tools are deferred behind tool_search + mcp_call). */
+  private deferredDirectTools(): DiscoveredTool[] {
+    const direct = this.discovered.filter((t) => t.exposure !== "codemode");
+    return direct.length > 12 ? direct : [];
+  }
+
+  /** Resolve a recognized deferred MCP tool by wireName, "server/name", or unambiguous bare remoteName. */
+  resolveDeferredTool(rawName: string): DiscoveredTool | undefined {
+    const name = String(rawName ?? "").trim();
+    if (!name) return undefined;
+    const direct = this.deferredDirectTools();
+    if (!direct.length) return undefined;
+    for (const t of direct) {
+      if (t.wireName === name || `${t.server}/${t.remoteName}` === name) return t;
+    }
+    const bare = direct.filter((t) => t.remoteName === name);
+    return bare.length === 1 ? bare[0] : undefined;
+  }
+
+  /** Invoke a deferred MCP tool through the optional nested guard check. */
+  async callDeferredTool(
+    rawName: string,
+    args: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+    checkNestedCall?: (toolName: string, input: Record<string, unknown>) => Promise<{ block?: boolean; reason?: string; input?: Record<string, unknown> } | undefined>,
+  ) {
+    const meta = this.resolveDeferredTool(rawName);
+    if (!meta) throw new Error(`unknown MCP tool "${String(rawName ?? "").trim()}"; use tool_search first`);
+    let input = (args && typeof args === "object" && !Array.isArray(args)) ? { ...args } : {};
+    if (checkNestedCall) {
+      const verdict = await checkNestedCall(meta.wireName, input);
+      if (verdict?.block) throw new Error(verdict.reason || `Blocked: ${meta.wireName}`);
+      if (verdict?.input) input = verdict.input;
+    }
+    const conn = this.connections.get(meta.server)!;
+    return await conn.callTool(meta.remoteName, input, signal);
+  }
+
   /** Build ToolDefinitions: small direct tool sets (<=12) expose directly; large direct sets defer behind `tool_search` + `mcp_call` to protect prompt budget; codemode servers expose behind `codemode`. */
   buildToolDefinitions(
     checkNestedCall?: (toolName: string, input: Record<string, unknown>) => Promise<{ block?: boolean; reason?: string; input?: Record<string, unknown> } | undefined>,
@@ -354,10 +392,8 @@ export class McpHub {
         }));
       }
     } else {
-      const byWire = new Map(directTools.map((t) => [t.wireName, t]));
-      const bySlash = new Map(directTools.map((t) => [`${t.server}/${t.remoteName}`, t]));
       const servers = [...new Set(directTools.map((t) => t.server))].join(", ");
-      const connections = this.connections;
+      const hub = this;
 
       out.push(defineTool({
         name: "tool_search",
@@ -392,10 +428,11 @@ export class McpHub {
             .sort((a, b) => b.score - a.score)
             .slice(0, limit);
           if (!scored.length) return { content: [{ type: "text", text: `No MCP tools matched "${q}". Servers: ${servers}.` }] };
-          const text = scored.map(({ t }) =>
-            `- ${t.wireName} (${t.server}/${t.remoteName}${t.annotations?.readOnlyHint ? ", read-only" : ""}): ${t.description}\n  params: ${JSON.stringify(t.inputSchema)}`,
+          const header = `Invoke deferred MCP tools via mcp_call({ "tool": "<server>/<name>", "arguments": { ... } }). Do not call the tool name directly.`;
+          const body = scored.map(({ t }) =>
+            `- ${t.server}/${t.remoteName} (wire: ${t.wireName}${t.annotations?.readOnlyHint ? ", read-only" : ""}): ${t.description}\n  params: ${JSON.stringify(t.inputSchema)}`,
           ).join("\n");
-          return { content: [{ type: "text", text }] };
+          return { content: [{ type: "text", text: `${header}\n${body}` }] };
         },
       }));
 
@@ -414,18 +451,10 @@ export class McpHub {
         },
         async execute(_id, params, signal) {
           const rawName = String(params?.tool ?? "").trim();
-          const meta = byWire.get(rawName) ?? bySlash.get(rawName);
-          if (!meta) throw new Error(`unknown MCP tool "${rawName}"; use tool_search first`);
-          let input = (params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments))
-            ? { ...params.arguments }
+          const args = (params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments))
+            ? params.arguments as Record<string, unknown>
             : {};
-          if (checkNestedCall) {
-            const verdict = await checkNestedCall(meta.wireName, input);
-            if (verdict?.block) throw new Error(verdict.reason || `Blocked: ${meta.wireName}`);
-            if (verdict?.input) input = verdict.input;
-          }
-          const conn = connections.get(meta.server)!;
-          return await conn.callTool(meta.remoteName, input, signal);
+          return await hub.callDeferredTool(rawName, args, signal, checkNestedCall);
         },
       }));
     }

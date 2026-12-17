@@ -996,15 +996,24 @@ export class Brain extends EventEmitter {
         let input: Record<string, unknown> = { ...(tc.input || {}) };
         // Before the guard, so it judges (and the operator approves) exactly what the tool will receive. MCP servers check their own.
         const tool = toolsByName.get(tc.name);
+        const deferred = !tool ? mcpHub?.resolveDeferredTool(tc.name) : undefined;
         if (tool && !tc.name.startsWith("mcp__")) {
           const checked = checkToolArgs(tool.parameters, input);
           if (checked.error) return { block: true, reason: `Not run: invalid arguments for ${tc.name}: ${checked.error}.` };
           input = checked.args;
         }
-        const event = { toolName: tc.name, input };
+        const event = { toolName: deferred ? deferred.wireName : tc.name, input };
         const verdict = await extHost.emitFirst("tool_call", event);
         if (verdict?.block) return { block: true, reason: verdict.reason };
         return { input: event.input };
+      },
+      executeTool: async (tc: any, ctx: any) => {
+        const deferred = mcpHub?.resolveDeferredTool(tc.name);
+        if (!deferred || !mcpHub) {
+          return { output: `Unknown tool "${tc.name}".`, isError: true };
+        }
+        // beforeToolCall already enforced the guard against deferred.wireName.
+        return await mcpHub.callDeferredTool(deferred.wireName, tc.input, ctx?.signal);
       },
       afterToolResult: async (tc: any, res: any) => {
         const text = String(res?.output ?? "");

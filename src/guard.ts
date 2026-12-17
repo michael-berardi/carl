@@ -404,14 +404,16 @@ export function mcpVerdict(toolName: string, rules: GuardRules, input?: Record<s
   const matched = trustedMcpTool(toolName, rules.trustedMcp);
   if (!matched) return { level: "ok" }; // an untrusted server runs inside the sandbox, like the shell
   const { server, tool, full } = matched;
-  if (rules.isReadOnly?.(full)) return { level: "ok" };
-  for (const re of DEFAULT_TRUSTED_READONLY_RE) if (re.test(full)) return { level: "ok" };
-  for (const [src] of rules.allowTools ?? []) if (new RegExp(src).test(full)) return { level: "ok" };
+  // Operator-only restrictions take precedence over broad allowTools or server readOnlyHint annotations:
+  // an explicitly restricted tool never slips into unattended execution via an overlapping allow rule.
   for (const [src] of rules.operatorTools ?? []) {
     if (!new RegExp(src).test(full)) continue;
     if (operatorWordsMatch(input?.evidence, rules.operatorText?.())) return { level: "ok" };
     return { level: "dangerous", reason: `${server} ${tool} runs on your own words only, quoted from your message in this chat` };
   }
+  if (rules.isReadOnly?.(full)) return { level: "ok" };
+  for (const re of DEFAULT_TRUSTED_READONLY_RE) if (re.test(full)) return { level: "ok" };
+  for (const [src] of rules.allowTools ?? []) if (new RegExp(src).test(full)) return { level: "ok" };
   // Unknown names (including shortened, hashed ones) ask: the list says what is safe, not what is dangerous.
   return { level: "dangerous", reason: `${server} ${tool} acts outside the sandbox with your permissions` };
 }

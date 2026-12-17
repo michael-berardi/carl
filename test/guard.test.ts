@@ -191,3 +191,25 @@ test("loadConfig validates ultraterm.followUpFlag and defaults it off", async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("operatorTools takes precedence over overlapping allowTools and readOnlyHint", async () => {
+  const { mcpVerdict } = await import("../src/guard.ts");
+  const rules = {
+    trustedMcp: ["ultraterm"],
+    allowTools: [["^ultraterm/coordinator_.*$", "broad allow"]] as [string, string][],
+    operatorTools: [["^ultraterm/coordinator_handoff_sweep$", "operator-only sweep"]] as [string, string][],
+    isReadOnly: (full: string) => full === "ultraterm/coordinator_handoff_sweep",
+    operatorText: () => undefined,
+  };
+  assert.equal(
+    mcpVerdict("mcp__ultraterm__coordinator_handoff_sweep", rules, {}).level,
+    "dangerous",
+    "operatorTools must block unattended execution even when allowTools or isReadOnly matches"
+  );
+  assert.equal(
+    mcpVerdict("mcp__ultraterm__coordinator_job_add", rules, {}).level,
+    "ok",
+    "non-operatorTools matching allowTools remain allowed"
+  );
+});

@@ -94,6 +94,10 @@ export interface Job {
   errorRetries?: number;
   /** When an automatic health-gated retry after an error is due (epoch ms). */
   errorRetryAt?: number;
+  /** Consecutive runs skipped because another pass owned the lock; bounded for one-off / recovery retries, reset on run. */
+  lockRetries?: number;
+  /** When a bounded lock-skip retry is due (epoch ms); onHealthy() never bypasses this backoff. */
+  lockRetryAt?: number;
   /** Consecutive failed runs; incremented on error and cleared on ok. */
   failureStreak?: number;
   lastError?: string;
@@ -169,7 +173,7 @@ export class Scheduler {
   static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "failureStreak", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lockRetries", "lockRetryAt", "failureStreak", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
   static readonly POST_RETRY_MS = 60_000;
   /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
   static readonly NET_RETRY_MS = 2 * 60_000;
@@ -177,6 +181,9 @@ export class Scheduler {
   /** A failed schedule automatically retries once UltraBot/gateway is healthy, bounded to ERROR_RETRIES attempts. */
   static readonly ERROR_RETRY_MS = 5 * 60_000;
   static readonly ERROR_RETRIES = 2;
+  /** A one-off or error-retry run skipped because another pass held its lock retries boundedly instead of being lost. */
+  static readonly LOCK_RETRY_MS = 10 * 60_000;
+  static readonly LOCK_RETRIES = 6;
   /** Re-check cadence while a failed schedule waits for UltraBot/gateway health to recover. */
   static readonly HEALTH_WAIT_MS = 60_000;
   /** Job ids that were in schedules.json when this instance last read or wrote it. A file without one of them means another process removed it; a file with an id not here means another process added it. */
@@ -287,9 +294,11 @@ export class Scheduler {
         }
       }
       // On startup, a recently failed schedule keeps/queues a health-gated recovery retry so it runs automatically once healthy.
-      const errorRetryWait = !wasRunning && !rerun && !netRetryWait && !job.post && !job.builtin && !job.noRetry
+      const lockRetryWait = !wasRunning && !rerun && !netRetryWait && job.enabled && typeof job.lockRetryAt === "number";
+      const errorRetryWait = !wasRunning && !rerun && !netRetryWait && !lockRetryWait && !job.post && !job.builtin && !job.noRetry
         && job.enabled && job.lastStatus === "error"
         && (job.errorRetries ?? 0) < Scheduler.ERROR_RETRIES
+        && (job.lockRetries ?? 0) < Scheduler.LOCK_RETRIES
         && (typeof job.errorRetryAt === "number" || (typeof job.lastRunAt === "number" && Date.now() - job.lastRunAt < Scheduler.RESUME_WINDOW_MS));
       if (errorRetryWait && typeof job.errorRetryAt !== "number") {
         job.errorRetryAt = Date.now() + 30_000;
@@ -298,6 +307,7 @@ export class Scheduler {
         if (rerun) job.nextRunAt = Date.now();
         // An interrupted run waits for its next slot instead of firing again the moment Carl starts.
         else if (netRetryWait) job.nextRunAt = job.netRetryAt;
+        else if (lockRetryWait) job.nextRunAt = job.lockRetryAt;
         else if (errorRetryWait && typeof job.errorRetryAt === "number") {
           const normal = job.nextRunAt ?? this.next(job, Date.now());
           job.nextRunAt = normal !== undefined ? Math.min(normal, job.errorRetryAt) : job.errorRetryAt;
@@ -583,7 +593,7 @@ export class Scheduler {
     for (const j of this.jobs) {
       if (j.builtin !== builtin || !j.enabled) continue;
       // A paused job's last failure is no longer actionable; UltraTerm would keep showing it as a failed schedule.
-      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; changed = true;
+      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; delete j.lockRetries; delete j.lockRetryAt; changed = true;
     }
     if (changed) this.save();
   }
@@ -627,6 +637,8 @@ export class Scheduler {
     job.netRetryAt = undefined;
     job.errorRetries = undefined;
     job.errorRetryAt = undefined;
+    job.lockRetries = undefined;
+    job.lockRetryAt = undefined;
     if (enabled) job.nextRunAt = this.next(job, Date.now());
     this.save();
   }
@@ -739,14 +751,21 @@ export class Scheduler {
     };
     let output = "";
     let skipped = false;
+    let skippedActiveOwner = false;
     let netRetryAt: number | undefined;
     let errorRetryAt: number | undefined;
+    let lockRetryAt: number | undefined;
     let progressCode: number | undefined;
     let failureExitCode: number | undefined;
     let failureSignal: string | undefined;
     let failureTimedOut = false;
     let failureErrorLog: string | undefined;
+    const prevStatus = job.lastStatus;
+    const prevError = job.lastError;
+    const prevDeliveryError = job.lastDeliveryError;
+    const prevFailureStreak = job.failureStreak;
     const wasErrorRetry = typeof job.errorRetryAt === "number";
+    const wasLockRetry = typeof job.lockRetryAt === "number";
     try {
       const isResume = this.pendingResume.delete(job.id);
       if (!job.post && !isResume) {
@@ -756,6 +775,7 @@ export class Scheduler {
       }
       job.netRetryAt = undefined; // this run is the retry (or a normal run): no longer waiting
       job.errorRetryAt = undefined;
+      job.lockRetryAt = undefined;
       job.lastStatus = "running";
       // A new run supersedes the last one's note: a stale "interrupted by restart" must not read as a failure while it runs.
       if (!job.post) { job.lastError = undefined; job.lastDeliveryError = undefined; }
@@ -823,6 +843,29 @@ export class Scheduler {
         this.markInterrupted(job);
         output = "";
         this.log.info("schedule paused for restart; it resumes at the next start", { id: job.id, name: job.name });
+      } else if (job.command && isActiveOwnerSkip(output)) {
+        // Mutual exclusion skipped this run because another pass still owns the lock: record separately,
+        // suppress chat delivery, never erase prior failure or delivery errors, and keep one-off / recovery
+        // retries alive with a bounded lock retry instead of silently dropping them.
+        skippedActiveOwner = true;
+        output = "";
+        if (prevStatus === "error" || (prevFailureStreak ?? 0) > 0 || prevError || prevDeliveryError) {
+          job.lastStatus = prevStatus === "error" ? "error" : "ok";
+          job.lastError = prevError;
+          job.lastDeliveryError = prevDeliveryError;
+          job.failureStreak = prevFailureStreak;
+        } else {
+          job.lastStatus = "ok";
+        }
+        if ((wasErrorRetry || wasLockRetry || /^once\s/i.test(job.when)) && (job.lockRetries ?? 0) < Scheduler.LOCK_RETRIES) {
+          job.lockRetries = (job.lockRetries ?? 0) + 1;
+          lockRetryAt = Date.now() + Scheduler.LOCK_RETRY_MS;
+        }
+        job.netRetries = undefined;
+        job.resumed = undefined;
+        job.resumeCount = undefined;
+        job.plannedResumes = undefined;
+        this.log.info("schedule skipped: another run owns the lock", { id: job.id, name: job.name, ...(lockRetryAt ? { lockRetry: `${job.lockRetries}/${Scheduler.LOCK_RETRIES}` } : {}) });
       } else {
         job.lastStatus = "ok";
         job.lastError = undefined;
@@ -831,6 +874,8 @@ export class Scheduler {
         job.netRetries = undefined;
         job.errorRetries = undefined;
         job.errorRetryAt = undefined;
+        job.lockRetries = undefined;
+    job.lockRetryAt = undefined;
         job.resumed = undefined;
         job.resumeCount = undefined;
         job.plannedResumes = undefined;
@@ -846,6 +891,8 @@ export class Scheduler {
         output = "";
         this.log.info("schedule interrupted by a restart; it runs again at the next start", { id: job.id, name: job.name });
       } else if (!job.post && !job.command && isNetworkLoss((e as Error).message) && (job.netRetries ?? 0) < Scheduler.NET_RETRIES) {
+        job.lockRetries = undefined;
+    job.lockRetryAt = undefined;
         // This machine lost the network (every remote model fails alike, so the fallback chain cannot help): not a failure
         // of the job. It is recorded as interrupted (not a failure for UltraTerm or the waste check), retried soon, and
         // nothing is delivered; only repeated loss is reported. Command jobs are excluded: their output is arbitrary text.
@@ -857,6 +904,8 @@ export class Scheduler {
         output = "";
         this.log.warn("schedule lost the network; retrying soon", { id: job.id, name: job.name, attempt: job.netRetries, error: (e as Error).message.slice(0, 200) });
       } else if (job.command && progressExit(job, (e as Error).message)) {
+        job.lockRetries = undefined;
+    job.lockRetryAt = undefined;
         // The operator listed this exit code as "made progress, more left" (waste.progressExitCodes): not a failure.
         job.netRetries = undefined;
         job.errorRetries = undefined;
@@ -873,6 +922,8 @@ export class Scheduler {
         this.log.info("schedule made progress and stopped on purpose", { id: job.id, name: job.name, exitCode: progressCode });
       } else {
         job.netRetries = undefined;
+        job.lockRetries = undefined;
+    job.lockRetryAt = undefined;
         job.lastStatus = "error";
         job.failureStreak = (job.failureStreak ?? 0) + 1;
         const durationMs = Math.max(0, Date.now() - startedAt);
@@ -933,6 +984,8 @@ export class Scheduler {
       }
       if (netRetryAt !== undefined && (job.nextRunAt === undefined || netRetryAt < job.nextRunAt)) job.nextRunAt = netRetryAt;
       if (netRetryAt !== undefined) job.netRetryAt = job.nextRunAt; // the wait ends at whichever came first
+      if (lockRetryAt !== undefined && (job.nextRunAt === undefined || lockRetryAt < job.nextRunAt)) job.nextRunAt = lockRetryAt;
+      if (lockRetryAt !== undefined) job.lockRetryAt = job.nextRunAt;
       if (errorRetryAt !== undefined && (job.nextRunAt === undefined || errorRetryAt < job.nextRunAt)) job.nextRunAt = errorRetryAt;
       if (errorRetryAt !== undefined) job.errorRetryAt = job.nextRunAt;
       if (/^once\s/i.test(job.when) && job.nextRunAt === undefined && job.lastStatus !== "interrupted") job.enabled = false;
@@ -969,6 +1022,7 @@ export class Scheduler {
       });
     }
     if (skipped) { this.recordGateSkip(job, startedAt); return; }
+    if (skippedActiveOwner) { this.recordActiveOwnerSkip(job, startedAt); return; }
     this.recordRun(job, {
       startedAt,
       output,
@@ -1115,6 +1169,15 @@ export class Scheduler {
   private recordGateSkip(job: Job, at: number): void {
     try {
       this.history.append({ at, endedAt: Date.now(), id: job.id, name: job.name, status: "ok", kind: "gate-skip" });
+    } catch (e) {
+      this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
+    }
+  }
+
+  /** A command exited 0 because another active pass already held its lock: no new work ran. */
+  private recordActiveOwnerSkip(job: Job, at: number): void {
+    try {
+      this.history.append({ at, endedAt: Date.now(), id: job.id, name: job.name, status: "ok", kind: "skipped-active-owner" });
     } catch (e) {
       this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
     }
@@ -1282,7 +1345,7 @@ export function runCommand(command: string, timeoutMs: number, groups?: Set<numb
       clearTimers();
       if (settled) return;
       settled = true;
-      if (code === 0) resolve(combined.trim());
+      if (code === 0) resolve(combined.replace(/^[ \t\n]+|[ \t\n]+$/g, ""));
       else {
         const inferredSignal = signal ?? (typeof code === "number" ? signalNameForExit(code) : undefined);
         const head = code === null
@@ -1314,4 +1377,14 @@ export function isNetworkLoss(message: string | undefined): boolean {
 function progressExit(job: Job, message: string): boolean {
   const code = exitCodeOf(message);
   return code !== undefined && Array.isArray(job.waste?.progressExitCodes) && job.waste!.progressExitCodes!.includes(code);
+}
+
+/** Exact single-line lock-holder skip protocol from a mutual-exclusion wrapper (never matches ordinary output). */
+const ACTIVE_OWNER_SKIP_RE = /^(?:SKIPPED_ACTIVE_OWNER(?:\s*[:(][^\n]*)?|(?:[A-Za-z][A-Za-z0-9 _-]{0,30}\s+)?skipped:\s+another\s+run\s+(?:\(pid\s+\d+\)\s+is\s+still\s+(?:going|running)|is\s+(?:starting\s+up\s+and\s+holds|taking\s+over)\s+the\s+lock|took\s+the\s+lock\s+first)\.?)$/i;
+export function isActiveOwnerSkip(output: string): boolean {
+  const raw = String(output ?? "");
+  if (raw.includes("\r")) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\n")) return false;
+  return ACTIVE_OWNER_SKIP_RE.test(trimmed);
 }

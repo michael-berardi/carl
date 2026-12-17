@@ -27,7 +27,7 @@ export interface RunRecord {
    * "run" (default); "overlap-skip": a slot that arrived while the previous run was still going; "gate-skip": the
    * schedule's skipUnless gate found nothing changed, so no model ran (free, never waste).
    */
-  kind?: "run" | "overlap-skip" | "gate-skip";
+  kind?: "run" | "overlap-skip" | "gate-skip" | "skipped-active-owner";
   /** Unset when the run's usefulness cannot be told (a command that succeeds quietly, a log line without output). */
   outcome?: RunOutcome;
   /** Hash of the run's output, so identical output is recognised across runs. */
@@ -83,7 +83,7 @@ export const INTERRUPTED_ERROR = /^(?:stopped|aborted|interrupted by (?:a )?rest
 
 /** One record, validated: a damaged line is dropped (never guessed at), and a partial one keeps what it has. */
 /** A record that is not a run: a passed-over slot or a gate skip. */
-const isSkip = (r: RunRecord): boolean => r.kind === "overlap-skip" || r.kind === "gate-skip";
+const isSkip = (r: RunRecord): boolean => r.kind === "overlap-skip" || r.kind === "gate-skip" || r.kind === "skipped-active-owner";
 
 function parseRecord(raw: unknown): RunRecord | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -92,7 +92,7 @@ function parseRecord(raw: unknown): RunRecord | undefined {
   const status: RunStatus = r.status === "error" || r.status === "interrupted" ? r.status : "ok";
   const rec: RunRecord = { at: r.at, id: r.id, status };
   if (typeof r.name === "string" && r.name) rec.name = r.name;
-  if (r.kind === "overlap-skip" || r.kind === "gate-skip") rec.kind = r.kind;
+  if (r.kind === "overlap-skip" || r.kind === "gate-skip" || r.kind === "skipped-active-owner") rec.kind = r.kind;
   if (isCount(r.endedAt)) rec.endedAt = r.endedAt;
   if (r.outcome === "changed" || r.outcome === "no-op" || r.outcome === "failed") rec.outcome = r.outcome;
   if (typeof r.outputHash === "string" && /^[0-9a-f]{4,64}$/.test(r.outputHash)) rec.outputHash = r.outputHash;
@@ -178,8 +178,11 @@ export class RunHistory {
  * quietly) is "ok" with no outcome; a model run's outcome is known only when it finished silently.
  */
 export function runsFromGatewayLog(logFile: string, sinceMs = 0): RunRecord[] {
-  let text: string;
-  try { text = readFileSync(logFile, "utf8"); } catch { return []; }
+  return runsFromGatewayLogs([logFile], sinceMs);
+}
+
+/** Reconstruct runs across rotated gateway log files (oldest first) without splitting runs across rotation boundaries. */
+export function runsFromGatewayLogs(logFiles: string[], sinceMs = 0): RunRecord[] {
   const out: RunRecord[] = [];
   const open = new Map<string, RunRecord>();
   /** The last run closed per id, so a closing line that follows ("schedule failed" after "run settled") can add to it. */
@@ -200,7 +203,10 @@ export function runsFromGatewayLog(logFile: string, sinceMs = 0): RunRecord[] {
     rec.error ??= error;
     rec.endedAt ??= at;
   };
-  for (const line of text.split("\n")) {
+  for (const logFile of logFiles) {
+    let text: string;
+    try { text = readFileSync(logFile, "utf8"); } catch { continue; }
+    for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let e: Record<string, any>;
     try { e = JSON.parse(line); } catch { continue; }
@@ -245,9 +251,12 @@ export function runsFromGatewayLog(logFile: string, sinceMs = 0): RunRecord[] {
         ? close(sid, { status: "error", endedAt: at, outcome: "failed", ...usage, ...(typeof e.error === "string" ? { error: e.error.slice(0, 500) } : {}) })
         : close(sid, { status: "ok", endedAt: at, ...(e.silent === true ? { outcome: "no-op" as const } : {}), ...usage });
       if (rec && rec.status === "error" && (stopping || (rec.error && INTERRUPTED_ERROR.test(rec.error)))) interrupt(rec, at, rec.error);
+    } else if (e.msg === "schedule skipped: another run owns the lock" && id) {
+      close(id, { status: "ok", endedAt: at, kind: "skipped-active-owner" });
     } else if (e.msg === "schedule finished silently" && id) {
       const rec = closed.get(id);
       if (rec && rec.status === "ok") rec.outcome = "no-op";
+    }
     }
   }
   for (const id of [...open.keys()]) close(id, {});
@@ -267,13 +276,14 @@ const SAME_RUN_MS = 15_000;
 export function collectRuns(home: string, sinceMs: number, history = new RunHistory(home)): RunRecord[] {
   const recorded = history.read(sinceMs);
   const starts = new Map<string, number[]>();
-  for (const rec of recorded) if (!isSkip(rec)) starts.set(rec.id, [...(starts.get(rec.id) ?? []), rec.at]);
+  // Every recorded run that logged "schedule started" (including gate-skip and skipped-active-owner)
+  // suppresses the matching gateway-log entry so a skipped run is never resurrected as a real "ok" run.
+  // Only overlap-skip (which never logs "schedule started") stays excluded from dedupe starts.
+  for (const rec of recorded) if (rec.kind !== "overlap-skip") starts.set(rec.id, [...(starts.get(rec.id) ?? []), rec.at]);
   const all = [...recorded];
-  for (const file of gatewayLogFiles(home)) {
-    for (const rec of runsFromGatewayLog(file, sinceMs)) {
-      if ((starts.get(rec.id) ?? []).some((at) => Math.abs(at - rec.at) <= SAME_RUN_MS)) continue;
-      all.push(rec);
-    }
+  for (const rec of runsFromGatewayLogs(gatewayLogFiles(home), sinceMs)) {
+    if ((starts.get(rec.id) ?? []).some((at) => Math.abs(at - rec.at) <= SAME_RUN_MS)) continue;
+    all.push(rec);
   }
   return all.sort((a, b) => a.at - b.at);
 }

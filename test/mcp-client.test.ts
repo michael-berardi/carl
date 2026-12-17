@@ -89,3 +89,43 @@ test("codemode: a script cannot flood tools, and calls run a few at a time", asy
   await assert.rejects(() => run("for (;;) tools.echo({});"), /tool calls|too much output/);
   assert.ok(calls <= CODEMODE_MAX_CALLS);
 });
+
+test("deferred MCP tools: tool_search explains mcp_call and resolveDeferredTool/callDeferredTool enforce guard", async (t) => {
+  const tools = Array.from({ length: 13 }, (_, i) => ({ name: i === 0 ? "coordinator_job_get" : `tool_${i}`, description: `Tool ${i}` }));
+  const file = server(t, tools);
+  const hub = new McpHub();
+  t.after(() => hub.close());
+  await hub.start([{ name: "ultraterm", config: { command: process.execPath, args: [file] } }]);
+
+  const checked: string[] = [];
+  const defs = hub.buildToolDefinitions(async (wireName, input) => {
+    checked.push(wireName);
+    if (wireName === "mcp__ultraterm__tool_1") return { block: true, reason: "forbidden unattended" };
+    return { input };
+  });
+  const search = defs.find((d) => d.name === "tool_search")!;
+  const call = defs.find((d) => d.name === "mcp_call")!;
+  assert.ok(search && call);
+
+  const found = await search.execute("s1", { query: "coordinator_job_get" });
+  const text = (found.content[0] as any).text;
+  assert.match(text, /mcp_call/);
+  assert.match(text, /ultraterm\/coordinator_job_get/);
+
+  // Recognizes wireName, server/name, and unambiguous bare remoteName
+  assert.equal(hub.resolveDeferredTool("mcp__ultraterm__coordinator_job_get")?.remoteName, "coordinator_job_get");
+  assert.equal(hub.resolveDeferredTool("ultraterm/coordinator_job_get")?.remoteName, "coordinator_job_get");
+  assert.equal(hub.resolveDeferredTool("coordinator_job_get")?.remoteName, "coordinator_job_get");
+  assert.equal(hub.resolveDeferredTool("unknown_tool"), undefined);
+
+  // Calling via bare name through mcp_call succeeds and runs the guard with wireName
+  const res = await call.execute("c1", { tool: "coordinator_job_get", arguments: { id: "J-1" } });
+  assert.ok((res.content[0] as any).text);
+  assert.ok(checked.includes("mcp__ultraterm__coordinator_job_get"));
+
+  // Forbidden deferred tool is still blocked by the guard
+  await assert.rejects(
+    () => hub.callDeferredTool("tool_1", {}, undefined, async (w) => ({ block: true, reason: `denied ${w}` })),
+    /denied mcp__ultraterm__tool_1/,
+  );
+});
