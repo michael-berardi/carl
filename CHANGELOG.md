@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.14 (2026-12-18)
+
+- **Update `gauss-harness` to Gauss 0.11.11**: Gauss updates now install while Gauss sessions are open: each release has its own directory, and open sessions keep running theirs. Background jobs started by bash commands are stopped when the Gauss CLI exits; Carl's agents keep theirs, because `reapBackgroundJobs` is off by default for library hosts. Interactive Gauss sessions no longer stop at 500 steps unless a cap is set, and `usap_hub` status before any dispatch is not an error.
+
 ## 0.30.13 (2026-12-18)
 
 - **Update `gauss-harness` to Gauss 0.11.10**: fixes from an audit of 48 hours of Gauss sessions.
