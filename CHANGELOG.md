@@ -2,6 +2,18 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.13 (2026-12-18)
+
+- **Update `gauss-harness` to Gauss 0.11.10**: fixes from an audit of 48 hours of Gauss sessions.
+  - OpenAI models now work on the Codex sign-in Steak Pi keeps when there is no API key or ChatGPT sign-in (USAP dispatches to GPT models had all failed with "API key missing"). Each session stays on the credential kind it started on.
+  - A lost connection before any output is retried for about ten minutes instead of ending the turn. Carl's own `onProviderError` routing keeps deciding when it is set.
+  - The bash tool gets a UTF-8 character locale when none is set.
+  - `todo` accepts TodoWrite-shaped input.
+  - USAP gets single-task dispatch, more hub aliases, `wait` timeouts in milliseconds, and a wrap-up summary when a worker runs out of turns (default budget 48 turns).
+  - Claude Code runs one request at a time per provider, and account moves never fall back to a login the router did not choose.
+  - `gauss doctor` reports routed Claude logins and OpenAI sign-ins.
+- **Scheduled runs no longer show a sticky "retrying" status (`src/scheduler.ts`, `src/compat/ultraterm.ts`).** A manual run clears stale failure and retry counters. `retrying` and `failure_streak` show on a running schedule only while an automatic retry is active (within 10 minutes) or a failed schedule is waiting in error or lock backoff.
+
 ## 0.30.12 (2026-12-17)
 
 - **Update `gauss-harness` to Gauss 0.11.9** — adds `action: "help"` to `usap_subagents` and `usap_hub`, adds common hub action aliases (`stop`/`abort`/`kill`, `ls`/`runs`, `get`/`inspect`/`check`/`poll`, `await`/`join`) and empty-run status messaging, fixes misleading `provider/model` schema hints, strips redundant same-provider model prefixes (preserving gateway opacity and explicit cross-provider routing) with preserved routing hints on cross-provider slash-model failures, fixes TUI labels for invalid `usap_subagents` actions, and surfaces `/login` (`gauss login`) in OpenAI Responses missing-auth errors.
