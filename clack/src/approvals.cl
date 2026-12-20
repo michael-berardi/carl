@@ -1,3 +1,4 @@
+use crate::sandbox;
 // Tap-to-approve tokens.
 //
 // A token is sha256 over (install secret, approval_id, chat_id, expires_at, command), so it is
@@ -319,34 +320,7 @@ pub fn execute(command: String) -> String {
         return "{\"executed\":false,\"exit_code\":-1,\"output\":\"\",\"error\":\"denied by policy\"}";
     }
     let timeout_ms = util::clamp_i64(util::env_i64("CARL_RUN_TIMEOUT_MS", 30000), 100, 600000);
-    let mut args: Vec<String> = Vec::new ();
-    args.push("-u");
-    args.push("CARL_API_TOKEN");
-    args.push("-u");
-    args.push("CARL_TELEGRAM_BOT_TOKEN");
-    args.push("-u");
-    args.push("CARL_APPROVAL_SECRET");
-    args.push("/bin/sh");
-    args.push("-c");
-    args.push(command);
-    let o = std::process::run_timeout("/usr/bin/env", args, util::env_or("CARL_WORKDIR", ""), timeout_ms);
-    let mut out = o.stdout_str.clone();
-    if !o.stderr_str.is_empty() {
-        if !out.is_empty() {
-            if !out.ends_with("\n") {
-                out = format!("{}\n", out);
-            }
-        }
-        out = format!("{}{}", out, o.stderr_str);
-    }
-    let cut = util::truncate_utf8(out, 3500);
-    let mut error = String::new ();
-    if !o.ok {
-        if o.exit_code == 0 {
-            error = "command timed out or could not start";
-        }
-    }
-    format!("{{\"executed\":true,\"exit_code\":{},\"output\":{},\"error\":{}}}", o.exit_code, util::jq(cut), util::jq(error))
+    sandbox::run_command(command, util::env_or("CARL_WORKDIR", ""), timeout_ms)
 }
 
 #[test]

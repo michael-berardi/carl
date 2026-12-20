@@ -1,28 +1,76 @@
-#!/bin/sh
-# Builds the download assets for the current commit into <out> (default dist/release):
-#   carl.tar.gz   the release bundle (git archive of HEAD, pre-stripped dist/, and a COMMIT file), unpacked and installed by install.sh and `carl update`
-#   install.sh, install.ps1   the installers
-#   SHA256SUMS    checksums of the three files above
-# Usage: scripts/build-release.sh [out-dir]   (run from a clean checkout of the release tag)
-set -eu
-cd "$(dirname "$0")/.."
-OUT="${1:-dist/release}"
-[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "build-release: the working tree has changes; build from a clean checkout" >&2; exit 1; }
-commit=$(git rev-parse HEAD)
-rm -rf "$OUT"; mkdir -p "$OUT"
-stage=$(mktemp -d "${TMPDIR:-/tmp}/carl-build.XXXXXX"); trap 'rm -rf "$stage"' EXIT
-git archive --format=tar HEAD | tar -x -C "$stage"
-rm -rf "$stage/test" "$stage/.gitleaksignore" "$stage/docs/assets"
-node scripts/build-dist.mjs --out "$stage/dist"
-printf '%s\n' "$commit" > "$stage/COMMIT"
-# Deterministic: sorted names, fixed owner and times.
-( cd "$stage" && find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' > "$stage.list" )
-if tar --version 2>/dev/null | grep -qi gnu; then
-  tar -C "$stage" --owner=0 --group=0 --numeric-owner --mtime=@0 --no-recursion -czf "$OUT/carl.tar.gz" -T "$stage.list"
-else
-  COPYFILE_DISABLE=1 tar -C "$stage" --uid 0 --gid 0 --uname root --gname root --no-xattrs --no-recursion -czf "$OUT/carl.tar.gz" -T "$stage.list"
+#!/usr/bin/env bash
+# Build, verify, codesign (macOS), and package Carl native Clack release assets.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+CLACK="${CLACK_BIN:-$(command -v clack || echo "$HOME/.local/bin/clack")}"
+[ -x "$CLACK" ] || { echo "clack binary not found (set CLACK_BIN)" >&2; exit 1; }
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' clack.toml | head -n 1)"
+[ -n "$VERSION" ] || { echo "could not read version from clack.toml" >&2; exit 1; }
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS:$ARCH" in
+  Darwin:arm64|Darwin:aarch64) PLAT="macos-arm64" ;;
+  Darwin:x86_64)               PLAT="macos-x86_64" ;;
+  Linux:aarch64|Linux:arm64)   PLAT="linux-arm64" ;;
+  Linux:x86_64)                PLAT="linux-x86_64" ;;
+  *) echo "unsupported platform $OS/$ARCH" >&2; exit 1 ;;
+esac
+
+OUT="${1:-$ROOT/dist-release}"
+rm -rf "$OUT"
+mkdir -p "$OUT/stage"
+
+echo "=== Syncing web app static assets ==="
+python3 scripts/sync-portal-assets.py
+
+echo "=== Verifying contracts (strict) & running unit tests ==="
+"$CLACK" verify --strict "$ROOT"
+"$CLACK" test "$ROOT"
+
+echo "=== Building native release binary: carl $VERSION ($PLAT) ==="
+"$CLACK" build --release -o "$OUT/stage/carl" "$ROOT"
+chmod 0755 "$OUT/stage/carl"
+
+if [ "$OS" = "Darwin" ]; then
+  SIGN_ID="${CARL_CODESIGN_ID:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)}"
+  if [ -n "$SIGN_ID" ]; then
+    echo "=== Signing with $SIGN_ID ==="
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$OUT/stage/carl"
+    codesign --verify --strict --verbose=2 "$OUT/stage/carl"
+  else
+    echo "=== No Developer ID Application identity found; leaving linker ad-hoc signature ==="
+  fi
 fi
-rm -f "$stage.list"
-cp scripts/install.sh scripts/install.ps1 "$OUT/"
-( cd "$OUT" && { command -v sha256sum >/dev/null 2>&1 && sha256sum carl.tar.gz install.sh install.ps1 || shasum -a 256 carl.tar.gz install.sh install.ps1; } > SHA256SUMS )
-echo "built $OUT for $commit"; ls -l "$OUT"
+
+"$OUT/stage/carl" --version
+
+TAR_VER="carl-${VERSION}-${PLAT}.tar.gz"
+TAR_CANON="carl-${PLAT}.tar.gz"
+tar -C "$OUT/stage" -czf "$OUT/$TAR_VER" carl
+cp "$OUT/$TAR_VER" "$OUT/$TAR_CANON"
+
+# Source tarball for reproducibility / Linux builds
+git archive --format=tar.gz --prefix="carl-${VERSION}/" HEAD -o "$OUT/carl-v${VERSION}.tar.gz"
+
+cp scripts/install.sh "$OUT/install.sh"
+cp scripts/install.ps1 "$OUT/install.ps1"
+chmod 0755 "$OUT/install.sh"
+
+(
+  cd "$OUT"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" install.sh install.ps1 > SHA256SUMS
+  else
+    shasum -a 256 "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" install.sh install.ps1 > SHA256SUMS
+  fi
+)
+
+rm -rf "$OUT/stage"
+echo "=== Built release assets in $OUT ==="
+ls -lh "$OUT"
+cat "$OUT/SHA256SUMS"

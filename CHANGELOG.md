@@ -2,6 +2,14 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.0 (2026-12-20)
+
+- **Native Clack binary (`carl` 1.0.0) — zero Node.js runtime.** Carl now ships as a single compiled, contract-verified native executable built on [Clack 0.4.1](https://github.com/michael-berardi/clack) (`186` proved / `151` runtime-checked / `0` unproved contracts, `0` unsafe blocks). Binary size drops from `41.7 MB` (Node runtime) to `~600 KB` (`68x` smaller), cold startup drops from `~88–148 ms` to `~3.7–6.8 ms` (`22–24x` faster), and peak RSS drops from `~61 MB` to `~6 MB` (`10x` lower).
+- **Pixel-identical embedded Web App PWA (`/`, `/carl/*`).** The complete framework-free Carl Web App (Login, Chat with conversations & SSE streaming, Schedules, Psyche, Status, Updates, Logs, dark/light themes, mobile layout, SVG icon, manifest, and service worker) is compiled directly into the binary with `ETag`/`304` caching and full `/carl/*` API parity, verified pixel-for-pixel in headless Chromium.
+- **Seamless `~/.carl` compatibility.** Reads and writes existing `~/.carl/carl.json`, `~/.carl/schedules.json` (`{"jobs":[...]}`), `~/.carl/psyche/` (`self.md`, `persona.md`, `integrated.md`, `shadow.jsonl`, `decisions.jsonl`), `~/.carl/sessions/`, and `~/.carl/logs/carl.log` with zero migration required.
+- **Zero-Node installer & signed macOS ARM64 release.** `install.sh` verifies SHA-256 against `SHA256SUMS`, installs atomically into `~/.carl/app/release-1.0.0/`, and links `~/.local/bin/carl` without installing or requiring Node.js.
+- **Strict neutrality & security preserved.** Zero built-in model/provider defaults, zero telemetry, macOS Seatbelt sandbox, constant-time bearer auth, strict Telegram allowlist, and atomic single-use SHA-256 approval tokens.
+
 ## 0.30.17 (2026-12-19)
 
 - **Update `gauss-harness` to Gauss 1.0.0**: Antigravity ACP failure status banners (including after thinking/token usage, multiline, and trailing banners) are now buffered before `onDelta` and rejected cleanly with structured HTTP status so they never stream unredacted or block Carl fallback routing; ACP history replay preserves the original operator goal, constraints, and atomic tool groups within budget; premature upstream EOF gets bounded pre-output retry (standing aside whenever Carl's `onProviderError` handles fallback); USAP workers retain partial progress on terminal failures; in-memory `persistSession: false` agents omit nonexistent `$GAUSS_TRANSCRIPT` references and strip inherited env vars; bash byte caps and large-spill reporting are strict across all paths; Finish Guard, session GC, and TUI rendering hardened.

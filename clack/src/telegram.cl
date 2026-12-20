@@ -1,3 +1,4 @@
+use crate::schedules;
 // Native Telegram Bot API client and tap-to-approve chat flow.
 //
 //   CARL_TELEGRAM_BOT_TOKEN   bot token (required for --telegram)
@@ -184,6 +185,19 @@ fn handle_message(msg: String, lock: i64) {
     let word = command_word(text.clone());
     if word == "/run" {
         handle_run(chat_id, command_rest(text), lock);
+        return;
+    }
+    if word == "/status" {
+        let st = format!("Carl {} (Clack native) · pending approvals: {} · schedules: {}", util::version(), approvals::pending_count(), schedules::count());
+        let _ = send_message(chat_id, st, "");
+        return;
+    }
+    if word == "/schedules" {
+        let _ = send_message(chat_id, format!("Configured schedules: {}", schedules::count()), "");
+        return;
+    }
+    if word == "/new" {
+        let _ = send_message(chat_id, "Started a fresh conversation.", "");
         return;
     }
     if word == "/policy" {

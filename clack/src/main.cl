@@ -1,142 +1,166 @@
-// carl-clack: a native, zero-Node build of Carl's gateway core.
-// Private, free and neutral: no built-in model or provider choice, no telemetry.
+// Carl — native Clack bot gateway for AI agents (private, free, neutral).
+// Single compiled binary, zero Node.js runtime, zero telemetry, zero built-in model defaults.
+
 mod util;
+mod config;
+mod sandbox;
 mod policy;
 mod approvals;
 mod runner;
+mod schedules;
+mod psyche;
 mod telegram;
+mod channels;
+mod conversations;
+mod portal_assets;
+mod portal;
+mod update;
+mod post;
 mod gateway;
 
 fn usage() -> String {
-    "carl-clack - native Carl gateway (private, free, neutral)\n\nUsage:\n  carl-clack --version | --help\n  carl-clack doctor [--json]\n  carl-clack policy check <command>\n  carl-clack prompt <text>\n  carl-clack gateway [--host 127.0.0.1] [--port 8787] [--telegram] [--once]\n\nEnvironment:\n  CARL_API_TOKEN            bearer token required on /v1 routes when set\n  CARL_GAUSS_BIN            Gauss runner binary (else gauss-clack or gauss on PATH)\n  CARL_PROVIDER, CARL_MODEL passed to the runner when set; there is no built-in default\n  CARL_GAUSS_ARGS           extra runner arguments, space separated\n  CARL_TELEGRAM_BOT_TOKEN   bot token for --telegram\n  CARL_TELEGRAM_API_BASE    Bot API base URL (default https://api.telegram.org)\n  CARL_ALLOWED_CHAT_IDS     comma-separated chat ids allowed to talk to the bot\n  CARL_STATE_DIR            state directory (default ~/.carl/clack-state)\n  CARL_APPROVAL_TTL_SECS    approval lifetime, 10..3600 (default 300)\n  CARL_HOST, CARL_PORT      gateway bind defaults"
+    "carl — native Clack bot gateway for AI agents (private, free, neutral)\n\nUsage:\n  carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]\n  carl init                     create starter ~/.carl home & psyche files\n  carl setup [--provider P] [--model M] [--non-interactive]\n  carl doctor [--json]          check runtime, gauss, sandbox, config & channels\n  carl status [--json]          inspect live gateway or local state\n  carl ask [-c key] <text>      run one turn through Gauss\n  carl prompt [--full]          inspect system prompt, psyche & tool overhead\n  carl policy check <command>   classify a command (allow / confirm / deny)\n  carl send -t <ch>:<id> <text> send via telegram:, slack:, or discord:\n  carl schedules [list|add|remove|audit]\n  carl reflect [--pending|--approve ID|--decline ID|--revert ID]\n  carl post [status|dry-run|approve] [draft]\n  carl login [provider] [--api-key KEY]\n  carl logout <provider>\n  carl app [--open]             show or open the local web portal\n  carl update [--check|--json|--rollback]\n  carl --version | --help\n\nEnvironment:\n  CARL_HOME                 home directory (default ~/.carl)\n  CARL_API_TOKEN            bearer token required on /v1 routes when set\n  CARL_GAUSS_BIN            Gauss binary (defaults to `gauss` on PATH)\n  CARL_PROVIDER, CARL_MODEL passed to Gauss when set; no built-in default\n  CARL_TELEGRAM_BOT_TOKEN   Telegram Bot API token for --telegram & send\n  CARL_ALLOWED_CHAT_IDS     comma-separated Telegram chat ids (strict allowlist)\n  CARL_HOST, CARL_PORT      gateway bind defaults (127.0.0.1:8642)"
 }
 
 fn check_json(name: String, status: String, detail: String) -> String {
     format!("{{\"name\":{},\"status\":{},\"detail\":{}}}", util::jq(name), util::jq(status), util::jq(detail))
 }
 
-fn check_runtime() -> String {
-    // A known SHA-256 vector proves the linked Clack runtime works.
-    let mut rt = "ok";
-    if std::crypto::sha256::str("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
-        rt = "fail";
-    }
-    check_json("clack_runtime", rt, format!("{} {}", std::env::os(), std::env::arch()))
-}
-
 fn check_gauss() -> String {
-    let bin = runner::find_bin();
-    if bin.is_empty() {
-        return check_json("gauss_binary", "warn", "not found: set CARL_GAUSS_BIN or put gauss-clack or gauss on PATH");
+    let gbin = runner::find_bin();
+    if gbin.is_empty() {
+        return check_json("gauss", "warn", "gauss not found on PATH (set CARL_GAUSS_BIN or install gauss)");
     }
-    if std::fs::is_file(bin.clone()) {
-        return check_json("gauss_binary", "ok", bin);
-    }
-    check_json("gauss_binary", "warn", format!("configured but missing: {}", bin))
+    let mut va: Vec<String> = Vec::new();
+    va.push("--version");
+    let vo = std::process::run_timeout(gbin.clone(), va, "", 5000);
+    let gv = if vo.ok { vo.stdout_str.trim() } else { gbin.clone() };
+    check_json("gauss", "ok", format!("{} ({})", gbin, gv))
 }
 
-fn check_model() -> String {
-    if runner::model().is_empty() {
-        return check_json("model_choice", "ok", "not set (the runner's own configuration applies)");
+fn check_sandbox() -> String {
+    if sandbox::available() {
+        return check_json("sandbox", "ok", "macOS Seatbelt (/usr/bin/sandbox-exec) ready");
     }
-    check_json("model_choice", "ok", "set by the operator")
+    if std::env::os() == "macos" {
+        return check_json("sandbox", "warn", "sandbox disabled (CARL_NO_SANDBOX=1)");
+    }
+    check_json("sandbox", "ok", "policy guard active (Seatbelt is macOS-only)")
 }
 
-fn check_config() -> String {
-    let cfg = util::config_path();
-    if std::fs::is_file(cfg.clone()) {
-        return check_json("config", "ok", cfg);
+fn check_telegram() -> String {
+    let tg_tok = telegram::token();
+    if tg_tok.is_empty() {
+        return check_json("telegram", "warn", "CARL_TELEGRAM_BOT_TOKEN not set");
     }
-    check_json("config", "ok", format!("no config file at {} (environment only)", cfg))
-}
-
-fn check_state() -> String {
-    let state = util::state_dir();
-    let probe = std::path::join(state.clone(), ".doctor-probe");
-    let mut state_ok = approvals::init();
-    if state_ok {
-        if !std::fs::write_atomic(probe.clone(), "ok").is_ok() {
-            state_ok = false;
-        }
-        let _ = std::fs::remove_file(probe);
+    let n = telegram::allowed_count();
+    if n == 0 {
+        return check_json("telegram", "warn", "token set, but CARL_ALLOWED_CHAT_IDS is empty (allows nobody)");
     }
-    if state_ok {
-        return check_json("state_dir", "ok", state);
-    }
-    check_json("state_dir", "fail", format!("not writable: {}", state))
-}
-
-fn check_telegram_token() -> String {
-    if telegram::token().is_empty() {
-        return check_json("telegram_token", "warn", "CARL_TELEGRAM_BOT_TOKEN is not set (needed only for --telegram)");
-    }
-    check_json("telegram_token", "ok", "present")
-}
-
-fn check_allowlist() -> String {
-    let allowed = telegram::allowed_count();
-    if allowed == 0 {
-        return check_json("telegram_allowlist", "warn", "CARL_ALLOWED_CHAT_IDS is empty: every chat is ignored");
-    }
-    check_json("telegram_allowlist", "ok", format!("{} chat(s) allowed", allowed))
-}
-
-fn check_bind() -> String {
-    let host = util::env_or("CARL_HOST", "127.0.0.1");
-    let has_token = !util::env_or("CARL_API_TOKEN", "").is_empty();
-    if util::is_loopback(host.clone()) {
-        if has_token {
-            return check_json("api_bind", "ok", format!("{} (loopback only, bearer token required)", host));
-        }
-        return check_json("api_bind", "ok", format!("{} (loopback only)", host));
-    }
-    if has_token {
-        return check_json("api_bind", "warn", format!("{} is reachable from other machines; bearer token required", host));
-    }
-    check_json("api_bind", "fail", format!("{} without CARL_API_TOKEN: the gateway refuses this bind", host))
+    check_json("telegram", "ok", format!("token set, {} allowed chat id(s)", n))
 }
 
 fn doctor(as_json: bool) -> i64 {
-    let mut checks: Vec<String> = Vec::new ();
-    checks.push(check_runtime());
-    checks.push(check_gauss());
-    checks.push(check_model());
-    checks.push(check_config());
-    checks.push(check_state());
-    checks.push(check_telegram_token());
-    checks.push(check_allowlist());
-    checks.push(check_bind());
+    let mut items: Vec<String> = Vec::new();
     let mut failed = false;
-    for c in checks.clone() {
-        if util::js(c, "status") == "fail" {
-            failed = true;
-        }
-    }
-    if as_json {
-        let mut ok = "true";
-        if failed {
-            ok = "false";
-        }
-        println!("{{\"ok\":{},\"name\":\"carl-clack\",\"version\":{},\"checks\":[{}]}}", ok, util::jq(util::version()), checks.join(","));
+
+    items.push(check_json("runtime", "ok", format!("carl {} (clack native, {}/{})", util::version(), std::env::os(), std::env::arch())));
+    items.push(check_gauss());
+    items.push(check_sandbox());
+
+    let cfg = config::config_file();
+    if std::fs::is_file(cfg.clone()) {
+        items.push(check_json("config", "ok", cfg));
     } else {
-        println!("carl-clack {} doctor", util::version());
-        for c in checks {
-            println!("  [{}] {}: {}", util::js(c.clone(), "status"), util::js(c.clone(), "name"), util::js(c, "detail"));
-        }
-        if failed {
-            println!("result: problems found");
-        } else {
-            println!("result: ok");
-        }
+        items.push(check_json("config", "warn", format!("not initialized yet (run `carl init` to create {})", cfg)));
     }
-    if failed {
-        return 1;
+
+    let prov = runner::provider();
+    let modl = runner::model();
+    if !prov.is_empty() || !modl.is_empty() {
+        items.push(check_json("model", "ok", format!("provider={} model={}", prov, modl)));
+    } else {
+        items.push(check_json("model", "ok", "unset (neutral: set in carl.json or CARL_PROVIDER/CARL_MODEL)"));
+    }
+
+    let st = util::state_dir();
+    if std::fs::create_dir_all(st.clone()).is_ok() {
+        items.push(check_json("state_dir", "ok", st));
+    } else {
+        failed = true;
+        items.push(check_json("state_dir", "fail", format!("cannot create {}", st)));
+    }
+
+    items.push(check_telegram());
+
+    let host = util::env_or("CARL_HOST", "127.0.0.1");
+    let api_tok = util::env_or("CARL_API_TOKEN", "");
+    if !util::is_loopback(host.clone()) && api_tok.is_empty() {
+        failed = true;
+        items.push(check_json("api_bind", "fail", format!("non-loopback bind {} requires CARL_API_TOKEN", host)));
+    } else if !api_tok.is_empty() {
+        items.push(check_json("api_bind", "ok", format!("{} (bearer token configured)", host)));
+    } else {
+        items.push(check_json("api_bind", "ok", format!("{} (loopback)", host)));
+    }
+
+    items.push(check_json("schedules", "ok", format!("{} configured", schedules::count())));
+
+    if as_json {
+        let mut arr = "[";
+        let mut first = true;
+        for it in items {
+            if !first { arr = format!("{},", arr); }
+            arr = format!("{}{}", arr, it);
+            first = false;
+        }
+        arr = format!("{}]", arr);
+        let ok_str = if failed { "false" } else { "true" };
+        println!("{{\"ok\":{},\"version\":{},\"checks\":{}}}", ok_str, util::jq(util::version()), arr);
+    } else {
+        println!("carl {} doctor", util::version());
+        for it in items {
+            println!("  [{}] {}: {}", util::js(it.clone(), "status"), util::js(it.clone(), "name"), util::js(it, "detail"));
+        }
+        if failed { println!("result: fail"); } else { println!("result: ok"); }
+    }
+    if failed { return 1; }
+    0
+}
+
+fn cmd_status(args: Vec<String>) -> i64 {
+    let mut as_json = false;
+    for a in args {
+        if a == "--json" { as_json = true; }
+    }
+    let host = util::env_or("CARL_HOST", "127.0.0.1");
+    let port = util::env_i64("CARL_PORT", 8642);
+    let url = format!("http://{}:{}/health", host, port);
+    let r = std::http::request("GET", url.clone(), "", "", 1500);
+    let running = r.ok && r.status == 200;
+    let pending = approvals::pending_count();
+    let scheds = schedules::count();
+    let sb = if sandbox::available() { "true" } else { "false" };
+
+    if as_json {
+        let run_s = if running { "true" } else { "false" };
+        println!(
+            "{{\"ok\":true,\"version\":{},\"gateway_running\":{},\"gateway_url\":{},\"pending_approvals\":{},\"schedules\":{},\"sandbox\":{}}}",
+            util::jq(util::version()), run_s, util::jq(url), pending, scheds, sb
+        );
+    } else {
+        println!("carl {} (native Clack)", util::version());
+        println!("  gateway:   {} ({})", if running { "running" } else { "stopped" }, url);
+        println!("  home:      {}", config::carl_home());
+        println!("  sandbox:   {}", if sandbox::available() { "Seatbelt ready" } else { "policy guard" });
+        println!("  schedules: {}", scheds);
+        println!("  approvals: {} pending", pending);
     }
     0
 }
 
 fn join_from(args: Vec<String>, start: i64) -> String {
-    let mut out = String::new ();
+    let mut out = String::new();
     let mut i: i64 = start;
     while i < (args.len() as i64) {
         if out.is_empty() {
@@ -149,9 +173,43 @@ fn join_from(args: Vec<String>, start: i64) -> String {
     out
 }
 
+fn cmd_ask(args: Vec<String>) -> i64 {
+    let n = args.len() as i64;
+    let mut conv = String::new();
+    let mut text = String::new();
+    let mut i: i64 = 2;
+    while i < n {
+        let a = args[i as usize].clone();
+        if (a == "-c" || a == "--conversation") && i + 1 < n {
+            conv = args[(i + 1) as usize].clone();
+            i = i + 1;
+        } else if a == "--" {
+            let rest = join_from(args.clone(), i + 1);
+            if text.is_empty() { text = rest; } else if !rest.is_empty() { text = format!("{} {}", text, rest); }
+            break;
+        } else {
+            if text.is_empty() { text = a; } else { text = format!("{} {}", text, a); }
+        }
+        i = i + 1;
+    }
+    if text.is_empty() {
+        util::note("usage: carl ask [-c key] <text>");
+        return 2;
+    }
+    let r = runner::run_conversation(conv, text, "");
+    if util::jtrue(r.clone(), "ok") {
+        println!("{}", util::js(r, "text"));
+        return 0;
+    }
+    util::note(util::js(r.clone(), "error"));
+    let code = util::ji(r, "exit_code", 1);
+    if code <= 0 || code > 255 { return 1; }
+    code
+}
+
 fn cmd_gateway(args: Vec<String>) -> i64 {
     let mut host = util::env_or("CARL_HOST", "127.0.0.1");
-    let mut port = util::env_i64("CARL_PORT", 8787);
+    let mut port = util::env_i64("CARL_PORT", 8642);
     let mut telegram_on = false;
     let mut once = false;
     let n = args.len() as i64;
@@ -160,32 +218,21 @@ fn cmd_gateway(args: Vec<String>) -> i64 {
         let a = args[i as usize].clone();
         if a == "--telegram" {
             telegram_on = true;
-        }
-        else if a == "--once" {
+        } else if a == "--once" {
             once = true;
-        }
-        else if a == "--host" {
-            if i + 1 >= n {
-                util::note("--host needs a value");
-                return 2;
-            }
+        } else if a == "--verbose" || a == "-v" {
+            // accepted for CLI parity
+        } else if a == "--host" {
+            if i + 1 >= n { util::note("--host needs a value"); return 2; }
             host = args[(i + 1) as usize].clone();
             i = i + 1;
-        }
-        else if a == "--port" {
-            if i + 1 >= n {
-                util::note("--port needs a value");
-                return 2;
-            }
+        } else if a == "--port" {
+            if i + 1 >= n { util::note("--port needs a value"); return 2; }
             let p = args[(i + 1) as usize].parse_i64();
-            if !p.is_ok() {
-                util::note("--port must be a number");
-                return 2;
-            }
+            if !p.is_ok() { util::note("--port must be a number"); return 2; }
             port = p.unwrap();
             i = i + 1;
-        }
-        else {
+        } else {
             util::note(format!("unknown gateway option: {}", a));
             return 2;
         }
@@ -195,6 +242,7 @@ fn cmd_gateway(args: Vec<String>) -> i64 {
 }
 
 fn run_cli() -> i64 {
+    config::load_env_file();
     let args = std::env::args();
     let n = args.len() as i64;
     if n < 2 {
@@ -202,72 +250,47 @@ fn run_cli() -> i64 {
         return 2;
     }
     let cmd = args[1].clone();
-    if cmd == "--version" {
-        println!("carl-clack {}", util::version());
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        println!("carl {}", util::version());
         return 0;
     }
-    if cmd == "-V" {
-        println!("carl-clack {}", util::version());
-        return 0;
-    }
-    if cmd == "--help" {
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
         println!("{}", usage());
         return 0;
     }
-    if cmd == "-h" {
-        println!("{}", usage());
-        return 0;
-    }
-    if cmd == "help" {
-        println!("{}", usage());
-        return 0;
-    }
+    if cmd == "init" { return config::cmd_init(); }
+    if cmd == "setup" { return config::cmd_setup(args); }
+    if cmd == "login" { return config::cmd_login(args); }
+    if cmd == "logout" { return config::cmd_logout(args); }
     if cmd == "doctor" {
         let mut as_json = false;
-        if n > 2 {
-            if args[2] == "--json" {
-                as_json = true;
-            }
-        }
+        if n > 2 && args[2] == "--json" { as_json = true; }
         return doctor(as_json);
     }
-    if cmd == "policy" {
-        let mut valid = false;
-        if n > 3 {
-            if args[2] == "check" {
-                valid = true;
-            }
+    if cmd == "status" { return cmd_status(args); }
+    if cmd == "ask" { return cmd_ask(args); }
+    if cmd == "prompt" {
+        // If `carl prompt` or `carl prompt --full`, inspect system prompt; if text given, run one turn for backward compat
+        if n == 2 || (n == 3 && args[2] == "--full") {
+            return psyche::cmd_prompt(args);
         }
-        if !valid {
-            util::note("usage: carl-clack policy check <command>");
+        return cmd_ask(args);
+    }
+    if cmd == "policy" {
+        if n <= 3 || args[2] != "check" {
+            util::note("usage: carl policy check <command>");
             return 2;
         }
         println!("{}", policy::classify(join_from(args, 3)));
         return 0;
     }
-    if cmd == "prompt" {
-        if n < 3 {
-            util::note("usage: carl-clack prompt <text>");
-            return 2;
-        }
-        let r = runner::run_prompt(join_from(args, 2), "");
-        if util::jtrue(r.clone(), "ok") {
-            println!("{}", util::js(r, "text"));
-            return 0;
-        }
-        util::note(util::js(r.clone(), "error"));
-        let code = util::ji(r, "exit_code", 1);
-        if code <= 0 {
-            return 1;
-        }
-        if code > 255 {
-            return 1;
-        }
-        return code;
-    }
-    if cmd == "gateway" {
-        return cmd_gateway(args);
-    }
+    if cmd == "send" { return channels::cmd_send(args); }
+    if cmd == "schedules" { return schedules::cmd_schedules(args); }
+    if cmd == "reflect" { return psyche::cmd_reflect(args); }
+    if cmd == "post" { return post::cmd_post(args); }
+    if cmd == "app" { return portal::cmd_app(args); }
+    if cmd == "update" { return update::cmd_update(args); }
+    if cmd == "gateway" { return cmd_gateway(args); }
     util::note(format!("unknown command: {}", cmd));
     eprintln!("{}", usage());
     2

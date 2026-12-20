@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# End-to-end test and benchmark suite for carl-clack (native Clack build of Carl).
+# End-to-end test and benchmark suite for carl (native Clack build of Carl).
 # Usage: bash clack/tests/test_carl_clack.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 CLACK="${CLACK:-$HOME/.local/bin/clack}"
-BIN="$HERE/build/carl-clack"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/carl-clack-test.XXXXXX")"
+BIN="$HERE/build/carl"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/carl-test.XXXXXX")"
 PIDS=()
 PASS=0
 FAIL=0
@@ -40,12 +40,12 @@ export CARL_STATE_DIR="$TMP/state"
 export CARL_GAUSS_BIN="$HERE/tests/mock_gauss.sh"
 mkdir -p "$CARL_HOME"
 
-echo "=== carl-clack test suite ==="
+echo "=== carl test suite ==="
 
 # ---- 1. Build, unit tests, contract verification ----
 echo "--- build / test / verify"
 mkdir -p "$HERE/build"
-if "$CLACK" build --release -o "$BIN" "$HERE" >"$TMP/build.log" 2>&1 && [ -x "$BIN" ]; then pass "clack build --release -> build/carl-clack"; else fail "clack build --release" "$(tail -5 "$TMP/build.log")"; echo "RESULT: $PASS passed, 1 failed"; exit 1; fi
+if "$CLACK" build --release -o "$BIN" "$HERE" >"$TMP/build.log" 2>&1 && [ -x "$BIN" ]; then pass "clack build --release -> build/carl"; else fail "clack build --release" "$(tail -5 "$TMP/build.log")"; echo "RESULT: $PASS passed, 1 failed"; exit 1; fi
 
 "$CLACK" test "$HERE" >"$TMP/unit.log" 2>&1; unit_rc=$?
 unit_summary="$(grep -E '^[0-9]+ passed; [0-9]+ failed' "$TMP/unit.log" | tail -1)"
@@ -94,31 +94,32 @@ case "$terms_out" in
   SKIP) pass "private-name audit list not present (skipped)" ;;
   *) fail "private name found" "$terms_out" ;;
 esac
-urls="$(grep -rhoE 'https?://[A-Za-z0-9.-]+' "$HERE/src" | sort -u | tr '\n' ' ')"
-check "only network endpoint in source is the Bot API default (no telemetry)" "$urls" "https://api.telegram.org https://example.com "
+urls="$(grep -rhoE 'https?://[A-Za-z0-9.-]+' "$HERE/src" | grep -v '^http://www\.w3\.org$' | sort -u | tr '\n' ' ')"
+check "only official channel & release endpoints in source (no telemetry)" "$urls" "https://api.github.com https://api.telegram.org https://discord.com https://example.com https://github.com https://slack.com "
 if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! grep -nE 'env_or\("CARL_(MODEL|PROVIDER)", "[^"]+"\)' "$HERE/src/runner.cl" >/dev/null; then pass "model and provider come from env/config with empty defaults"; else fail "model/provider default"; fi
 
 # ---- 3. CLI ----
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
-check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl-clack"
-check "clack.toml version" "$toml_version" "0.31.2"
-check "--version" "$("$BIN" --version)" "carl-clack $toml_version"
-contains "--help lists gateway" "$("$BIN" --help)" "carl-clack gateway [--host 127.0.0.1] [--port 8787] [--telegram] [--once]"
+check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
+check "clack.toml version" "$toml_version" "1.0.0"
+check "--version" "$("$BIN" --version)" "carl $toml_version"
+contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
 
 doc="$("$BIN" doctor --json)"; doc_rc=$?
 check "doctor --json exit 0" "$doc_rc" "0"
 check "doctor ok" "$(jget "$doc" ok)" "true"
 check "doctor version" "$(jget "$doc" version)" "$toml_version"
-check "doctor: clack runtime" "$(jget "$doc" checks.0.name):$(jget "$doc" checks.0.status)" "clack_runtime:ok"
-check "doctor: gauss binary found" "$(jget "$doc" checks.1.name):$(jget "$doc" checks.1.status):$(jget "$doc" checks.1.detail)" "gauss_binary:ok:$CARL_GAUSS_BIN"
-check "doctor: no model chosen by default" "$(jget "$doc" checks.2.detail)" "not set (the runner's own configuration applies)"
-check "doctor: state dir writable" "$(jget "$doc" checks.4.name):$(jget "$doc" checks.4.status)" "state_dir:ok"
-check "doctor: telegram token absent -> warn" "$(jget "$doc" checks.5.name):$(jget "$doc" checks.5.status)" "telegram_token:warn"
+check "doctor: clack runtime" "$(jget "$doc" checks.0.name):$(jget "$doc" checks.0.status)" "runtime:ok"
+contains "doctor: gauss binary found" "$(jget "$doc" checks.1.name):$(jget "$doc" checks.1.status):$(jget "$doc" checks.1.detail)" "gauss:ok:$CARL_GAUSS_BIN"
+check "doctor: sandbox checked" "$(jget "$doc" checks.2.name)" "sandbox"
+contains "doctor: no model chosen by default" "$(jget "$doc" checks.4.detail)" "unset (neutral:"
+check "doctor: state dir writable" "$(jget "$doc" checks.5.name):$(jget "$doc" checks.5.status)" "state_dir:ok"
+check "doctor: telegram token absent -> warn" "$(jget "$doc" checks.6.name):$(jget "$doc" checks.6.status)" "telegram:warn"
 check "doctor: bind is loopback" "$(jget "$doc" checks.7.name):$(jget "$doc" checks.7.status)" "api_bind:ok"
 doc="$(CARL_TELEGRAM_BOT_TOKEN=123:secret-bot-token CARL_ALLOWED_CHAT_IDS=4242 "$BIN" doctor --json)"
-check "doctor: telegram token present" "$(jget "$doc" checks.5.status):$(jget "$doc" checks.5.detail)" "ok:present"
+contains "doctor: telegram token present" "$(jget "$doc" checks.6.status):$(jget "$doc" checks.6.detail)" "ok:token set, 1 allowed chat id(s)"
 if printf "%s" "$doc" | grep -q "secret-bot-token"; then fail "doctor leaks the bot token"; else pass "doctor never prints the bot token"; fi
 doc="$(CARL_HOST=0.0.0.0 "$BIN" doctor --json)"; doc_rc=$?
 check "doctor: non-loopback bind without token fails" "$doc_rc:$(jget "$doc" ok):$(jget "$doc" checks.7.status)" "1:false:fail"
@@ -417,8 +418,88 @@ CARL_TELEGRAM_API_BASE="http://127.0.0.1:1" CARL_TELEGRAM_BOT_TOKEN="$BOT_TOKEN"
 check "telegram: unreachable API exits 1" "$?" "1"
 if grep -q "$BOT_TOKEN" "$TMP/tg-down.err"; then fail "telegram: bot token leaked on a transport error"; else pass "telegram: transport errors do not leak the bot token"; fi
 
+# ---- 5b. Full Carl v1.0.0 CLI & web portal E2E ----
+echo "--- v1.0.0 cli & portal"
+V1_HOME="$TMP/v1home"
+out="$(CARL_HOME="$V1_HOME" "$BIN" init)"
+contains "init creates carl.json" "$out" "carl.json"
+if [ -f "$V1_HOME/carl.json" ] && [ -f "$V1_HOME/psyche/self.md" ] && [ -f "$V1_HOME/psyche/persona.md" ]; then pass "init created carl.json and psyche files"; else fail "init files missing"; fi
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" setup --provider openai --model test-model-x --non-interactive)"
+contains "setup non-interactive updates config" "$out" "test-model-x"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" login openai --api-key sk-test-dummy-123)"
+contains "login stores credential" "$out" "saved"
+out="$(CARL_HOME="$V1_HOME" "$BIN" login)"
+contains "login lists providers" "$out" "openai"
+out="$(CARL_HOME="$V1_HOME" "$BIN" logout openai)"
+contains "logout removes credential" "$out" "removed"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" ask "hello v1")"
+contains "ask runs gauss runner" "$out" "MOCK_REPLY"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" prompt)"
+contains "prompt shows psyche token count" "$out" "tokens"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" schedules add heartbeat 60 "ping check")"
+contains "schedules add" "$out" "heartbeat"
+out="$(CARL_HOME="$V1_HOME" "$BIN" schedules)"
+contains "schedules list" "$out" "heartbeat"
+out="$(CARL_HOME="$V1_HOME" "$BIN" schedules audit --json)"
+contains "schedules audit json" "$out" "heartbeat"
+out="$(CARL_HOME="$V1_HOME" "$BIN" schedules remove heartbeat)"
+contains "schedules remove" "$out" "removed"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" reflect --pending)"
+contains "reflect pending" "$out" "pending"
+
+out="$(CARL_HOME="$V1_HOME" "$BIN" post status)"
+contains "post status" "$out" "drafts"
+
+# Web portal & /v1/status on live loopback gateway
+PORTAL_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+CARL_HOME="$V1_HOME" CARL_STATE_DIR="$TMP/v1state" CARL_API_TOKEN="portal-tok" CARL_GAUSS_BIN="$CARL_GAUSS_BIN" \
+  "$BIN" gateway --host 127.0.0.1 --port "$PORTAL_PORT" >"$TMP/portal.log" 2>&1 &
+PORTAL_PID=$!
+for _ in $(seq 1 40); do
+  if curl -fsS "http://127.0.0.1:$PORTAL_PORT/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
+contains "GET / serves web portal" "$html" "<!doctype html>"
+st_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
+contains "GET /v1/status returns version" "$st_json" '"version":"1.0.0"'
+sched_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
+contains "GET /v1/schedules returns array" "$sched_json" '['
+css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
+contains "GET /app.css serves real Carl CSS" "$css" "--accent"
+js="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.js")"
+contains "GET /app.js serves real Carl JS" "$js" "/carl/status"
+svg="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/icon.svg")"
+contains "GET /icon.svg serves Carl SVG icon" "$svg" "<svg"
+mf="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/manifest.webmanifest")"
+contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
+sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
+contains "GET /sw.js serves service worker" "$sw" "carl-shell"
+cst="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
+contains "GET /carl/status returns version" "$cst" '"version":"1.0.0"'
+contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
+contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
+cpsy="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"
+contains "GET /carl/psyche returns self & persona" "$cpsy" '"self":'
+csch="$(curl -fsS -H "Authorization: Bearer portal-tok" -X POST -H "Content-Type: application/json" -d '{"name":"webcheck","when":"every 15m","prompt":"check health","deliver":"home"}' "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
+contains "POST /carl/schedules adds job" "$csch" '"name":"webcheck"'
+cschl="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
+contains "GET /carl/schedules lists job" "$cschl" '"webcheck"'
+cmsg="$(curl -fsS -H "Authorization: Bearer portal-tok" -X POST -H "Content-Type: application/json" -d '{"text":"hello portal","delta":true}' "http://127.0.0.1:$PORTAL_PORT/carl/conversations/web%3Amain/messages")"
+contains "POST /carl/conversations/:key/messages streams SSE" "$cmsg" "event: done"
+clogs="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
+contains "GET /carl/logs returns log data" "$clogs" '"data":['
+kill "$PORTAL_PID" >/dev/null 2>&1 || true
+wait "$PORTAL_PID" >/dev/null 2>&1 || true
+
 # ---- 6. Benchmarks vs Node ----
-echo "--- benchmarks (carl-clack --version vs node bin/carl --version)"
+echo "--- benchmarks (carl --version vs node bin/carl --version)"
 NODE_CARL="$ROOT/bin/carl"
 if command -v node >/dev/null 2>&1 && [ -x "$NODE_CARL" ] && "$NODE_CARL" --version >/dev/null 2>&1; then
   bench_ms() { python3 -c 'import subprocess,sys,time
@@ -442,17 +523,17 @@ ts.sort(); print("%.2f" % ts[len(ts)//2])' "$@"; }
   for lib in "$(dirname "$NODE_EXE")"/../lib/libnode*; do
     if [ -f "$lib" ] && [ ! -L "$lib" ]; then N_SIZE=$((N_SIZE + $(size_of "$lib"))); N_PARTS="node executable + $(basename "$lib")"; fi
   done
-  printf "  %-26s %14s %14s %10s\n" "metric" "carl-clack" "node bin/carl" "node/clack"
+  printf "  %-26s %14s %14s %10s\n" "metric" "carl" "node bin/carl" "node/clack"
   printf "  %-26s %14s %14s %9sx\n" "startup median (ms)" "$C_MS" "$N_MS" "$(python3 -c "print('%.1f' % ($N_MS/max($C_MS,0.01)))")"
   printf "  %-26s %14s %14s %9sx\n" "peak RSS (KiB)" "$C_RSS" "$N_RSS" "$(python3 -c "print('%.1f' % ($N_RSS/max($C_RSS,1)))")"
   printf "  %-26s %14s %14s %9sx\n" "binary size (bytes)" "$C_SIZE" "$N_SIZE" "$(python3 -c "print('%.1f' % ($N_SIZE/max($C_SIZE,1)))")"
-  echo "  (binary size compares the carl-clack executable with the Node runtime bin/carl requires: $N_PARTS;"
+  echo "  (binary size compares the carl executable with the Node runtime bin/carl requires: $N_PARTS;"
   echo "   startup and RSS are medians/peaks of '--version' on this machine, not a workload benchmark)"
   printf '{"command":"--version","startup_ms":{"carl_clack":%s,"node":%s},"peak_rss_kib":{"carl_clack":%s,"node":%s},"binary_bytes":{"carl_clack":%s,"node_runtime":%s,"node_runtime_parts":"%s"}}\n' \
     "$C_MS" "$N_MS" "$C_RSS" "$N_RSS" "$C_SIZE" "$N_SIZE" "$N_PARTS" >"$HERE/build/benchmark.json"
-  if python3 -c "import sys; sys.exit(0 if $C_MS < $N_MS else 1)"; then pass "startup: carl-clack ${C_MS} ms < node ${N_MS} ms"; else fail "startup" "clack $C_MS ms vs node $N_MS ms"; fi
-  if [ "$C_RSS" -gt 0 ] && [ "$C_RSS" -lt "$N_RSS" ]; then pass "peak RSS: carl-clack ${C_RSS} KiB < node ${N_RSS} KiB"; else fail "peak RSS" "clack $C_RSS vs node $N_RSS"; fi
-  if [ "$C_SIZE" -lt "$N_SIZE" ]; then pass "binary size: carl-clack ${C_SIZE} B < node runtime ${N_SIZE} B"; else fail "binary size" "clack $C_SIZE vs node $N_SIZE"; fi
+  if python3 -c "import sys; sys.exit(0 if $C_MS < $N_MS else 1)"; then pass "startup: carl ${C_MS} ms < node ${N_MS} ms"; else fail "startup" "clack $C_MS ms vs node $N_MS ms"; fi
+  if [ "$C_RSS" -gt 0 ] && [ "$C_RSS" -lt "$N_RSS" ]; then pass "peak RSS: carl ${C_RSS} KiB < node ${N_RSS} KiB"; else fail "peak RSS" "clack $C_RSS vs node $N_RSS"; fi
+  if [ "$C_SIZE" -lt "$N_SIZE" ]; then pass "binary size: carl ${C_SIZE} B < node runtime ${N_SIZE} B"; else fail "binary size" "clack $C_SIZE vs node $N_SIZE"; fi
 else
   echo "  node or bin/carl not runnable here: benchmark comparison skipped"
   pass "benchmarks skipped (no Node baseline available)"

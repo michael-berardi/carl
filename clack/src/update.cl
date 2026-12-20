@@ -1,0 +1,177 @@
+// Native zero-Node self-updater for Carl with fail-closed SHA-256 verification and --rollback.
+
+use crate::util;
+
+fn strip_v(tag: String) -> String {
+    let t = tag.trim();
+    if t.starts_with("v") || t.starts_with("V") {
+        return t.slice(1, t.len());
+    }
+    t
+}
+
+fn semver_part(parts: Vec<String>, idx: usize) -> i64 {
+    if idx >= parts.len() { return 0; }
+    let s = parts[idx].clone();
+    let dash = s.split("-");
+    if dash.len() == 0 { return 0; }
+    dash[0].parse_i64().unwrap_or(0)
+}
+
+#[ensures(result >= -1 && result <= 1)]
+pub fn compare_versions(a: String, b: String) -> i64 {
+    let av = strip_v(a).split(".");
+    let bv = strip_v(b).split(".");
+    let mut i: usize = 0;
+    while i < 3 {
+        let x = semver_part(av.clone(), i);
+        let y = semver_part(bv.clone(), i);
+        if x < y { return -1; }
+        if x > y { return 1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn platform_slug() -> String {
+    let os = std::env::os();
+    let arch = std::env::arch();
+    let os_tag = if os == "macos" { "macos" } else if os == "linux" { "linux" } else { os };
+    let arch_tag = if arch == "aarch64" || arch == "arm64" { "arm64" } else if arch == "x86_64" { "x64" } else { arch };
+    format!("{}-{}", os_tag, arch_tag)
+}
+
+fn target_bin() -> String {
+    let dir = util::env_or("CARL_BIN_DIR", std::path::join(std::env::home_dir(), ".local/bin"));
+    std::path::join(dir, "carl")
+}
+
+fn sh_run(script: String, a1: String, a2: String, a3: String) -> String {
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push(script);
+    args.push("carl-update");
+    args.push(a1);
+    args.push(a2);
+    args.push(a3);
+    let o = std::process::run_timeout("/bin/sh", args, "", 120000);
+    if o.ok && o.exit_code == 0 {
+        return format!("OK:{}", o.stdout_str.trim());
+    }
+    let msg = if !o.stderr_str.is_empty() { o.stderr_str.trim() } else { o.stdout_str.trim() };
+    format!("ERR:{}", msg)
+}
+
+
+pub fn check_summary() -> String {
+    let cur = util::version();
+    let r = std::http::request("GET", "https://api.github.com/repos/michael-berardi/carl/releases/latest", "User-Agent: carl-updater
+Accept: application/vnd.github+json", "", 10000);
+    if !r.ok || r.status < 200 || r.status >= 300 {
+        return format!("Could not check GitHub Releases (HTTP {}).", r.status);
+    }
+    let tag = util::js(r.body, "tag_name");
+    let latest = if tag.starts_with("v") { tag.slice(1, tag.len()) } else { tag };
+    if latest.is_empty() {
+        return format!("Up to date (Carl {}).", cur);
+    }
+    if compare_versions(cur.clone(), latest.clone()) < 0 {
+        return format!("Carl {} is available (you have {}).", latest, cur);
+    }
+    format!("Carl {} is up to date.", cur)
+}
+
+pub fn cmd_update(args: Vec<String>) -> i64 {
+    let mut check_only = false;
+    let mut as_json = false;
+    let mut rollback = false;
+    for a in args {
+        if a == "--check" { check_only = true; }
+        else if a == "--json" { as_json = true; }
+        else if a == "--rollback" { rollback = true; }
+    }
+
+    let bin = target_bin();
+    let prev = format!("{}.prev", bin);
+    if rollback {
+        if !std::fs::is_file(prev.clone()) {
+            util::note("no previous Carl binary available for rollback");
+            return 1;
+        }
+        let r = std::fs::rename(prev, bin.clone());
+        if r.is_err() {
+            util::note("rollback rename failed");
+            return 1;
+        }
+        println!("Rolled back {} to previous binary.", bin);
+        return 0;
+    }
+
+    if util::env_or("CARL_NO_UPDATE_CHECK", "") == "1" {
+        if as_json {
+            println!("{{\"current\":{},\"up_to_date\":true,\"disabled\":true}}", util::jq(util::version()));
+        } else {
+            println!("update checks disabled (CARL_NO_UPDATE_CHECK=1)");
+        }
+        return 0;
+    }
+
+    let current = util::version();
+    let api_url = util::env_or("CARL_RELEASE_API_URL", "https://api.github.com/repos/michael-berardi/carl/releases/latest");
+    let hdr = format!("User-Agent: carl/{}\nAccept: application/vnd.github+json", current);
+    let r = std::http::request("GET", api_url, hdr, "", 15000);
+    if !r.ok || r.status < 200 || r.status >= 300 {
+        util::note(format!("failed to check latest release (HTTP {})", r.status));
+        return 1;
+    }
+    let raw_tag = util::js(r.body, "tag_name");
+    if raw_tag.is_empty() {
+        util::note("release metadata missing tag_name");
+        return 1;
+    }
+    let latest = strip_v(raw_tag.clone());
+    let cmp = compare_versions(current.clone(), latest.clone());
+    if cmp >= 0 {
+        if as_json {
+            println!("{{\"current\":{},\"latest\":{},\"up_to_date\":true,\"updated\":false}}", util::jq(current), util::jq(latest));
+        } else {
+            println!("carl {} is already up to date", current);
+        }
+        return 0;
+    }
+    if check_only {
+        if as_json {
+            println!("{{\"current\":{},\"latest\":{},\"up_to_date\":false,\"updated\":false}}", util::jq(current), util::jq(latest));
+        } else {
+            println!("update available: carl {} -> {}", current, latest);
+        }
+        return 10;
+    }
+
+    let tag = if raw_tag.starts_with("v") { raw_tag } else { format!("v{}", latest.clone()) };
+    let base = util::env_or("CARL_RELEASE_BASE", format!("https://github.com/michael-berardi/carl/releases/download/{}", tag));
+    let asset = format!("carl-{}-{}.tar.gz", latest.clone(), platform_slug());
+    let sums_url = format!("{}/SHA256SUMS", base);
+    let asset_url = format!("{}/{}", base, asset);
+
+    let script = "set -eu; tmp=$(mktemp -d \"${TMPDIR:-/tmp}/carl-upd.XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL \"$1\" -o \"$tmp/SHA256SUMS\"; curl -fsSL \"$2\" -o \"$tmp/asset.tar.gz\"; name=$(basename \"$2\"); want=$(awk -v n=\"$name\" '{f=$2; sub(/^\\*/,\"\",f); if(f==n){print $1; exit}}' \"$tmp/SHA256SUMS\"); [ -n \"$want\" ] || { echo \"missing checksum for $name\" >&2; exit 1; }; if command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp/asset.tar.gz\" | awk '{print $1}'); else got=$(sha256sum \"$tmp/asset.tar.gz\" | awk '{print $1}'); fi; [ \"$got\" = \"$want\" ] || { echo \"checksum mismatch\" >&2; exit 1; }; tar -xzf \"$tmp/asset.tar.gz\" -C \"$tmp\"; src=\"$tmp/carl\"; [ -f \"$src\" ] || src=$(find \"$tmp\" -maxdepth 3 -type f -name carl | head -n 1); [ -f \"$src\" ] || { echo \"binary missing in archive\" >&2; exit 1; }; dest=\"$3\"; mkdir -p \"$(dirname \"$dest\")\"; [ -f \"$dest\" ] && cp \"$dest\" \"$dest.prev\" || true; cp \"$src\" \"$dest.new.$$\"; chmod 755 \"$dest.new.$$\"; mv -f \"$dest.new.$$\" \"$dest\"; echo \"$dest\"";
+    let res = sh_run(script, sums_url, asset_url, bin.clone());
+    if !res.starts_with("OK:") {
+        util::note(res.slice(4, res.len()));
+        return 1;
+    }
+    if as_json {
+        println!("{{\"current\":{},\"latest\":{},\"up_to_date\":false,\"updated\":true,\"path\":{}}}", util::jq(current), util::jq(latest), util::jq(bin));
+    } else {
+        println!("Updated carl {} -> {} at {}", current, latest, bin);
+    }
+    0
+}
+
+#[test]
+fn test_carl_compare_versions() {
+    assert_eq!(compare_versions("1.0.0", "1.0.0"), 0);
+    assert_eq!(compare_versions("0.31.2", "1.0.0"), -1);
+    assert_eq!(compare_versions("1.0.1", "1.0.0"), 1);
+    assert_eq!(compare_versions("v1.2.0", "1.2.0"), 0);
+}

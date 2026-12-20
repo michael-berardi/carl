@@ -24,11 +24,11 @@ pub fn find_bin() -> String {
     if !explicit.is_empty() {
         return explicit;
     }
-    let native = find_on_path("gauss-clack");
-    if !native.is_empty() {
-        return native;
+    let primary = find_on_path("gauss");
+    if !primary.is_empty() {
+        return primary;
     }
-    find_on_path("gauss")
+    find_on_path("gauss-clack")
 }
 
 fn config_value(key: String) -> String {
@@ -115,4 +115,37 @@ fn test_runner_refuses_empty_prompt_and_reports_missing_bin() {
     std::env::set_var("CARL_GAUSS_BIN", "/nonexistent/carl-clack-test-runner");
     let r = run_prompt("hello", "");
     assert!(util::jfalse(r, "ok"));
+}
+
+pub fn run_conversation(conv_key: String, prompt: String, model_override: String) -> String {
+    if conv_key.is_empty() {
+        return run_prompt(prompt, model_override);
+    }
+    let home = util::home_dir();
+    let sdir = std::path::join(home, "sessions");
+    let _ = std::fs::create_dir_all(sdir.clone());
+    let safe = conv_key.replace("/", "_").replace("..", "_");
+    let path = std::path::join(sdir, format!("{}.log", safe));
+    let mut history = String::new();
+    if std::fs::is_file(path.clone()) {
+        history = std::fs::read_to_string(path.clone()).unwrap_or("");
+    }
+    let full = if history.is_empty() {
+        prompt.clone()
+    } else {
+        format!("Previous turns:
+{}
+
+Current message:
+{}", util::truncate_utf8(history.clone(), 4000), prompt.clone())
+    };
+    let res = run_prompt(full, model_override);
+    if util::jtrue(res.clone(), "ok") {
+        let reply = util::js(res.clone(), "text");
+        let updated = format!("{}User: {}
+Assistant: {}
+", history, prompt, reply);
+        let _ = util::write_private(path, updated);
+    }
+    res
 }

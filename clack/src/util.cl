@@ -2,11 +2,11 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "0.31.2"
+    "1.0.0"
 }
 
 pub fn note(msg: String) {
-    eprintln!("carl-clack: {}", msg);
+    eprintln!("carl: {}", msg);
 }
 
 // ---- JSON (text in, text out; never panics on missing or mistyped fields) ----
@@ -291,6 +291,86 @@ pub fn redact(text: String, secret: String) -> String {
         return text;
     }
     text.replace(secret, "<redacted>")
+}
+
+
+fn hex_digit(ch: String) -> i64 {
+    let low = ch.to_lower();
+    let digits = "0123456789abcdef";
+    digits.find(low)
+}
+
+pub fn url_decode(s: String) -> String {
+    let n = s.len() as i64;
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    while i < n {
+        let ch = s.slice(i, i + 1);
+        if ch == "%" && i + 2 < n {
+            let h1 = hex_digit(s.slice(i + 1, i + 2));
+            let h2 = hex_digit(s.slice(i + 2, i + 3));
+            if h1 >= 0 && h2 >= 0 {
+                let code = h1 * 16 + h2;
+                if code == 58 { out = format!("{}:", out); }
+                else if code == 47 { out = format!("{}/", out); }
+                else if code == 64 { out = format!("{}@", out); }
+                else if code == 45 { out = format!("{}-", out); }
+                else if code == 46 { out = format!("{}.", out); }
+                else if code == 95 { out = format!("{}_", out); }
+                else if code == 32 { out = format!("{} ", out); }
+                else { out = format!("{}{}", out, s.slice(i, i + 3)); }
+                i = i + 3;
+                continue;
+            }
+        }
+        out = format!("{}{}", out, ch);
+        i = i + 1;
+    }
+    out
+}
+
+fn pad2(n: i64) -> String {
+    if n < 10 { format!("0{}", n) } else { format!("{}", n) }
+}
+
+fn pad4(n: i64) -> String {
+    if n < 10 { format!("000{}", n) }
+    else if n < 100 { format!("00{}", n) }
+    else if n < 1000 { format!("0{}", n) }
+    else { format!("{}", n) }
+}
+
+// Pure UTC ISO-8601 formatter (Howard Hinnant civil-from-days), zero subprocesses.
+pub fn iso_from_secs(secs: i64) -> String {
+    if secs <= 0 || secs > 32503680000 {
+        return "1970-01-01T00:00:00.000Z";
+    }
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y = y + 1; }
+    format!("{}-{}-{}T{}:{}:{}.000Z", pad4(y), pad2(m), pad2(d), pad2(hh), pad2(mm), pad2(ss))
+}
+
+pub fn iso_now() -> String {
+    iso_from_secs(std::time::unix_secs())
+}
+
+pub fn jbool(text: String, key: String, dflt: bool) -> bool {
+    if jtrue(text.clone(), key.clone()) { return true; }
+    if jfalse(text, key) { return false; }
+    dflt
 }
 
 #[test]

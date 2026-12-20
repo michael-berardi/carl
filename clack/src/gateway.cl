@@ -1,3 +1,8 @@
+use crate::config;
+use crate::portal_assets;
+use crate::portal;
+use crate::schedules;
+use crate::sandbox;
 // Native multi-threaded HTTP gateway.
 //
 //   GET  /health                 status, version, uptime, pending approvals (no auth)
@@ -83,7 +88,7 @@ pub fn header(head: String, name: String) -> String {
 // Exact bearer check through a constant-time compare. With no CARL_API_TOKEN configured the
 // gateway only ever listens on loopback, so requests are accepted.
 pub fn authorized(head: String) -> bool {
-    let expected = util::env_or("CARL_API_TOKEN", "");
+    let expected = config::api_key();
     if expected.is_empty() {
         return true;
     }
@@ -287,7 +292,7 @@ fn health_body() -> String {
     if util::env_or("CARL_CLACK_TELEGRAM", "") == "1" {
         tg = "true";
     }
-    format!("{{\"status\":\"ok\",\"name\":\"carl-clack\",\"version\":{},\"uptime_secs\":{},\"pending_approvals\":{},\"auth_required\":{},\"telegram\":{}}}",
+    format!("{{\"status\":\"ok\",\"name\":\"carl\",\"version\":{},\"uptime_secs\":{},\"pending_approvals\":{},\"auth_required\":{},\"telegram\":{}}}",
     util::jq(util::version()), uptime, approvals::pending_count(), auth, tg)
 }
 
@@ -319,11 +324,18 @@ fn handle_connection(fd: i64, lock: i64) {
     }
     let method = parts[0].clone();
     let mut path = parts[1].clone();
+    let mut query = String::new();
     let q = path.find("?");
     if q >= 0 {
+        query = path.slice(q + 1, path.len() as i64);
         path = path.slice(0, q);
     }
 
+    if method == "GET" && portal_assets::is_public_asset(path.clone()) {
+        portal::serve_public_asset(fd, path, header(head, "if-none-match"));
+        std::net::close(fd);
+        return;
+    }
     if path == "/health" {
         if method == "GET" {
             std::sync::mutex_lock(lock);
@@ -336,55 +348,58 @@ fn handle_connection(fd: i64, lock: i64) {
         std::net::close(fd);
         return;
     }
-    let mut known = false;
-    if path == "/v1/chat/completions" {
-        known = true;
-    }
-    if path == "/v1/policy/check" {
-        known = true;
-    }
-    if path == "/v1/approvals/request" {
-        known = true;
-    }
-    if path == "/v1/approvals/decide" {
-        known = true;
-    }
     // Auth comes before routing detail so an unauthenticated caller learns nothing more.
     if !authorized(head) {
         respond(fd, 401, error_body("authentication_error", "missing or invalid bearer token"));
         std::net::close(fd);
         return;
     }
-    if !known {
+    if path.starts_with("/carl/") {
+        portal::dispatch(fd, method, path, query, body);
+        std::net::close(fd);
+        return;
+    }
+    if !is_known_v1(path.clone()) {
         respond(fd, 404, error_body("not_found", "no such route"));
         std::net::close(fd);
         return;
     }
-    if method != "POST" {
-        respond(fd, 405, error_body("invalid_request_error", "use POST"));
-        std::net::close(fd);
-        return;
-    }
-    if std::json::parse(body.clone()).is_err() {
-        respond(fd, 400, error_body("invalid_request_error", "body is not valid JSON"));
-        std::net::close(fd);
-        return;
-    }
-
-    if path == "/v1/chat/completions" {
-        handle_chat(fd, body);
-    }
-    else if path == "/v1/policy/check" {
-        let command = util::js(body, "command");
-        respond(fd, 200, policy::classify(command));
-    }
-    else if path == "/v1/approvals/request" {
-        handle_approval_request(fd, body, lock);
-    }
-    else {
-        handle_approval_decide(fd, body, lock);
-    }
+    dispatch_v1(fd, method, path, body, lock);
     std::net::close(fd);
+}
+
+fn is_known_v1(path: String) -> bool {
+    path == "/v1/chat/completions"
+        || path == "/v1/policy/check"
+        || path == "/v1/approvals/request"
+        || path == "/v1/approvals/decide"
+        || path == "/v1/status"
+        || path == "/v1/schedules"
+        || path.starts_with("/v1/webhooks/")
+}
+
+fn dispatch_v1(fd: i64, method: String, path: String, body: String, lock: i64) {
+    if path == "/v1/status" {
+        if method != "GET" { respond(fd, 405, error_body("invalid_request_error", "use GET")); return; }
+        let sb = if sandbox::available() { "true" } else { "false" };
+        let st = format!("{{\"ok\":true,\"name\":\"carl\",\"version\":{},\"pending_approvals\":{},\"schedules\":{},\"sandbox\":{}}}", util::jq(util::version()), approvals::pending_count(), schedules::count(), sb);
+        respond(fd, 200, st);
+        return;
+    }
+    if path == "/v1/schedules" {
+        if method != "GET" { respond(fd, 405, error_body("invalid_request_error", "use GET")); return; }
+        respond(fd, 200, schedules::load_all());
+        return;
+    }
+    if method != "POST" { respond(fd, 405, error_body("invalid_request_error", "use POST")); return; }
+    if std::json::parse(body.clone()).is_err() { respond(fd, 400, error_body("invalid_request_error", "body is not valid JSON")); return; }
+    if path == "/v1/chat/completions" { handle_chat(fd, body); }
+    else if path == "/v1/policy/check" { respond(fd, 200, policy::classify(util::js(body, "command"))); }
+    else if path == "/v1/approvals/request" { handle_approval_request(fd, body, lock); }
+    else if path.starts_with("/v1/webhooks/") {
+        let source = path.slice(13, path.len());
+        respond(fd, 202, format!("{{\"ok\":true,\"accepted\":true,\"source\":{},\"bytes\":{}}}", util::jq(source), body.len()));
+    } else { handle_approval_decide(fd, body, lock); }
 }
 
 // Worker thread: `arg` packs the listener fd and the shared mutex id.
@@ -442,9 +457,15 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         return 1;
     }
     std::env::set_var("CARL_CLACK_STARTED_AT", format!("{}", std::time::unix_secs()));
+    std::env::set_var("CARL_STARTED_AT_ISO", util::iso_now());
+    std::env::set_var("CARL_ACTIVE_PORT", format!("{}", port));
     if telegram_on {
         std::env::set_var("CARL_CLACK_TELEGRAM", "1");
+        std::env::set_var("CARL_TELEGRAM_ACTIVE", "1");
+    } else {
+        std::env::set_var("CARL_TELEGRAM_ACTIVE", "0");
     }
+    config::append_log("info", format!("gateway listening on http://{}:{}", host, port));
 
     if telegram_on {
         if once {
@@ -457,7 +478,7 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         util::note(format!("could not listen on {}:{}", host, port));
         return 1;
     }
-    println!("carl-clack {} gateway listening on http://{}:{}", util::version(), host, port);
+    println!("carl {} gateway listening on http://{}:{}", util::version(), host, port);
     std::io::flush();
 
     if once {
@@ -473,6 +494,9 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
 
     if telegram_on {
         let _ = std::thread::spawn(telegram::poll_forever, lock);
+    }
+    if util::env_or("CARL_DISABLE_SCHEDULER", "") != "1" {
+        let _ = std::thread::spawn(schedules::tick_loop, 0);
     }
     let workers = util::clamp_i64(util::env_i64("CARL_WORKERS", 8), 1, 64);
     let arg = listener * 4096 + lock;
