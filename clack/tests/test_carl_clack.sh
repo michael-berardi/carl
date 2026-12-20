@@ -102,7 +102,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl-clack"
-check "clack.toml version" "$toml_version" "0.31.0"
+check "clack.toml version" "$toml_version" "0.31.2"
 check "--version" "$("$BIN" --version)" "carl-clack $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl-clack gateway [--host 127.0.0.1] [--port 8787] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"

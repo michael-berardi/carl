@@ -2,7 +2,7 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "0.31.0"
+    "0.31.2"
 }
 
 pub fn note(msg: String) {
