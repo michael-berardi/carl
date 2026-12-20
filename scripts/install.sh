@@ -93,10 +93,10 @@ main() {
   rm -rf "$DEST"
   mv "$STAGE" "$DEST"
 
-  ln -sfn "$DEST" "$APP/current.new.$$"
-  mv -f "$APP/current.new.$$" "$APP/current"
-  ln -sfn "$APP/current/carl" "$BIN_DIR/carl.new.$$"
-  mv -f "$BIN_DIR/carl.new.$$" "$BIN_DIR/carl"
+  # Replace directory symlink safely on both BSD/macOS and GNU/Linux
+  # (`mv -f` onto a symlink-to-dir moves inside the target dir on BSD).
+  ln -sfn "$DEST" "$APP/current"
+  ln -sfn "$APP/current/carl" "$BIN_DIR/carl"
 
   INSTALLED="$("$BIN_DIR/carl" --version)"
   say "Installed $INSTALLED -> $BIN_DIR/carl (zero Node.js runtime)"
