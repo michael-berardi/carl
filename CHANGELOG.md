@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.17 (2026-12-19)
+
+- **Update `gauss-harness` to Gauss 1.0.0**: Antigravity ACP failure status banners (including after thinking/token usage, multiline, and trailing banners) are now buffered before `onDelta` and rejected cleanly with structured HTTP status so they never stream unredacted or block Carl fallback routing; ACP history replay preserves the original operator goal, constraints, and atomic tool groups within budget; premature upstream EOF gets bounded pre-output retry (standing aside whenever Carl's `onProviderError` handles fallback); USAP workers retain partial progress on terminal failures; in-memory `persistSession: false` agents omit nonexistent `$GAUSS_TRANSCRIPT` references and strip inherited env vars; bash byte caps and large-spill reporting are strict across all paths; Finish Guard, session GC, and TUI rendering hardened.
+
 ## 0.30.16 (2026-12-19)
 
 - **Telegram logs identify the affected bot.** Shared gateway logs now show the agent and, once connected, the bot username. Poll failures report the attempt, error code, poll duration and retry delay. Recovery reports the failure count, poll duration and time since the first failure, without exposing request URLs or message bodies.
