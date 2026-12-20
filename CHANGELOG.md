@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.2 (2026-12-20)
+
+- **Update bundled Gauss harness to `v2.1.1`**: picks up fresh-session `GAUSS_TRANSCRIPT` isolation, resize-safe TUI redraw & 1-line collapsed completed TODOs, live mid-turn steering queue, and UltraTerm UI Mode JSONL transcript support (`196 proved / 0 unproved` contracts).
+
 ## 1.0.1 (2026-12-20)
 
 - **Update bundled Gauss harness to `v2.1.0`**: tracks Gauss `2.1.0` (Node-identical native Clack TUI, full CLI & `~/.config/gauss/config.json` parity, `182 proved / 0 unproved` contracts, `3.4 ms` startup).
