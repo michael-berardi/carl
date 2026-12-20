@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 0.30.16 (2026-12-19)
+
+- **Telegram logs identify the affected bot.** Shared gateway logs now show the agent and, once connected, the bot username. Poll failures report the attempt, error code, poll duration and retry delay. Recovery reports the failure count, poll duration and time since the first failure, without exposing request URLs or message bodies.
+- **Telegram reconnects faster after a brief drop.** A reset before sending or a connection timeout gets one retry after 250–500 ms. After any failed poll, Carl checks for recovery with a one-second poll, then resumes normal 50-second polling on success. A single drop still does not show as an outage, and repeated failures still back off.
+
 ## 0.30.15 (2026-12-19)
 
 - **Update `gauss-harness` to Gauss 0.11.12**: rejects truncated OpenAI tool calls before execution, preserves completed tool results across rejected transcript edit rollbacks, guards overlapping turns on one agent, caps bash output spills (32 MiB default) and avoids writing tiny files for short commands, adds safe background cleanup of old inactive session `out/` folders and stale temp dirs (preserving in-memory `persistSession: false` mode), writes `todo.json` atomically, improves USAP/provider process lifecycle and cache locking, and speeds up incremental TUI rendering.
