@@ -1,4 +1,6 @@
 <p align="center">
+
+> **Native Clack v0.3.0 Build (`carl-clack`):** Available in [`clack/`](clack/) and [release `v0.31.0-clack`](https://github.com/michael-berardi/carl/releases/tag/v0.31.0-clack) — zero Node.js dependency, **282 KiB** signed arm64 binary, **5.03 ms** startup (**16.7× faster** than Node), **5.86 MiB** peak RSS (**10.2× less memory**), native Telegram tap-to-approve gateway, multi-threaded HTTP/1.1 API, and contract-verified policy guard (`141/141` tests passing).
   <a href="https://paretocybernetics.com/projects/carl/"><img src="docs/assets/banner.png" alt="Carl: message your AI agents, approve the risky part with a tap" width="100%"></a>
 </p>
 
