@@ -1,0 +1,5 @@
+[package]
+name = "carl-clack"
+version = "0.31.0"
+entry = "src/main.cl"
+crate_type = "bin"

@@ -1,0 +1,514 @@
+// Native multi-threaded HTTP gateway.
+//
+//   GET  /health                 status, version, uptime, pending approvals (no auth)
+//   POST /v1/chat/completions    OpenAI-compatible; forwards to the Gauss runner
+//   POST /v1/policy/check        {"command"} -> {"decision","reason","risk"}
+//   POST /v1/approvals/request   {"chat_id","command","ttl_secs"?} -> approval + token
+//   POST /v1/approvals/decide    {"approval_id","chat_id","token","decision"} -> result
+//
+// When CARL_API_TOKEN is set, every /v1 route needs "Authorization: Bearer <token>".
+// The gateway binds 127.0.0.1 unless another host is asked for, and refuses a
+// non-loopback bind without a token.
+
+fn status_text(code: i64) -> String {
+    if code == 200 {
+        return "OK";
+    }
+    if code == 400 {
+        return "Bad Request";
+    }
+    if code == 401 {
+        return "Unauthorized";
+    }
+    if code == 403 {
+        return "Forbidden";
+    }
+    if code == 404 {
+        return "Not Found";
+    }
+    if code == 405 {
+        return "Method Not Allowed";
+    }
+    if code == 409 {
+        return "Conflict";
+    }
+    if code == 410 {
+        return "Gone";
+    }
+    if code == 413 {
+        return "Payload Too Large";
+    }
+    if code == 502 {
+        return "Bad Gateway";
+    }
+    "Internal Server Error"
+}
+
+fn respond(fd: i64, code: i64, body: String) {
+    let mut extra = String::new ();
+    if code == 401 {
+        extra = "WWW-Authenticate: Bearer\r\n";
+    }
+    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+    code, status_text(code), body.len() as i64, extra);
+    let _ = std::net::write(fd, format!("{}{}", head, body));
+}
+
+fn error_body(kind: String, message: String) -> String {
+    format!("{{\"error\":{{\"type\":{},\"message\":{}}}}}", util::jq(kind), util::jq(message))
+}
+
+// Value of a request header (name compared case-insensitively); "" when absent.
+pub fn header(head: String, name: String) -> String {
+    let want = name.to_lower();
+    let mut value = String::new ();
+    let mut first = true;
+    for line in head.split("\r\n") {
+        if first {
+            first = false;
+        } else {
+            let colon = line.find(":");
+            if colon > 0 {
+                if line.slice(0, colon).trim().to_lower() == want {
+                    if value.is_empty() {
+                        value = line.slice(colon + 1, line.len() as i64).trim();
+                    }
+                }
+            }
+        }
+    }
+    value
+}
+
+// Exact bearer check through a constant-time compare. With no CARL_API_TOKEN configured the
+// gateway only ever listens on loopback, so requests are accepted.
+pub fn authorized(head: String) -> bool {
+    let expected = util::env_or("CARL_API_TOKEN", "");
+    if expected.is_empty() {
+        return true;
+    }
+    let h = header(head, "authorization");
+    if (h.len() as i64) < 8 {
+        return false;
+    }
+    if h.slice(0, 7).to_lower() != "bearer " {
+        return false;
+    }
+    let presented = h.slice(7, h.len() as i64).trim();
+    if presented.is_empty() {
+        return false;
+    }
+    util::ct_eq(presented, expected)
+}
+
+// Reads one HTTP request (headers plus Content-Length body). Returns "" when the request is
+// malformed, and "!too-large" when it exceeds 1 MiB.
+fn read_request(fd: i64) -> String {
+    let mut buf = String::new ();
+    let mut head_end: i64 = -1;
+    let mut need: i64 = -1;
+    let mut rounds: i64 = 0;
+    while rounds < 4096 {
+        rounds = rounds + 1;
+        let chunk = std::net::read(fd, 65536);
+        if chunk.is_empty() {
+            break;
+        }
+        buf = format!("{}{}", buf, chunk);
+        if (buf.len() as i64) > 1048576 {
+            return "!too-large";
+        }
+        if head_end < 0 {
+            head_end = buf.find("\r\n\r\n");
+            if head_end >= 0 {
+                let cl = header(buf.slice(0, head_end), "content-length");
+                need = 0;
+                if !cl.is_empty() {
+                    let p = cl.parse_i64();
+                    if !p.is_ok() {
+                        return "";
+                    }
+                    need = p.unwrap();
+                    if need < 0 {
+                        return "";
+                    }
+                    if need > 1048576 {
+                        return "!too-large";
+                    }
+                }
+            }
+        }
+        if head_end >= 0 {
+            if (buf.len() as i64) >= head_end + 4 + need {
+                break;
+            }
+        }
+    }
+    if head_end < 0 {
+        return "";
+    }
+    if (buf.len() as i64) < head_end + 4 + need {
+        return "";
+    }
+    buf
+}
+
+// Text of one chat message: a plain string, or the text parts of a content array.
+fn message_text(msg: String) -> String {
+    let direct = util::js(msg.clone(), "content");
+    if !direct.is_empty() {
+        return direct;
+    }
+    let parts = util::jsub(msg, "content");
+    let n = util::jarr_len(parts.clone());
+    let mut out = String::new ();
+    let mut i: i64 = 0;
+    while i < n {
+        let t = util::js(util::jarr_item(parts.clone(), i), "text");
+        if !t.is_empty() {
+            if out.is_empty() {
+                out = t;
+            } else {
+                out = format!("{}\n{}", out, t);
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// Flattens OpenAI-style messages into one prompt. A single message is passed through as is.
+pub fn prompt_from_messages(body: String) -> String {
+    let messages = util::jsub(body, "messages");
+    let n = util::jarr_len(messages.clone());
+    if n == 1 {
+        return message_text(util::jarr_item(messages, 0));
+    }
+    let mut out = String::new ();
+    let mut i: i64 = 0;
+    while i < n {
+        let m = util::jarr_item(messages.clone(), i);
+        let text = message_text(m.clone());
+        if !text.is_empty() {
+            let mut role = util::js(m, "role");
+            if role.is_empty() {
+                role = "user";
+            }
+            if out.is_empty() {
+                out = format!("{}: {}", role, text);
+            } else {
+                out = format!("{}\n\n{}: {}", out, role, text);
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn handle_chat(fd: i64, body: String) {
+    if std::json::parse(body.clone()).is_err() {
+        respond(fd, 400, error_body("invalid_request_error", "body is not valid JSON"));
+        return;
+    }
+    let prompt = prompt_from_messages(body.clone());
+    if prompt.trim().is_empty() {
+        respond(fd, 400, error_body("invalid_request_error", "messages must contain text"));
+        return;
+    }
+    let r = runner::run_prompt(prompt, util::js(body.clone(), "model"));
+    if !util::jtrue(r.clone(), "ok") {
+        respond(fd, 502, error_body("runner_error", util::js(r, "error")));
+        return;
+    }
+    let text = util::js(r.clone(), "text");
+    let model = util::js(r, "model");
+    let created = std::time::unix_secs();
+    let id = format!("chatcmpl-{}", std::crypto::sha256::str(format!("{}|{}", std::time::monotonic_ns(), text)).slice(0, 24));
+    if util::jtrue(body, "stream") {
+        let chunk = format!("{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}]}}",
+        util::jq(id), created, util::jq(model), util::jq(text));
+        let _ = std::net::write(fd, format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n", chunk));
+        return;
+    }
+    respond(fd, 200, format!("{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}}}",
+    util::jq(id), created, util::jq(model), util::jq(text)));
+}
+
+fn handle_approval_request(fd: i64, body: String, lock: i64) {
+    let chat_id = util::js(body.clone(), "chat_id");
+    let command = util::js(body.clone(), "command");
+    let ttl = util::ji(body, "ttl_secs", util::env_i64("CARL_APPROVAL_TTL_SECS", approvals::DEFAULT_TTL));
+    std::sync::mutex_lock(lock);
+    let res = approvals::request_approval(chat_id, command, ttl);
+    std::sync::mutex_unlock(lock);
+    respond(fd, util::ji(res.clone(), "http", 500), res);
+}
+
+fn handle_approval_decide(fd: i64, body: String, lock: i64) {
+    let id = util::js(body.clone(), "approval_id");
+    let chat_id = util::js(body.clone(), "chat_id");
+    let token = util::js(body.clone(), "token");
+    let decision = util::js(body.clone(), "decision");
+    // Verification and single-use consumption happen under the lock; the run does not.
+    std::sync::mutex_lock(lock);
+    let res = approvals::decide_approval(id.clone(), chat_id.clone(), token, decision);
+    std::sync::mutex_unlock(lock);
+    let status = util::js(res.clone(), "status");
+    if status != "approved" {
+        respond(fd, util::ji(res.clone(), "http", 500), res);
+        return;
+    }
+    let command = util::js(res, "command");
+    if util::jfalse(body, "execute") {
+        respond(fd, 200, format!("{{\"ok\":true,\"status\":\"approved\",\"approval_id\":{},\"chat_id\":{},\"command\":{},\"executed\":false}}",
+        util::jq(id), util::jq(chat_id), util::jq(command)));
+        return;
+    }
+    let run = approvals::execute(command.clone());
+    let mut executed = "true";
+    if util::jfalse(run.clone(), "executed") {
+        executed = "false";
+    }
+    respond(fd, 200, format!("{{\"ok\":true,\"status\":\"approved\",\"approval_id\":{},\"chat_id\":{},\"command\":{},\"executed\":{},\"exit_code\":{},\"output\":{},\"error\":{}}}",
+    util::jq(id), util::jq(chat_id), util::jq(command), executed, util::ji(run.clone(), "exit_code", -1), util::jq(util::js(run.clone(), "output")), util::jq(util::js(run, "error"))));
+}
+
+fn health_body() -> String {
+    let started = util::env_i64("CARL_CLACK_STARTED_AT", std::time::unix_secs());
+    let mut uptime = std::time::unix_secs() - started;
+    if uptime < 0 {
+        uptime = 0;
+    }
+    let mut auth = "false";
+    if !util::env_or("CARL_API_TOKEN", "").is_empty() {
+        auth = "true";
+    }
+    let mut tg = "false";
+    if util::env_or("CARL_CLACK_TELEGRAM", "") == "1" {
+        tg = "true";
+    }
+    format!("{{\"status\":\"ok\",\"name\":\"carl-clack\",\"version\":{},\"uptime_secs\":{},\"pending_approvals\":{},\"auth_required\":{},\"telegram\":{}}}",
+    util::jq(util::version()), uptime, approvals::pending_count(), auth, tg)
+}
+
+fn handle_connection(fd: i64, lock: i64) {
+    let raw = read_request(fd);
+    if raw == "!too-large" {
+        respond(fd, 413, error_body("invalid_request_error", "request is larger than 1 MiB"));
+        std::net::close(fd);
+        return;
+    }
+    if raw.is_empty() {
+        respond(fd, 400, error_body("invalid_request_error", "malformed HTTP request"));
+        std::net::close(fd);
+        return;
+    }
+    let head_end = raw.find("\r\n\r\n");
+    let head = raw.slice(0, head_end);
+    let body = raw.slice(head_end + 4, raw.len() as i64);
+    let mut request_line = head.clone();
+    let eol = head.find("\r\n");
+    if eol >= 0 {
+        request_line = head.slice(0, eol);
+    }
+    let parts = request_line.split(" ");
+    if parts.len() < 2 {
+        respond(fd, 400, error_body("invalid_request_error", "malformed request line"));
+        std::net::close(fd);
+        return;
+    }
+    let method = parts[0].clone();
+    let mut path = parts[1].clone();
+    let q = path.find("?");
+    if q >= 0 {
+        path = path.slice(0, q);
+    }
+
+    if path == "/health" {
+        if method == "GET" {
+            std::sync::mutex_lock(lock);
+            let h = health_body();
+            std::sync::mutex_unlock(lock);
+            respond(fd, 200, h);
+        } else {
+            respond(fd, 405, error_body("invalid_request_error", "use GET"));
+        }
+        std::net::close(fd);
+        return;
+    }
+    let mut known = false;
+    if path == "/v1/chat/completions" {
+        known = true;
+    }
+    if path == "/v1/policy/check" {
+        known = true;
+    }
+    if path == "/v1/approvals/request" {
+        known = true;
+    }
+    if path == "/v1/approvals/decide" {
+        known = true;
+    }
+    // Auth comes before routing detail so an unauthenticated caller learns nothing more.
+    if !authorized(head) {
+        respond(fd, 401, error_body("authentication_error", "missing or invalid bearer token"));
+        std::net::close(fd);
+        return;
+    }
+    if !known {
+        respond(fd, 404, error_body("not_found", "no such route"));
+        std::net::close(fd);
+        return;
+    }
+    if method != "POST" {
+        respond(fd, 405, error_body("invalid_request_error", "use POST"));
+        std::net::close(fd);
+        return;
+    }
+    if std::json::parse(body.clone()).is_err() {
+        respond(fd, 400, error_body("invalid_request_error", "body is not valid JSON"));
+        std::net::close(fd);
+        return;
+    }
+
+    if path == "/v1/chat/completions" {
+        handle_chat(fd, body);
+    }
+    else if path == "/v1/policy/check" {
+        let command = util::js(body, "command");
+        respond(fd, 200, policy::classify(command));
+    }
+    else if path == "/v1/approvals/request" {
+        handle_approval_request(fd, body, lock);
+    }
+    else {
+        handle_approval_decide(fd, body, lock);
+    }
+    std::net::close(fd);
+}
+
+// Worker thread: `arg` packs the listener fd and the shared mutex id.
+fn worker(arg: i64) -> i64 {
+    let listener = arg / 4096;
+    let lock = arg % 4096;
+    while true {
+        let fd = std::net::tcp_accept(listener);
+        if fd < 0 {
+            std::time::sleep_ms(50);
+        } else {
+            handle_connection(fd, lock);
+        }
+    }
+    0
+}
+
+// Runs the gateway. Returns a process exit code.
+pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
+    if port < 1 {
+        util::note("port must be between 1 and 65535");
+        return 2;
+    }
+    if port > 65535 {
+        util::note("port must be between 1 and 65535");
+        return 2;
+    }
+    if !util::is_loopback(host.clone()) {
+        if util::env_or("CARL_API_TOKEN", "").is_empty() {
+            util::note(format!("refusing to bind {} without CARL_API_TOKEN: a non-loopback gateway must require a bearer token", host));
+            return 2;
+        }
+        util::note(format!("warning: binding {} exposes the gateway beyond this machine", host));
+    }
+    if telegram_on {
+        if telegram::token().is_empty() {
+            util::note("--telegram needs CARL_TELEGRAM_BOT_TOKEN");
+            return 2;
+        }
+        if telegram::allowed_count() == 0 {
+            util::note("warning: CARL_ALLOWED_CHAT_IDS is empty, so every chat is ignored");
+        }
+    }
+    if !approvals::init() {
+        util::note(format!("state directory is not writable: {}", util::state_dir()));
+        return 1;
+    }
+    let lock = std::sync::mutex_new();
+    if lock < 0 {
+        util::note("could not create a mutex");
+        return 1;
+    }
+    if lock >= 4096 {
+        util::note("could not create a mutex");
+        return 1;
+    }
+    std::env::set_var("CARL_CLACK_STARTED_AT", format!("{}", std::time::unix_secs()));
+    if telegram_on {
+        std::env::set_var("CARL_CLACK_TELEGRAM", "1");
+    }
+
+    if telegram_on {
+        if once {
+            return telegram::run_once(lock);
+        }
+    }
+
+    let listener = std::net::tcp_listen(host.clone(), port);
+    if listener < 0 {
+        util::note(format!("could not listen on {}:{}", host, port));
+        return 1;
+    }
+    println!("carl-clack {} gateway listening on http://{}:{}", util::version(), host, port);
+    std::io::flush();
+
+    if once {
+        let fd = std::net::tcp_accept(listener);
+        if fd < 0 {
+            std::net::close(listener);
+            return 1;
+        }
+        handle_connection(fd, lock);
+        std::net::close(listener);
+        return 0;
+    }
+
+    if telegram_on {
+        let _ = std::thread::spawn(telegram::poll_forever, lock);
+    }
+    let workers = util::clamp_i64(util::env_i64("CARL_WORKERS", 8), 1, 64);
+    let arg = listener * 4096 + lock;
+    let mut handles: Vec<i64> = Vec::new ();
+    let mut i: i64 = 0;
+    while i < workers {
+        handles.push(std::thread::spawn(worker, arg));
+        i = i + 1;
+    }
+    for h in handles {
+        let _ = std::thread::join(h);
+    }
+    0
+}
+
+#[test]
+fn test_header_and_bearer_auth() {
+    let head = "POST /v1/policy/check HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret-value\r\ncontent-LENGTH: 12";
+    assert_eq!(header(head, "Content-Length"), "12");
+    assert_eq!(header(head, "authorization"), "Bearer s3cret-value");
+    assert_eq!(header(head, "x-missing"), "");
+    std::env::set_var("CARL_API_TOKEN", "s3cret-value");
+    assert!(authorized(head));
+    assert!(!authorized("GET / HTTP/1.1\r\nHost: x"));
+    assert!(!authorized("GET / HTTP/1.1\r\nAuthorization: Bearer s3cret-valu"));
+    assert!(!authorized("GET / HTTP/1.1\r\nAuthorization: Bearer s3cret-value-x"));
+    assert!(!authorized("GET / HTTP/1.1\r\nAuthorization: Basic s3cret-value"));
+    assert!(!authorized("GET / HTTP/1.1\r\nAuthorization: Bearer "));
+    std::env::set_var("CARL_API_TOKEN", "");
+    assert!(authorized("GET / HTTP/1.1\r\nHost: x"));
+}
+
+#[test]
+fn test_prompt_from_messages() {
+    assert_eq!(prompt_from_messages("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), "hi");
+    assert_eq!(prompt_from_messages("{\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"), "system: be brief\n\nuser: hi");
+    assert_eq!(prompt_from_messages("{\"messages\":\"nope\"}"), "");
+    assert_eq!(prompt_from_messages("{}"), "");
+}
