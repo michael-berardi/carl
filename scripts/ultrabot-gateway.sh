@@ -18,4 +18,6 @@ for line in "${(@f)$(/usr/bin/env)}"; do
 done
 cd "$HOME"
 echo "Carl gateway starting $(/bin/date)"
-exec /usr/bin/env -i "${keep[@]}" "$HOME/.carl/app/current/bin/carl" gateway
+CARL_ENTRY="$HOME/.carl/app/current/bin/carl"
+[[ -x "$CARL_ENTRY" ]] || CARL_ENTRY="$HOME/.carl/app/current/carl"
+exec /usr/bin/env -i "${keep[@]}" "$CARL_ENTRY" gateway

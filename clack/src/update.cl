@@ -37,7 +37,7 @@ fn platform_slug() -> String {
     let os = std::env::os();
     let arch = std::env::arch();
     let os_tag = if os == "macos" { "macos" } else if os == "linux" { "linux" } else { os };
-    let arch_tag = if arch == "aarch64" || arch == "arm64" { "arm64" } else if arch == "x86_64" { "x64" } else { arch };
+    let arch_tag = if arch == "aarch64" || arch == "arm64" { "arm64" } else if arch == "x86_64" { "x86_64" } else { arch };
     format!("{}-{}", os_tag, arch_tag)
 }
 

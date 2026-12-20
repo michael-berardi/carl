@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.3 (2026-12-20)
+
+- **Gauss v2.1.2 alignment**: updated `gauss-harness` pin and lockfile integrity to Gauss `v2.1.2` (live working composer, Escape cancel, semantic resize replay, AGY usage & cost telemetry).
+- **Packaging & updater consistency**: synchronized root `clack.toml` and `clack/clack.toml` versions (`1.0.3`), aligned `clack/src/update.cl` `x86_64` slug with `scripts/build-release.sh`, and updated `scripts/ultrabot-gateway.sh` to support both native `current/carl` and Node `current/bin/carl` entrypoints.
+
 ## 1.0.2 (2026-12-20)
 
 - **Update bundled Gauss harness to `v2.1.1`**: picks up fresh-session `GAUSS_TRANSCRIPT` isolation, resize-safe TUI redraw & 1-line collapsed completed TODOs, live mid-turn steering queue, and UltraTerm UI Mode JSONL transcript support (`196 proved / 0 unproved` contracts).
