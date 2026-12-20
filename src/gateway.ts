@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { assistantText, Brain, listSessionFiles, transcriptEntries } from "./brain.ts";
 import { chunkMarkdown } from "./channels/format.ts";
 import { TelegramChannel } from "./channels/telegram.ts";
-import { TelegramError } from "./channels/telegram-api.ts";
+import { TelegramError, telegramErrorSummary } from "./channels/telegram-api.ts";
 import { type CarlConfig, ensureHome, secret } from "./config.ts";
 import { Log } from "./log.ts";
 import { Asks, moduleAskTools } from "./asks.ts";
@@ -399,7 +399,7 @@ export class Gateway {
       return `Delivered (${sent.length} message${sent.length === 1 ? "" : "s"}).`;
     } catch (e) {
       const unknown = e instanceof TelegramError && e.status === "unknown";
-      this.log.error(unknown ? "outbound message outcome unknown; held for reconciliation" : "outbound message delivery failed", { chatId, error: (e as Error).message, chunksSent });
+      this.log.error(unknown ? "outbound message outcome unknown; held for reconciliation" : "outbound message delivery failed", { agent: this.cfg.name, chatId, error: telegramErrorSummary(e), chunksSent });
       // Only what did not go out is queued: chunks Telegram already took are not sent twice.
       this.telegram!.enqueue(chatId, chunkMarkdown(text).slice(chunksSent), threadId, e);
       // Say what already went out, so a caller with a partial delivery never resends the whole text.

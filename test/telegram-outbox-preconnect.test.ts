@@ -162,6 +162,7 @@ test("an ambiguous post-send failure is never retried and keeps its cause detail
   assert.equal(attempts, 1, "an ambiguous post-send failure is never retried");
   assert.ok(err instanceof TelegramError);
   assert.equal(err.status, "unknown");
+  assert.equal(err.causeCode, "UND_ERR_SOCKET");
   assert.match(err.message, /UND_ERR_SOCKET: other side closed/);
 });
 
@@ -174,6 +175,7 @@ test("sendMessage failing during a real TLS handshake is a plain failure (not un
   tlsRst.close();
   assert.ok(err instanceof TelegramError);
   assert.equal(err.status, "failed");
+  assert.equal(err.causeCode, "PRE_SEND_ECONNRESET");
   assert.match(err.message, /PRE_SEND_ECONNRESET: not sent/);
 });
 
@@ -186,6 +188,7 @@ test("gateway queues only the unsent chunks when a later chunk fails", async (t)
   const ch = new TelegramChannel(cfg, token, {} as any, new Log(undefined));
   t.after(async () => { await ch.stop(); rmSync(home, { recursive: true, force: true }); });
   gw.telegram = ch;
+  const errors = t.mock.method(gw.log, "error", () => {});
   let calls = 0;
   t.mock.method(ch.api, "sendMessage", async () => {
     calls++;
@@ -196,6 +199,7 @@ test("gateway queues only the unsent chunks when a later chunk fails", async (t)
   const chunks = chunkMarkdown(text);
   assert.equal(chunks.length, 2, "the fixture is two Telegram chunks");
   const out = await (gw as any).sendTelegramText(1, text);
+  assert.equal(errors.mock.calls[0].arguments[1]?.agent, cfg.name);
   assert.match(out, /1 part already delivered; .*queued for retry/);
   const queued = JSON.parse(readFileSync(join(home, "state", "outbox.json"), "utf8"));
   assert.equal(queued.length, 1);

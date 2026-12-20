@@ -224,7 +224,7 @@ function attemptRow(method: string, body: Record<string, unknown>, result: unkno
   // Only an explicitly supplied CLI envelope may replace default provenance.
   Object.assign(row, origin);
   const cleaned = redact(row) as Record<string, unknown>;
-  const masked = JSON.stringify(row) !== JSON.stringify(cleaned);
+  const masked = outcome?.errorMasked === true || JSON.stringify(row) !== JSON.stringify(cleaned);
   return { ...cleaned, masked, exact: !masked };
 }
 

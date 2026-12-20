@@ -100,20 +100,17 @@ function classifyPreConnect(error: unknown, depth: number, seen: Set<object>): s
   return classifyPreConnect(e.cause, depth + 1, seen);
 }
 
-/** Concise cause detail for a fetch failure, so the log does not stop at a bare "fetch failed". */
-function fetchCauseDetail(error: unknown): string | undefined {
-  for (let e: any = (error as any)?.cause, depth = 0; e && depth < 4; e = e.cause, depth++) {
-    const code = typeof e.code === "string" && e.code ? e.code : undefined;
-    const message = typeof e.message === "string" && e.message.trim() ? e.message.trim() : undefined;
-    let detail: string | undefined;
-    if (code && message && !message.includes(code)) detail = `${code}: ${message}`;
-    else if (message) detail = message;
-    else if (code) detail = code;
-    else if (Array.isArray(e.errors) && e.errors.length) {
-      const inner = e.errors.map((x: any) => x?.code || x?.message).filter(Boolean).slice(0, 3).join(", ");
-      if (inner) detail = inner;
-    }
-    if (detail) return detail.replace(/\/bot\d+:[\w-]+/g, "/bot[REDACTED]").slice(0, 200);
+// Only classified codes belong in diagnostics. Transport messages (even JSON parse errors)
+// can include request URLs, credentials or response bodies. A post-send code is NOT proof of non-delivery.
+const NETWORK_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
+function networkCauseCode(error: unknown, unsent?: string): string | undefined {
+  if (unsent) {
+    if (PRE_CONNECT_CODES.has(unsent) || unsent === "TLS_HANDSHAKE_DISCONNECTED") return unsent;
+    const code = unsent.replace(/^(?:connect:|getaddrinfo:|PRE_SEND_)/, "");
+    return NETWORK_CODES.has(code) ? unsent : "PRE_SEND";
+  }
+  for (let e: any = error, depth = 0; e && depth < 5; e = e.cause, depth++) {
+    if (NETWORK_CODES.has(e.code)) return e.code;
   }
   return undefined;
 }
@@ -125,15 +122,25 @@ export class TelegramError extends Error {
   readonly description: string;
   readonly retryAfter?: number;
   readonly status: "failed" | "unknown";
+  /** Diagnostics only: only status (not this code) tells whether a mutation may be replayed. */
+  readonly causeCode?: string;
   requestId?: string;
-  constructor(method: string, code: number, description: string, retryAfter?: number, status: "failed" | "unknown" = code === 0 || code >= 500 ? "unknown" : "failed") {
+  constructor(method: string, code: number, description: string, retryAfter?: number,
+    status: "failed" | "unknown" = code === 0 || code >= 500 ? "unknown" : "failed", causeCode?: string) {
     super(`Telegram ${method} failed (${code}): ${description}`);
     this.method = method;
     this.code = code;
     this.description = description;
     this.retryAfter = retryAfter;
     this.status = status;
+    this.causeCode = causeCode;
   }
+}
+
+/** Shared gateway logs and status must not echo transport exceptions or Telegram response text. */
+export function telegramErrorSummary(error: unknown): string {
+  if (!(error instanceof TelegramError)) return "unexpected error";
+  return `Telegram ${error.method} failed (${error.code})${error.causeCode ? `: ${error.causeCode}` : ""}`;
 }
 
 export interface TgUser { id: number; is_bot: boolean; first_name?: string; last_name?: string; username?: string }
@@ -171,6 +178,8 @@ export interface TelegramOutcome {
   status: "delivered" | "failed" | "unknown";
   error: string | null;
   unchanged?: true;
+  /** A transport error was already summarized before the receipt writer saw it. */
+  errorMasked?: true;
 }
 
 // Internal signal: Telegram has confirmed that this edit's requested state already exists.
@@ -221,7 +230,9 @@ export class TelegramApi {
         return result;
       }
       if (e instanceof TelegramError) e.requestId = requestId;
-      outcome = { requestId, status: e instanceof TelegramError ? e.status : "unknown", error: e instanceof Error ? e.message : String(e) };
+      outcome = e instanceof TelegramError
+        ? { requestId, status: e.status, error: e.message, ...(e.code === 0 ? { errorMasked: true } : {}) }
+        : { requestId, status: "unknown", error: "unexpected error", errorMasked: true };
       throw e;
     } finally {
       if (!READ_METHODS.has(method)) {
@@ -235,15 +246,17 @@ export class TelegramApi {
     const retries = Math.max(0, Math.min(5, Math.trunc(opts.retries ?? 2) || 0));
     const read = READ_METHODS.has(method);
     for (let attempt = 0; ; attempt++) {
-      if (opts.signal?.aborted) throw new TelegramError(method, 0, "cancelled before request", undefined, "failed");
+      if (opts.signal?.aborted) throw new TelegramError(method, 0, "cancelled before request", undefined, "failed", "ABORTED");
       let res: Response;
       let json: { ok?: boolean; result?: T; error_code?: number; description?: string; parameters?: { retry_after?: number } };
+      const timeout = AbortSignal.timeout(opts.timeoutMs ?? 30_000);
+      const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
       try {
         res = await fetch(`${this.base}/${method}`, {
           method: "POST",
           headers: form ? undefined : { "content-type": "application/json" },
           body: form ?? JSON.stringify(body),
-          signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 30_000)]) : AbortSignal.timeout(opts.timeoutMs ?? 30_000),
+          signal,
         });
         const value: unknown = await res.json();
         json = value && typeof value === "object" ? value : {};
@@ -255,14 +268,22 @@ export class TelegramApi {
         const cause = preConnectCause(e);
         const retryable = read || cause !== undefined; // reads may be replayed; a write only when provably not sent
         if (!retryable || opts.signal?.aborted || attempt >= retries) {
-          const detail = cause ? `${cause}: not sent` : fetchCauseDetail(e);
-          throw new TelegramError(method, 0, `network or response error: ${(e as Error).message}${detail ? ` (${detail})` : ""}`, undefined, cause ? "failed" : "unknown");
+          // Check the winning signal, not the exception name: callers can supply their own timeout.
+          const causeCode = signal.aborted
+            ? (timeout.aborted && signal.reason === timeout.reason ? "TIMEOUT" : "ABORTED")
+            : networkCauseCode(e, cause);
+          let detail = cause ? `${causeCode}: not sent` : causeCode;
+          if (causeCode === "UND_ERR_SOCKET" && e instanceof Error && e.cause instanceof Error && e.cause.message === "other side closed") {
+            detail = "UND_ERR_SOCKET: other side closed";
+          }
+          const reason = e instanceof SyntaxError ? "invalid response" : "fetch failed";
+          throw new TelegramError(method, 0, `network or response error: ${reason}${detail ? ` (${detail})` : ""}`, undefined, cause ? "failed" : "unknown", causeCode);
         }
         await sleep(1_000 * 2 ** attempt, opts.signal);
         continue;
       }
       if (res.ok && json.ok === true) return json.result as T;
-      const code = json.error_code ?? res.status;
+      const code = Number.isInteger(json.error_code) ? json.error_code! : res.status;
       if (res.status === 400 && json.ok === false && code === 400 && IDEMPOTENT_EDIT_METHODS.has(method)
           && typeof json.description === "string" && /^(?:bad request:\s*)?message is not modified(?:\b|$)/i.test(json.description)) {
         throw new UnchangedEdit();
@@ -277,14 +298,18 @@ export class TelegramApi {
         continue;
       }
       const unknown = res.status >= 500 || code >= 500 || (res.ok && json.ok !== false);
-      throw new TelegramError(method, code, json.description ?? `unclear response (HTTP ${res.status})`, retryAfter, unknown ? "unknown" : "failed");
+      const description = typeof json.description === "string"
+        ? json.description.replace(/https?:\/\/\S+|\d+:[\w-]{20,}/gi, "[REDACTED]") : `unclear response (HTTP ${res.status})`;
+      throw new TelegramError(method, code, description, retryAfter, unknown ? "unknown" : "failed");
     }
   }
 
   getMe() { return this.call<TgUser>("getMe"); }
 
-  getUpdates(offset: number, signal: AbortSignal) {
-    return this.call<TgUpdate[]>("getUpdates", { offset, timeout: 50, allowed_updates: ["message", "edited_message", "callback_query"] }, { signal, timeoutMs: 65_000, retries: 0 });
+  getUpdates(offset: number, signal: AbortSignal, opts: { timeout?: number; timeoutMs?: number } = {}) {
+    return this.call<TgUpdate[]>("getUpdates", {
+      offset, timeout: opts.timeout ?? 50, allowed_updates: ["message", "edited_message", "callback_query"],
+    }, { signal, timeoutMs: opts.timeoutMs ?? 65_000, retries: 0 });
   }
 
   sendMessage(chatId: number, text: string, o: SendOptions = {}) {

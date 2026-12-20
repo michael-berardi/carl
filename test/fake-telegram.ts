@@ -25,7 +25,9 @@ export class FakeTelegram {
   dropPolls = 0;
   /** When true, sendPhoto answers a 400 refusal (to test the fallback to sendDocument). */
   refusePhoto = false;
-  polls = 0;
+  username = "carl_test_bot";
+  pollBodies: { offset: number; timeout: number }[] = [];
+  get polls() { return this.pollBodies.length; }
   private nextUpdateId = 1;
   private nextMessageId = 1000;
   private waiters: (() => void)[] = [];
@@ -47,12 +49,12 @@ export class FakeTelegram {
         if (method !== "getUpdates") this.calls.push({ method, body, at: Date.now() });
         switch (method) {
           case "getMe":
-            return reply({ id: 1, is_bot: true, first_name: "Carl", username: "carl_test_bot" });
+            return reply({ id: 1, is_bot: true, first_name: "Carl", username: this.username });
           case "getUpdates": {
-            this.polls++;
+            this.pollBodies.push(body);
             if (this.dropPolls > 0) { this.dropPolls--; req.socket.destroy(); return; }
             const deadline = Date.now() + Math.min((body.timeout ?? 0) * 1000, 2_000);
-            while (!this.updates.some((u) => u.update_id >= (body.offset ?? 0)) && Date.now() < deadline) {
+            while (!res.destroyed && !this.updates.some((u) => u.update_id >= (body.offset ?? 0)) && Date.now() < deadline) {
               await new Promise<void>((r) => { this.waiters.push(r); setTimeout(r, 100); });
             }
             return reply(this.updates.filter((u) => u.update_id >= (body.offset ?? 0)));

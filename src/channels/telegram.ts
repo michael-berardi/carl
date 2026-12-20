@@ -19,7 +19,7 @@ import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import { chunkMarkdown, escapeHtml, htmlToPlain, markdownToTelegramHtml, visibleControls } from "./format.ts";
 import { couldBeSilentReply, isSilentReply, safeSliceHead, safeSliceTail, safeSplitIndex } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
-import { type InlineButton, TelegramApi, TelegramError, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
+import { type InlineButton, TelegramApi, TelegramError, telegramErrorSummary, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
 
 interface OutboxItem { id: string; chatId: number; threadId?: number; chunks: string[]; firstAt: number; attempts: number; lastError?: string; status?: "unknown"; requestId?: string; unknownNoticeAttempted?: boolean; editMessageId?: number; nextAt?: number }
 
@@ -42,8 +42,13 @@ export const POLL_FAILURES_BEFORE_RETRYING = 2;
  * clears the moment the link returns, so it backs off to 10s at most: a minute-long wait would leave the channel "Connecting"
  * long after the network is back. Server-side errors (429, 5xx) keep the longer 60s cap so we do not hammer Telegram.
  */
-export function pollBackoffMs(failures: number, err?: unknown): number {
-  const cap = err instanceof TelegramError && err.code === 0 ? 10_000 : 60_000;
+export function pollBackoffMs(failures: number, err?: unknown, random = Math.random): number {
+  const network = err instanceof TelegramError && err.code === 0;
+  // Only a proven pre-send reset or connect timeout gets one fast, staggered retry.
+  if (network && failures === 1 && (err.causeCode === "PRE_SEND_ECONNRESET" || err.causeCode === "UND_ERR_CONNECT_TIMEOUT")) {
+    return 250 + Math.min(250, Math.floor(random() * 251));
+  }
+  const cap = network ? 10_000 : 60_000;
   return Math.min(cap, 1_000 * 2 ** Math.min(failures, 6));
 }
 
@@ -109,13 +114,23 @@ export class TelegramChannel {
 
   private readonly cfg: CarlConfig;
   private readonly brain: Brain;
-  private readonly log: Log;
+  private readonly log: Pick<Log, "info" | "warn" | "error">;
   private readonly ultravox?: Ultravox;
   constructor(cfg: CarlConfig, token: string, brain: Brain, log: Log, ultravox?: Ultravox) {
     this.ultravox = ultravox;
     this.cfg = cfg;
     this.brain = brain;
-    this.log = log;
+    // One gateway log can serve many bots. Resolve the username at log time, after getMe.
+    const scoped = (level: "info" | "warn" | "error") => (msg: string, data?: Record<string, unknown>) => {
+      // Also guard free-form diagnostics (including outbox entries from older versions).
+      const fields: Record<string, unknown> = { agent: this.cfg.name, ...(this.botName ? { bot: this.botName } : {}), ...data };
+      for (const key of ["error", "stderr"]) {
+        const value = fields[key];
+        if (typeof value === "string" && /https?:\/\/|\d+:[\w-]{20,}|\bBearer\s/i.test(value)) fields[key] = "[REDACTED]";
+      }
+      log[level](msg, fields);
+    };
+    this.log = { info: scoped("info"), warn: scoped("warn"), error: scoped("error") };
     this.api = new TelegramApi(token, cfg.telegram.apiBase);
     // Every delivered message (answer, draft frame, edit, deletion) is recorded where `utp ultrabot audit` reads it.
     // The file belongs to UltraTerm, so it is written only for an installation wired to UltraTerm.
@@ -135,8 +150,8 @@ export class TelegramChannel {
   async start(): Promise<void> {
     if (!this.cfg.telegram.allowFrom.length) this.log.warn("telegram.allowFrom is empty: Carl will answer nobody");
     const me = await getMeWithRetry(() => this.api.getMe(), (attempt, error, waitMs) =>
-      this.log.warn("telegram getMe failed; retrying", { attempt, error: error.message, waitMs }));
-    this.botName = me.username ?? "";
+      this.log.warn("telegram getMe failed; retrying", { attempt, error: telegramErrorSummary(error), waitMs }));
+    this.botName = me.username && /^\w+$/.test(me.username) ? me.username : "";
     this.botId = me.id;
     this.log.info("telegram connected", { bot: this.botName });
     const builtin = [
@@ -149,7 +164,7 @@ export class TelegramChannel {
       ["mirror", "Reflect a decision back honestly"],
     ];
     const extra = [...this.commands.entries()].map(([c, v]) => [c, v.help]);
-    await this.api.setMyCommands([...builtin, ...extra].map(([command, description]) => ({ command, description }))).catch((e) => this.log.warn("setMyCommands failed", { error: (e as Error).message }));
+    await this.api.setMyCommands([...builtin, ...extra].map(([command, description]) => ({ command, description }))).catch((e) => this.log.warn("setMyCommands failed", { error: telegramErrorSummary(e) }));
     this.setStatus("connected");
     this.loop = this.poll();
     void this.flushOutbox();
@@ -188,12 +203,18 @@ export class TelegramChannel {
 
   private async poll(): Promise<void> {
     let failures = 0;
+    let streakStart = 0;
     while (!this.abort.signal.aborted) {
+      const started = performance.now();
       try {
-        const updates = await this.api.getUpdates(this.offset, this.abort.signal);
+        // Confirm recovery promptly even on an idle bot, then resume normal long polling.
+        const updates = await this.api.getUpdates(this.offset, this.abort.signal, failures ? { timeout: 1, timeoutMs: 15_000 } : undefined);
         if (failures) {
+          const recovered = performance.now();
           this.setStatus("connected");
-          this.log.info("telegram poll recovered", { afterFailures: failures });
+          this.log.info("telegram poll recovered", {
+            afterFailures: failures, durationMs: Math.round(recovered - started), streakMs: Math.round(recovered - streakStart),
+          });
         }
         failures = 0;
         for (const u of updates) {
@@ -210,26 +231,32 @@ export class TelegramChannel {
             this.enqueueMessage(u.message);
           }
           else if (u.edited_message) this.archive.record(u.edited_message, { edited: true });
-          else if (u.callback_query) void this.onCallback(u.callback_query).catch((e) => this.log.error("callback failed", { error: (e as Error).message }));
+          else if (u.callback_query) void this.onCallback(u.callback_query).catch((e) => this.log.error("callback failed", { error: telegramErrorSummary(e) }));
         }
       } catch (e) {
         if (this.abort.signal.aborted) break;
-        const err = e as TelegramError;
-        if (err instanceof TelegramError && (err.code === 401 || err.code === 404)) {
+        const failed = performance.now();
+        const durationMs = Math.round(failed - started);
+        const err = e instanceof TelegramError ? e : undefined;
+        if (err && (err.code === 401 || err.code === 404)) {
           this.setStatus("fatal", `bot token rejected (${err.code}); fix ${this.cfg.telegram.tokenEnv}`);
-          this.log.error("telegram token rejected; polling stopped", { code: err.code });
+          this.log.error("telegram token rejected; polling stopped", { code: err.code, durationMs });
           return;
         }
+        if (!failures) streakStart = failed;
         failures++;
+        const error = telegramErrorSummary(e);
         // One dropped long poll (a network blip, a sleep/wake) is routine and the next poll usually succeeds: report "retrying"
         // only from the second failure in a row, so UltraTerm does not flash a connection error for a hiccup it would recover from.
-        if (err instanceof TelegramError && err.code === 409) {
+        if (err?.code === 409) {
           this.setStatus("retrying", "another process is polling this bot token (409 conflict)");
         } else if (failures >= POLL_FAILURES_BEFORE_RETRYING) {
-          this.setStatus("retrying", err.message);
+          this.setStatus("retrying", error);
         }
         const wait = pollBackoffMs(failures, err);
-        this.log.warn("telegram poll failed; retrying", { error: err.message, waitMs: wait });
+        this.log.warn("telegram poll failed; retrying", {
+          attempt: failures, ...(err && { errorCode: err.causeCode ?? err.code }), error, durationMs, waitMs: wait,
+        });
         await new Promise<void>((resolve) => {
           const done = () => { clearTimeout(t); this.abort.signal.removeEventListener("abort", done); resolve(); };
           const t = setTimeout(done, wait);
@@ -295,7 +322,7 @@ export class TelegramChannel {
     const handed = new Promise<void>((r) => (done = r));
     const prev = this.chains.get(key) ?? Promise.resolve();
     const next = prev.then(async () => {
-      const handler = this.onMessage(m, done).catch((e) => this.log.error("message handler failed", { error: (e as Error).stack }));
+      const handler = this.onMessage(m, done).catch((e) => this.log.error("message handler failed", { error: telegramErrorSummary(e) }));
       this.handlers.add(handler);
       void handler.finally(() => {
         this.handlers.delete(handler);
@@ -344,14 +371,14 @@ export class TelegramChannel {
       if (!e.resumed && e.chatId > 0 && textOnly && Number.isInteger(messageId) && !toolsRanAfter(this.cfg.home, `telegram:dm:${e.chatId}`, e.text)) {
         this.log.info("resuming a message interrupted by a restart", { chat: e.chatId, message: messageId });
         await this.sendMarkdown(e.chatId, `I restarted while answering this, so I am picking it up again:\n\n> ${excerpt.replace(/\n/g, " ")}`, { threadId: e.threadId })
-          .catch((err) => this.log.warn("cannot announce a resumed message", { error: (err as Error).message }));
+          .catch((err) => this.log.warn("cannot announce a resumed message", { error: telegramErrorSummary(err) }));
         this.markInflight(id);
         this.enqueueMessage({ message_id: messageId, date: Math.floor(Date.now() / 1000), chat: { id: e.chatId, type: "private" }, from: { id: e.chatId, is_bot: false, first_name: "" }, text: e.text } as TgMessage);
         this.markInflight(id, { chatId: e.chatId, threadId: e.threadId, text: e.text, resumed: true });
         continue;
       }
       await this.sendMarkdown(e.chatId, `I restarted while working on this, so it did not finish:\n\n> ${excerpt.replace(/\n/g, " ")}\n\nSend it again if it still matters.`, { threadId: e.threadId })
-        .catch((err) => this.log.warn("cannot report an interrupted message", { error: (err as Error).message }));
+        .catch((err) => this.log.warn("cannot report an interrupted message", { error: telegramErrorSummary(err) }));
       this.markInflight(id);
     }
   }
@@ -495,7 +522,7 @@ export class TelegramChannel {
     try {
       await this.api.sendMessage(home, `Run failed in ${title}: ${cause ?? "unknown cause"}\nMessage: ${said || "(no text)"}`);
     } catch (e) {
-      this.log.warn("could not tell the operator about a failed run", { chatId, error: (e as Error).message });
+      this.log.warn("could not tell the operator about a failed run", { chatId, error: telegramErrorSummary(e) });
     }
   }
 
@@ -510,7 +537,7 @@ export class TelegramChannel {
     } catch (e) {
       // Only what did not go out is queued: chunks Telegram already took are not sent twice.
       const unknown = unknownSend(e);
-      this.log.error(unknown ? "reply outcome unknown; held for reconciliation" : "reply delivery failed; queued for retry", { chatId, error: (e as Error).message, chunksSent: draft.chunksSent });
+      this.log.error(unknown ? "reply outcome unknown; held for reconciliation" : "reply delivery failed; queued for retry", { chatId, error: telegramErrorSummary(e), chunksSent: draft.chunksSent });
       this.enqueue(chatId, chunkMarkdown(markdown).slice(draft.chunksSent), threadId, e, draft.pendingEditId);
     }
   }
@@ -585,7 +612,7 @@ export class TelegramChannel {
   enqueue(chatId: number, chunks: string[], threadId?: number, error?: unknown, editMessageId?: number): void {
     if (!chunks.length) return;
     const unknown = unknownSend(error);
-    const lastError = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+    const lastError = error === undefined ? undefined : telegramErrorSummary(error);
     if (!unknown && permanentSendFailure(error)) {
       this.log.error("reply dropped: Telegram will never accept it", { chatId, threadId, error: lastError });
       return;
@@ -603,7 +630,7 @@ export class TelegramChannel {
     item.unknownNoticeAttempted = true;
     if (!this.saveOutbox()) { item.unknownNoticeAttempted = undefined; return; }
     await this.api.sendMessage(item.chatId, `A reply's delivery is unknown. I will not resend it automatically. Check the chat first: resending could duplicate it.\nHeld reply: ${item.id}\n/outbox resend ${item.id}\n/outbox discard ${item.id}`, { threadId: item.threadId })
-      .catch((e) => this.log.warn("cannot announce a held reply; visible in /status and /outbox", { chatId: item.chatId, error: (e as Error).message }));
+      .catch((e) => this.log.warn("cannot announce a held reply; visible in /status and /outbox", { chatId: item.chatId, error: telegramErrorSummary(e) }));
   }
 
   private heldReplies(chatId: number, threadId?: number): OutboxItem[] {
@@ -678,7 +705,7 @@ export class TelegramChannel {
         this.log.info("queued reply delivered", { chatId: item.chatId, attempts: item.attempts + 1 });
       } catch (e) {
         item.attempts++;
-        item.lastError = (e as Error).message;
+        item.lastError = telegramErrorSummary(e);
         if (permanentSendFailure(e)) {
           this.log.error("queued reply dropped: Telegram will never accept it", { chatId: item.chatId, attempts: item.attempts, error: item.lastError });
           queue.splice(queue.indexOf(item), 1);
@@ -998,7 +1025,7 @@ export class TelegramChannel {
         sent.push(await this.api.sendPhoto(chatId, file.name, file.data, cap, threadId));
       } catch (e) {
         if (!(e instanceof TelegramError) || e.status !== "failed") throw e;
-        this.log.info("Telegram refused the photo; sending it as a document", { error: e.message });
+        this.log.info("Telegram refused the photo; sending it as a document", { error: telegramErrorSummary(e) });
         sent.push(await document());
       }
     } else sent.push(await document());
