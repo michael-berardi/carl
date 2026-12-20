@@ -2,10 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
-## 1.0.4 — 2026-12-20
+## 1.0.4 (2026-12-20)
 
-- Aligned Carl with **Gauss ** (contract-verified USAP DAG  + canonicalized disjoint  enforcement and UltraPlan phased  parity).
-- Verified with , full Clack unit + integration test suite, and Developer ID code signing.
+- **Gauss v2.1.7 alignment**: updated `gauss-harness` pin and SHA-512 lockfile integrity to Gauss `v2.1.7` (contract-verified USAP DAG `dependsOn` wave scheduling, symlink-aware disjoint `ownedPaths` enforcement, and UltraPlan phased `todo` parity).
+- Verified with `clack verify --strict` (186 proved / 0 unproved), 22/22 Clack unit tests, 172/172 full integration checks, and Developer ID code signing.
 
 ## 1.0.3 (2026-12-20)
 

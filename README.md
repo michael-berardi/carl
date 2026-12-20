@@ -127,7 +127,7 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 ## Native Clack Architecture
 
-Carl `1.0.3` is compiled directly to native machine code with [Clack 0.4.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
+Carl `1.0.4` is compiled directly to native machine code with [Clack 0.4.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
 
 - **Contract-verified:** `clack verify --strict .` passes with **186 proved / 151 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
 - **Single binary with embedded Web App PWA:** ~600 KB executable (`68x` smaller than the Node runtime), `~4–7 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
