@@ -1,8 +1,3 @@
-<p align="center">
-
-  <a href="https://paretocybernetics.com/projects/carl/"><img src="docs/assets/banner.png" alt="Carl: message your AI agents, approve the risky part with a tap" width="100%"></a>
-</p>
-
 <h1 align="center">Carl</h1>
 
 <p align="center"><b>Message your AI agents. Approve the risky part with a tap.</b></p>

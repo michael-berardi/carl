@@ -79,7 +79,7 @@ main() {
   chmod 0755 "$BIN_SRC"
 
   VER="$("$BIN_SRC" --version 2>/dev/null | awk '{print $2}' | head -n 1 || true)"
-  [ -n "$VER" ] || VER="${CARL_VERSION:-1.0.0}"
+  [ -n "$VER" ] || VER="${CARL_VERSION:-1.0.1}"
 
   mkdir -p "$APP" "$BIN_DIR"
   chmod 0700 "$HOME_DIR" 2>/dev/null || true

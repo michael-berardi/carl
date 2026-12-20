@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.1 (2026-12-20)
+
+- **Update bundled Gauss harness to `v2.1.0`**: tracks Gauss `2.1.0` (Node-identical native Clack TUI, full CLI & `~/.config/gauss/config.json` parity, `182 proved / 0 unproved` contracts, `3.4 ms` startup).
+- **Clean README**: removed the outdated static banner artwork (`docs/assets/banner.png`).
+
 ## 1.0.0 (2026-12-20)
 
 - **Native Clack binary (`carl` 1.0.0) — zero Node.js runtime.** Carl now ships as a single compiled, contract-verified native executable built on [Clack 0.4.1](https://github.com/michael-berardi/clack) (`186` proved / `151` runtime-checked / `0` unproved contracts, `0` unsafe blocks). Binary size drops from `41.7 MB` (Node runtime) to `~600 KB` (`68x` smaller), cold startup drops from `~88–148 ms` to `~3.7–6.8 ms` (`22–24x` faster), and peak RSS drops from `~61 MB` to `~6 MB` (`10x` lower).
