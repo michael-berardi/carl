@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.11 (2026-12-21)
+
+- Rebuilt on Clack v0.5.1 and aligned with Gauss v2.1.15 (MIR/C11 soundness hardening, O(1) SipHash-2-4 maps, per-block verifier join widening).
+
 ## 1.0.10
 
 - Align `gauss-harness` dependency with **Gauss v2.1.14** (orphan USAP worker auto-exit, instant Escape cancel on AGY `usap_hub wait`, actionable USAP `max-turns`/multi-line/`tasksJson` diagnostics, and split-ESC reassembly).
