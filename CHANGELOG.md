@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.5 (2026-12-20)
+
+- **Gauss v2.1.8 alignment**: updated `gauss-harness` pin and SHA-512 lockfile integrity to Gauss `v2.1.8` (GFM Markdown table rendering with rounded borders, proportional wrapping, streaming buffer, narrow-pane card fallback, and live SIGWINCH resize reflow).
+- Verified with `clack verify --strict` (186 proved / 0 unproved), 22/22 Clack unit tests, 172/172 integration checks, and Developer ID code signing.
+
 ## 1.0.4 (2026-12-20)
 
 - **Gauss v2.1.7 alignment**: updated `gauss-harness` pin and SHA-512 lockfile integrity to Gauss `v2.1.7` (contract-verified USAP DAG `dependsOn` wave scheduling, symlink-aware disjoint `ownedPaths` enforcement, and UltraPlan phased `todo` parity).
