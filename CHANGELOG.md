@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.6
+
+- Align `gauss-harness` dependency with **Gauss v2.1.9** (condensed bracketed paste chips `[paste #N +L lines / C chars]` and 1.3s hold-delete clear).
+
 ## 1.0.5 (2026-12-20)
 
 - **Gauss v2.1.8 alignment**: updated `gauss-harness` pin and SHA-512 lockfile integrity to Gauss `v2.1.8` (GFM Markdown table rendering with rounded borders, proportional wrapping, streaming buffer, narrow-pane card fallback, and live SIGWINCH resize reflow).
