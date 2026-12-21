@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.9
+
+- Align `gauss-harness` dependency with **Gauss v2.1.13** (click-to-expand thinking/TODO/USAP, unfocused cursor hide, AGY `load_tools`, USAP stderr isolation & macOS `setpgid` fix).
+
 ## 1.0.8
 
 - Align `gauss-harness` dependency with **Gauss v2.1.11** (lossy UTF-8 sanitization for binary bash output & fail-safe tool batching).
