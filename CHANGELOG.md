@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.10
+
+- Align `gauss-harness` dependency with **Gauss v2.1.14** (orphan USAP worker auto-exit, instant Escape cancel on AGY `usap_hub wait`, actionable USAP `max-turns`/multi-line/`tasksJson` diagnostics, and split-ESC reassembly).
+- Skip same-day false schedule overlap alerts after a cron reschedule (`schedule-waste`).
+
 ## 1.0.9
 
 - Align `gauss-harness` dependency with **Gauss v2.1.13** (click-to-expand thinking/TODO/USAP, unfocused cursor hide, AGY `load_tools`, USAP stderr isolation & macOS `setpgid` fix).
