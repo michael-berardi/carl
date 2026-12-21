@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.7
+
+- Align `gauss-harness` dependency with **Gauss v2.1.10** (unbracketed paste burst condensation, multi-row wrapped composer, DECSET 2004 replay, macOS/tmux hold-delete timing).
+
 ## 1.0.6
 
 - Align `gauss-harness` dependency with **Gauss v2.1.9** (condensed bracketed paste chips `[paste #N +L lines / C chars]` and 1.3s hold-delete clear).
