@@ -4,3 +4,5 @@ node_modules
 .steak-pi/
 COMMIT
 dist/
+
+.clack-out/
