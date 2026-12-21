@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.8
+
+- Align `gauss-harness` dependency with **Gauss v2.1.11** (lossy UTF-8 sanitization for binary bash output & fail-safe tool batching).
+
 ## 1.0.7
 
 - Align `gauss-harness` dependency with **Gauss v2.1.10** (unbracketed paste burst condensation, multi-row wrapped composer, DECSET 2004 replay, macOS/tmux hold-delete timing).

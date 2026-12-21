@@ -1,6 +1,6 @@
-# Carl — Native Clack Sources (`1.0.7`)
+# Carl — Native Clack Sources (`1.0.8`)
 
-This directory contains the native [Clack 0.4.1](https://github.com/michael-berardi/clack) implementation of **Carl `1.0.7`**: a single compiled binary (`~600 KB`) with zero Node.js runtime, strict contract verification (`clack verify --strict`), and the embedded framework-free Carl Web App PWA.
+This directory contains the native [Clack 0.4.1](https://github.com/michael-berardi/clack) implementation of **Carl `1.0.8`**: a single compiled binary (`~600 KB`) with zero Node.js runtime, strict contract verification (`clack verify --strict`), and the embedded framework-free Carl Web App PWA.
 
 Like Carl itself, it is **private, free, and neutral**: zero hardcoded model or provider defaults, zero private names, and zero telemetry.
 

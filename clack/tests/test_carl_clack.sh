@@ -102,7 +102,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.0.7"
+check "clack.toml version" "$toml_version" "1.0.8"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -468,7 +468,7 @@ done
 html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
 contains "GET / serves web portal" "$html" "<!doctype html>"
 st_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
-contains "GET /v1/status returns version" "$st_json" '"version":"1.0.7"'
+contains "GET /v1/status returns version" "$st_json" '"version":"1.0.8"'
 sched_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
 contains "GET /v1/schedules returns array" "$sched_json" '['
 css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
@@ -482,7 +482,7 @@ contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
 sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
 contains "GET /sw.js serves service worker" "$sw" "carl-shell"
 cst="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
-contains "GET /carl/status returns version" "$cst" '"version":"1.0.7"'
+contains "GET /carl/status returns version" "$cst" '"version":"1.0.8"'
 contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
 contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
 cpsy="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"
