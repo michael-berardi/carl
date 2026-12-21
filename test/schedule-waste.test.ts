@@ -97,6 +97,32 @@ test("overlap: real concurrency is flagged; one slow run in many is not; a large
   assert.deepEqual(rules(skips, [job("a")]), ["overlap"]);
 });
 
+test("overlap: historical runs from before a cron reschedule are not compared against the new same-day slot", () => {
+  // Simulate a daily job moved from 04:00 to 06:00 while its last 5 runs started at 04:00 and took 356 min (ending 09:56).
+  const dayStart = new Date(NOW);
+  dayStart.setHours(4, 0, 0, 0);
+  if (dayStart.getTime() > NOW) dayStart.setDate(dayStart.getDate() - 1);
+  const oldRuns = Array.from({ length: 5 }, (_, i) => {
+    const at = dayStart.getTime() - (4 - i) * 24 * HOUR;
+    return run("moved", at, { endedAt: at + 356 * MIN });
+  });
+  assert.deepEqual(rules(oldRuns, [job("moved", { when: "0 6 * * *" })]), []);
+  // A run that genuinely starts at the current 06:00 slot and runs past the next day's 06:00 slot is still flagged.
+  const slotStart = new Date(dayStart);
+  slotStart.setHours(6, 0, 0, 0);
+  const tooLong = Array.from({ length: 3 }, (_, i) => {
+    const at = slotStart.getTime() - (2 - i) * 24 * HOUR;
+    return run("long", at, { endedAt: at + 25 * HOUR });
+  });
+  assert.deepEqual(rules(tooLong, [job("long", { when: "0 6 * * *" })]), ["overlap"]);
+  // An off-slot run that exceeds the full 24h cadence is still flagged.
+  const hugeOffSlot = Array.from({ length: 3 }, (_, i) => {
+    const at = dayStart.getTime() - (2 - i) * 24 * HOUR;
+    return run("huge", at, { endedAt: at + 25 * HOUR });
+  });
+  assert.deepEqual(rules(hugeOffSlot, [job("huge", { when: "0 6 * * *" })]), ["overlap"]);
+});
+
 test("duplicate work: two enabled schedules with the same command flag each other; different work does not", () => {
   const jobs = [job("a", { command: "make sync", prompt: undefined }), job("b", { command: "make  sync", prompt: undefined }), job("c", { command: "make other", prompt: undefined })];
   const found = analyzeWaste([], jobs, { now: NOW }).findings;

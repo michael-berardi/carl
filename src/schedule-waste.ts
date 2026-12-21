@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { nextRun, parseSchedule } from "./cron.ts";
+import { nextRun, parseSchedule, type Schedule } from "./cron.ts";
 import type { Job } from "./scheduler.ts";
 
 export type RunStatus = "ok" | "error" | "interrupted";
@@ -554,10 +554,34 @@ export function analyzeWaste(runs: RunRecord[], jobs: Job[], opts: WasteOptions 
     try { if (job && !/^once\s/i.test(job.when)) schedule = parseSchedule(job.when); } catch { /* an unreadable timing has no slots */ }
     const long = new Set<number>();
     let longest = 0;
+    const SLOT_MATCH_MS = 15 * 60_000;
+    const isNearScheduleSlot = (sched: Schedule, at: number): boolean => {
+      if (sched.kind === "every") return true;
+      try {
+        let slot = nextRun(sched, at - SLOT_MATCH_MS - 1_000);
+        for (let step = 0; step < 4 && slot <= at + 5_000; step++) {
+          if (at - slot <= SLOT_MATCH_MS && slot - at <= 5_000) return true;
+          slot = nextRun(sched, slot);
+        }
+      } catch { /* never fires */ }
+      return false;
+    };
     list.forEach((r, i) => {
       const end = r.endedAt;
       if (end !== undefined && r.status !== "interrupted" && schedule) {
-        try { if (nextRun(schedule, r.at) < end) { long.add(i); longest = Math.max(longest, end - r.at); } } catch { /* never fires */ }
+        try {
+          const nextSlot = nextRun(schedule, r.at);
+          if (nextSlot < end) {
+            const slotAfter = nextRun(schedule, nextSlot);
+            const slotGap = slotAfter - nextSlot;
+            // Historical runs from an earlier schedule (e.g. 0 4 * * * moved to 0 6 * * *) do not start near a
+            // slot of the current cron expression; only flag them if they exceed a full slot cadence.
+            if (end - r.at >= slotGap || isNearScheduleSlot(schedule, r.at)) {
+              long.add(i);
+              longest = Math.max(longest, end - r.at);
+            }
+          }
+        } catch { /* never fires */ }
       }
       const until = end ?? list[i + 1]?.at ?? now;
       if (skips.some((s) => s.at >= r.at && s.at <= until)) long.add(i);
