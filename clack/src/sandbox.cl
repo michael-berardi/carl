@@ -50,7 +50,7 @@ pub fn run_command(command: String, workdir: String, timeout_ms: i64) -> String 
     }
     args.push("/bin/sh");
     args.push("-c");
-    args.push(command);
+    args.push(format!("exec /bin/sh -c '{}' </dev/null", command.replace("'", "'\\''")));
 
     let o = std::process::run_timeout("/usr/bin/env", args, cwd, timeout_ms);
     let mut out = o.stdout_str.clone();
@@ -62,7 +62,7 @@ pub fn run_command(command: String, workdir: String, timeout_ms: i64) -> String 
     }
     let cut = util::truncate_utf8(out, 3500);
     let mut error = String::new();
-    if !o.ok && o.exit_code == 0 {
+    if !o.ok && o.exit_code <= 0 {
         error = "command timed out or could not start";
     }
     let sb_str = if use_sb { "true" } else { "false" };
@@ -82,4 +82,13 @@ fn test_seatbelt_profile_denies_secrets() {
     assert!(p.contains("/var/tmp/example/.gnupg"));
     assert!(p.contains("/var/tmp/example/Library/Keychains"));
     assert!(p.contains("/tmp/work"));
+}
+
+#[test]
+fn test_run_command_detaches_stdin_and_flags_timeout() {
+    let ok_res = run_command("test ! -t 0 && echo NO_TTY", "/tmp", 5000);
+    assert!(ok_res.contains("NO_TTY"));
+    assert!(ok_res.contains("\"exit_code\":0"));
+    let t_res = run_command("sleep 2", "/tmp", 150);
+    assert!(t_res.contains("command timed out or could not start"));
 }

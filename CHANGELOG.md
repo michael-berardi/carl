@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.13
+
+- Align `gauss-harness` dependency with **Gauss v2.1.17** (detach `bash` stdin from parent TTY, smart 60/40 head+tail truncation, actionable timeout hints & `timeout_s` schema, and TUI failure recovery parity).
+- Detach stdin (`</dev/null`) and fix `-1` timeout error detection in native Clack `sandbox::run_command`.
+
 ## 1.0.12
 
 - Rebuilt on Clack v0.5.1 (`MACOSX_DEPLOYMENT_TARGET=14.0`, Developer ID signed) and aligned with Gauss v2.1.16.
