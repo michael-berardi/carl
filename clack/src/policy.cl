@@ -1539,7 +1539,7 @@ fn judge_these(ctx: &mut Ctx, s: &Script, i: i64, given: Vec<String>, more: bool
     let hidden = file_name(raw.clone()).contains("$") || (raw.contains("${") && hit("\\$\\{[^}]*[^a-z0-9_}]", raw.clone())) || raw.contains("<()") || (raw != "[" && raw != "[[" && has_glob(raw.clone())) || (raw.contains("{") && raw.contains(","));
     if hidden { worst = worse(worst, ask("a variable, pattern or substitution used as the command")); }
     if raw.contains("{") && raw.contains(",") {
-        let mut all = braces(&*ctx, raw);
+        let mut all = braces(&*ctx, raw.clone());
         let mut flipped: Vec<String> = Vec::new ();
         while all.len() > 0 { flipped.push(all[all.len() - 1].clone()); all.pop(); }
         // braces() returns the alternatives last to first.

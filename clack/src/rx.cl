@@ -209,7 +209,8 @@ fn set_split(p: &mut Prog, at: i64, a: i64, b: i64) {
 // One atom and its quantifier. A free slot in front of it becomes the choice to skip it.
 fn piece(p: &mut Prog, depth: i64) {
     let source = p.pos;
-    let slot = emit(&mut *p, JUMP, here(&*p) + 1, 0, 0);
+    let after = here(&*p) + 1;
+    let slot = emit(&mut *p, JUMP, after, 0, 0);
     atom(&mut *p, depth);
     if !p.error.is_empty() { return; }
     let q = peek(&*p);
@@ -248,7 +249,8 @@ fn piece(p: &mut Prog, depth: i64) {
     let mut done: i64 = 1;
     let copies = if high < 0 { if low > 1 { low } else { 1 } } else { high };
     while done < copies && p.error.is_empty() {
-        last = emit(&mut *p, JUMP, here(&*p) + 1, 0, 0);
+        let after = here(&*p) + 1;
+        last = emit(&mut *p, JUMP, after, 0, 0);
         if done >= low { skips.push(last); }
         p.pos = source;
         atom(&mut *p, depth);
@@ -270,7 +272,8 @@ fn alternatives(p: &mut Prog, depth: i64) {
         p.error = "its groups are nested too deeply";
         return;
     }
-    let mut slot = emit(&mut *p, JUMP, here(&*p) + 1, 0, 0);
+    let after = here(&*p) + 1;
+    let mut slot = emit(&mut *p, JUMP, after, 0, 0);
     let mut ends: Vec<i64> = Vec::new ();
     while p.error.is_empty() {
         while p.error.is_empty() && peek(&*p) >= 0 && peek(&*p) != 124 && peek(&*p) != 41 {
