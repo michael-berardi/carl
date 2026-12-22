@@ -193,7 +193,7 @@ const READ_METHODS = new Set([
   "getUserProfilePhotos", "getChatMenuButton", "getMyDefaultAdministratorRights", "getBusinessConnection",
   "getStickerSet", "getCustomEmojiStickers", "getForumTopicIconStickers", "getUserChatBoosts",
 ]);
-const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
   const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
   const timer = setTimeout(done, ms);
   if (signal?.aborted) done();
@@ -304,7 +304,7 @@ export class TelegramApi {
     }
   }
 
-  getMe() { return this.call<TgUser>("getMe"); }
+  getMe(signal?: AbortSignal) { return this.call<TgUser>("getMe", {}, { signal }); }
 
   getUpdates(offset: number, signal: AbortSignal, opts: { timeout?: number; timeoutMs?: number } = {}) {
     return this.call<TgUpdate[]>("getUpdates", {

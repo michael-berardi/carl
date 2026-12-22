@@ -19,7 +19,7 @@ import { MIRROR_INSTRUCTION } from "../psyche.ts";
 import { chunkMarkdown, escapeHtml, htmlToPlain, markdownToTelegramHtml, visibleControls } from "./format.ts";
 import { couldBeSilentReply, isSilentReply, safeSliceHead, safeSliceTail, safeSplitIndex } from "../reply-text.ts";
 import type { FileOutput } from "../tools.ts";
-import { type InlineButton, TelegramApi, TelegramError, telegramErrorSummary, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
+import { type InlineButton, sleep as pause, TelegramApi, TelegramError, telegramErrorSummary, type TgCallbackQuery, type TgMessage } from "./telegram-api.ts";
 
 interface OutboxItem { id: string; chatId: number; threadId?: number; chunks: string[]; firstAt: number; attempts: number; lastError?: string; status?: "unknown"; requestId?: string; unknownNoticeAttempted?: boolean; editMessageId?: number; nextAt?: number }
 
@@ -72,21 +72,27 @@ const FIRST_DRAFT_MS = 900;
 const TYPING_INTERVAL_MS = 4_500;
 
 /**
- * Startup identity check with a bounded retry. A transient Telegram answer (a 5xx such as 502 Bad Gateway, or a network
- * error: TelegramError status "unknown") used to stop the whole gateway at startup, so one Telegram hiccup took UltraBot
- * offline until its supervisor relaunched it (2026-10-31). A definite refusal (401/404: a bad or revoked token) still fails
- * at once, with its cause, so the operator sees it.
+ * Startup identity check. Without an answer from Telegram (no DNS yet after a reboot, no route, a refused or lost
+ * connection, a timeout) it waits and asks again for as long as it takes: the gateway used to exit there, and UltraBot
+ * stayed offline until its supervisor started it again (2026-10-31, 2026-12-22). An answer that is an error of the server
+ * (a 5xx such as 502 Bad Gateway) is retried a bounded number of times. A definite refusal (401/404: a bad or revoked
+ * token) fails at once, with its cause, so the operator sees it.
  */
 export async function getMeWithRetry<T>(getMe: () => Promise<T>, onRetry: (attempt: number, error: Error, waitMs: number) => void,
-  delays: readonly number[] = [2_000, 5_000, 10_000, 20_000, 30_000], sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
+  delays: readonly number[] = [2_000, 5_000, 10_000, 20_000, 30_000], sleep: (ms: number, signal?: AbortSignal) => Promise<unknown> = pause,
+  signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0, serverErrors = 0; ; attempt++) {
     try {
       return await getMe();
     } catch (e) {
-      const transient = e instanceof TelegramError ? e.status === "unknown" : true;
-      if (!transient || attempt >= delays.length) throw e;
-      onRetry(attempt + 1, e as Error, delays[attempt]);
-      await sleep(delays[attempt]);
+      const offline = e instanceof TelegramError && e.code === 0;
+      const transient = offline || !(e instanceof TelegramError) || e.status === "unknown";
+      if (!offline) serverErrors++;
+      if (signal?.aborted || !transient || serverErrors > delays.length) throw e;
+      const wait = delays[Math.min(attempt, delays.length - 1)];
+      onRetry(attempt + 1, e as Error, wait);
+      await sleep(wait, signal);
+      if (signal?.aborted) throw e;
     }
   }
 }
@@ -149,8 +155,16 @@ export class TelegramChannel {
 
   async start(): Promise<void> {
     if (!this.cfg.telegram.allowFrom.length) this.log.warn("telegram.allowFrom is empty: Carl will answer nobody");
-    const me = await getMeWithRetry(() => this.api.getMe(), (attempt, error, waitMs) =>
-      this.log.warn("telegram getMe failed; retrying", { attempt, error: telegramErrorSummary(error), waitMs }));
+    let me: Awaited<ReturnType<TelegramApi["getMe"]>>;
+    try {
+      me = await getMeWithRetry(() => this.api.getMe(this.abort.signal), (attempt, error, waitMs) => {
+        this.setStatus("retrying", telegramErrorSummary(error));
+        this.log.warn("telegram getMe failed; retrying", { attempt, error: telegramErrorSummary(error), waitMs });
+      }, undefined, undefined, this.abort.signal);
+    } catch (e) {
+      if (this.abort.signal.aborted) return; // stopped while waiting for the network
+      throw e;
+    }
     this.botName = me.username && /^\w+$/.test(me.username) ? me.username : "";
     this.botId = me.id;
     this.log.info("telegram connected", { bot: this.botName });

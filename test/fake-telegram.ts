@@ -34,7 +34,7 @@ export class FakeTelegram {
   private server!: Server;
   port = 0;
 
-  async start(): Promise<void> {
+  async start(port = 0): Promise<void> {
     this.server = createServer((req, res) => {
       let raw = "";
       req.on("data", (b) => (raw += b));
@@ -101,7 +101,7 @@ export class FakeTelegram {
         }
       });
     });
-    await new Promise<void>((r) => this.server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => this.server.listen(port, "127.0.0.1", r));
     this.port = (this.server.address() as any).port;
   }
 
