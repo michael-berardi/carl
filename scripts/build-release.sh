@@ -21,6 +21,9 @@ case "$OS:$ARCH" in
   *) echo "unsupported platform $OS/$ARCH" >&2; exit 1 ;;
 esac
 
+# The runtime names its source files in panics, so a cache under the home folder would put the builder's name in the binary.
+export CLACK_CACHE_DIR="${CLACK_CACHE_DIR:-/tmp/clack-cache-carl}" MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 OUT="${1:-$ROOT/dist-release}"
 rm -rf "$OUT"
 mkdir -p "$OUT/stage"
@@ -33,7 +36,8 @@ echo "=== Verifying contracts (strict) & running unit tests ==="
 "$CLACK" test "$ROOT"
 
 echo "=== Building native release binary: carl $VERSION ($PLAT) ==="
-"$CLACK" build --release -o "$OUT/stage/carl" "$ROOT"
+# "." and not "$ROOT": the compiler writes the source paths it is given into the binary.
+"$CLACK" build --release -o "$OUT/stage/carl" .
 chmod 0755 "$OUT/stage/carl"
 
 if [ "$OS" = "Darwin" ]; then
@@ -48,6 +52,7 @@ if [ "$OS" = "Darwin" ]; then
 fi
 
 "$OUT/stage/carl" --version
+if strings -a "$OUT/stage/carl" | grep -F "$HOME" >/dev/null; then echo "the binary contains $HOME" >&2; exit 1; fi
 
 TAR_VER="carl-${VERSION}-${PLAT}.tar.gz"
 TAR_CANON="carl-${PLAT}.tar.gz"
@@ -69,6 +74,24 @@ chmod 0755 "$OUT/install.sh"
     shasum -a 256 "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" install.sh install.ps1 > SHA256SUMS
   fi
 )
+
+# Every file the README tells people to download must be in this release.
+# shellcheck disable=SC2013
+for f in $(sed -n 's#.*releases/latest/download/\([A-Za-z0-9._-]*\).*#\1#p' README.md | sort -u); do
+  [ -f "$OUT/$f" ] || { echo "README.md links to $f, which this release does not have" >&2; exit 1; }
+done
+
+# The installer must install this archive, twice, and refuse a changed one.
+fail() { echo "build-release: $1" >&2; exit 1; }
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/carl-release.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+FILES="$(cd "$OUT" && pwd)"
+trial() { env -i HOME="$WORK/home" TMPDIR="$WORK" PATH=/usr/bin:/bin:/usr/sbin CARL_RELEASE_BASE="file://$1" sh "$FILES/install.sh" >"$WORK/log" 2>&1; }
+mkdir "$WORK/home" "$WORK/bad"
+if ! trial "$FILES" || ! trial "$FILES"; then cat "$WORK/log" >&2; fail "install.sh cannot install this release"; fi
+[ "$("$WORK/home/.local/bin/carl" --version)" = "carl $VERSION" ] || fail "install.sh installed another version"
+cp "$OUT/$TAR_VER" "$OUT/SHA256SUMS" "$WORK/bad/"; printf x >> "$WORK/bad/$TAR_VER"
+if trial "$WORK/bad"; then fail "install.sh accepted a changed archive"; fi
 
 rm -rf "$OUT/stage"
 echo "=== Built release assets in $OUT ==="

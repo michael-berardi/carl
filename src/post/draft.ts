@@ -210,12 +210,14 @@ export class DraftStore {
     const defined = Object.entries(props).filter(([, v]) => v !== undefined) as [string, string][];
     // retex cannot clear a key through `set`: a write that clears keys is one atomic write, never two.
     if (this.useRetex && defined.length === Object.keys(props).length) {
-      const show = await this.run("retex", ["show", path, "--lean"]);
+      // Retex 1.12 needs --vault even for an absolute path; older releases accept it.
+      const vault = ["--vault", dirname(path), "--lean"];
+      const show = await this.run("retex", ["show", path, ...vault]);
       if (show.code !== 127) {
         let hash: string | undefined;
         try { hash = JSON.parse(show.stdout).contentHash; } catch {}
         if (show.code !== 0 || typeof hash !== "string") throw new PostError(`retex show failed for ${path}: ${(show.stdout + show.stderr).slice(0, 200)}`);
-        const done = await this.run("retex", ["set", path, ...defined.map(([k, v]) => `${k}=${v}`), "--if-hash", hash, "--lean"]);
+        const done = await this.run("retex", ["set", path, ...defined.map(([k, v]) => `${k}=${v}`), "--if-hash", hash, ...vault]);
         if (done.code !== 0) throw new PostError(`draft update failed (${Object.keys(props).join(", ")}): ${(done.stdout + done.stderr).slice(0, 200)}`);
         return sha256(readFileSync(path, "utf8"));
       }

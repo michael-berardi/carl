@@ -3,6 +3,7 @@
 
 use crate::util;
 use crate::config;
+use crate::shell;
 
 pub fn available() -> bool {
     if std::env::os() != "macos" {
@@ -28,18 +29,32 @@ pub fn build_profile(workdir: String, home: String, carl_dir: String) -> String 
     )
 }
 
+// `env` arguments that keep Carl's own secrets, and the state of the turn it runs in, out of a child process.
+pub fn scrub_args() -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    for name in "CARL_API_TOKEN,CARL_API_KEY,CARL_TELEGRAM_BOT_TOKEN,CARL_SLACK_BOT_TOKEN,CARL_SLACK_WEBHOOK_URL,CARL_DISCORD_BOT_TOKEN,CARL_DISCORD_WEBHOOK_URL,CARL_APPROVAL_SECRET,CARL_SPAWN_LOCK,CARL_TURN_QUEUE".split(",") {
+        args.push("-u");
+        args.push(name);
+    }
+    // The names carl.json gives to Carl's own keys.
+    let cfg = config::read_config_text();
+    for place in "api.keyEnv,telegram.tokenEnv,slack.appTokenEnv,slack.botTokenEnv,discord.tokenEnv".split(",") {
+        let part = place.split(".");
+        let name = util::js(util::jsub(cfg.clone(), part[0].clone()), part[1].clone());
+        if shell::assignment(format!("{}=", name)) > 0 && !name.contains("+") {
+            args.push("-u");
+            args.push(name);
+        }
+    }
+    args
+}
+
 pub fn run_command(command: String, workdir: String, timeout_ms: i64) -> String {
     let mut cwd = workdir;
     if cwd.is_empty() {
         cwd = std::env::current_dir();
     }
-    let mut args: Vec<String> = Vec::new();
-    args.push("-u"); args.push("CARL_API_TOKEN");
-    args.push("-u"); args.push("CARL_API_KEY");
-    args.push("-u"); args.push("CARL_TELEGRAM_BOT_TOKEN");
-    args.push("-u"); args.push("CARL_SLACK_BOT_TOKEN");
-    args.push("-u"); args.push("CARL_DISCORD_BOT_TOKEN");
-    args.push("-u"); args.push("CARL_APPROVAL_SECRET");
+    let mut args = scrub_args();
 
     let use_sb = available() && !cwd.is_empty();
     if use_sb {

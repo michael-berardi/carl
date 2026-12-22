@@ -1,6 +1,12 @@
 // Native Gauss runner. Carl stays neutral: the provider and the model come only from the
 // request, the environment (CARL_PROVIDER, CARL_MODEL) or the operator's config file.
 // When none is set, no flag is passed and the Gauss binary applies its own configuration.
+//
+// Gauss asks Carl (gate.cl) before every command the agent runs, so a turn watches for questions while Gauss works.
+
+use crate::gate;
+use crate::sandbox;
+use crate::portal;
 
 fn find_on_path(name: String) -> String {
     let path = util::env_or("PATH", "");
@@ -63,9 +69,144 @@ fn fail(message: String, exit_code: i64) -> String {
     format!("{{\"ok\":false,\"text\":\"\",\"error\":{},\"exit_code\":{},\"model\":\"\"}}", util::jq(message), exit_code)
 }
 
-// Runs one prompt. `model_override` (from an API request) wins over env and config.
+// The absolute path of this program, which Gauss calls as the gate. "" when it cannot be told.
+fn self_bin() -> String {
+    let args = std::env::args();
+    let me = if args.len() > 0 { args[0].clone() } else { String::new () };
+    if me.starts_with("/") {
+        return me;
+    }
+    if me.contains("/") {
+        return std::path::join(std::env::current_dir(), me);
+    }
+    let found = find_on_path(me);
+    if found.is_empty() || found.starts_with("/") {
+        return found;
+    }
+    std::path::join(std::env::current_dir(), found)
+}
+
+// Whether this Gauss asks a gate before it runs a command. One that does not may ignore the option without a word and run
+// everything, so it must say that it knows it.
+pub fn has_gate(bin: String) -> bool {
+    let mut args: Vec<String> = Vec::new ();
+    args.push("--help");
+    let o = std::process::run_timeout(bin, args, "", 20000);
+    o.ok && o.stdout_str.contains("--tool-gate")
+}
+
+pub fn no_gate_message(bin: String) -> String {
+    format!("{} cannot ask Carl before it runs a command (it has no --tool-gate), so Carl does not start it. Update Gauss.", bin)
+}
+
+fn spawn_lock(on: bool) {
+    let lock = util::env_i64("CARL_SPAWN_LOCK", -1);
+    if lock < 0 {
+        return;
+    }
+    if on { std::sync::mutex_lock(lock); } else { std::sync::mutex_unlock(lock); }
+}
+
+// Runs the command line `args` and answers the agent's questions until it ends. Returns {"code","out","err","late"}.
+fn run_watched(args: Vec<String>, dir: String, timeout_ms: i64, channel: String, target: String, fd: i64) -> String {
+    let out = std::path::join(dir.clone(), "out");
+    let err = std::path::join(dir.clone(), "err");
+    let code_file = std::path::join(dir.clone(), "code");
+    let mut argv: Vec<String> = Vec::new ();
+    argv.push("-c");
+    argv.push("printf '%s %s' $$ $PPID >\"$4.tmp\" && mv -f \"$4.tmp\" \"$4\" || exit 1; out=$1; err=$2; code=$3; shift 4; \"$@\" </dev/null >\"$out\" 2>\"$err\"; c=$?; printf %s \"$c\" >\"$code.tmp\" && mv -f \"$code.tmp\" \"$code\"");
+    argv.push("carl");
+    argv.push(out.clone());
+    argv.push(err.clone());
+    argv.push(code_file.clone());
+    argv.push(std::path::join(dir.clone(), "pid"));
+    for a in args {
+        argv.push(a);
+    }
+    spawn_lock(true);
+    let h = std::process::pipe_spawn("/bin/sh", argv, util::env_or("CARL_WORKDIR", ""));
+    if h > 0 {
+        std::process::pipe_close_stdin(h);
+    }
+    spawn_lock(false);
+    if h <= 0 {
+        gate::close_run(dir, Vec::new ());
+        return "{\"code\":-1,\"out\":\"\",\"err\":\"the runner could not start\",\"late\":false}";
+    }
+    let mut open: Vec<String> = Vec::new ();
+    let mut worked: i64 = 0;
+    let mut last = std::time::monotonic_ns() / 1000000;
+    let mut beaten = last;
+    let mut told = last;
+    let mut late = false;
+    let mut lost = false;
+    let mut halted = false;
+    while !std::fs::exists(code_file.clone()) {
+        let now = std::time::monotonic_ns() / 1000000;
+        // The time the user takes to answer is not the agent's.
+        if open.len() == 0 {
+            worked = worked + (now - last);
+        }
+        last = now;
+        if worked >= timeout_ms {
+            late = true;
+            break;
+        }
+        // Without its folder the turn can neither ask nor say that it ended.
+        if !std::fs::is_dir(dir.clone()) {
+            lost = true;
+            break;
+        }
+        if gate::stopped(dir.clone()) {
+            halted = true;
+            break;
+        }
+        if now - beaten >= 2000 {
+            let _ = gate::beat(dir.clone());
+            beaten = now;
+        }
+        if channel == "web" && now - told >= 15000 {
+            portal::keep_alive(fd);
+            told = now;
+        }
+        if !channel.is_empty() {
+            open = gate::pump(dir.clone(), channel.clone(), target.clone(), fd, open);
+        }
+        std::time::sleep_ms(30);
+    }
+    if late || halted {
+        gate::end_agent(dir.clone());
+    }
+    spawn_lock(true);
+    if late || lost || halted {
+        std::process::pipe_kill(h);
+    } else {
+        let _ = std::process::pipe_wait(h);
+    }
+    spawn_lock(false);
+    let code = if halted { -1 } else { std::fs::read_to_string(code_file).unwrap_or("-1").trim().parse_i64().unwrap_or(-1) };
+    let text = std::fs::read_to_string(out).unwrap_or("");
+    let mut detail = std::fs::read_to_string(err).unwrap_or("");
+    if lost {
+        detail = "the folder of this turn disappeared, so the agent was stopped";
+    }
+    if halted {
+        detail = "stopped";
+    }
+    gate::close_run(dir, open);
+    let was_late = if late { "true" } else { "false" };
+    format!("{{\"code\":{},\"out\":{},\"err\":{},\"late\":{}}}", code, util::jq(text), util::jq(detail), was_late)
+}
+
+// Runs one prompt with nobody to ask: the API, schedules and the command line. A command that needs approval is refused.
+// `model_override` (from an API request) wins over env and config.
 // Returns JSON {"ok":bool,"text":"...","error":"...","exit_code":N,"model":"..."}.
 pub fn run_prompt(prompt: String, model_override: String) -> String {
+    run_turn(prompt, model_override, "", "", -1)
+}
+
+// The same where someone can answer: channel "telegram" with a chat id, or "web" with a conversation and its open stream.
+pub fn run_turn(prompt: String, model_override: String, channel: String, target: String, fd: i64) -> String {
     if prompt.trim().is_empty() {
         return fail("prompt is empty", 2);
     }
@@ -73,7 +214,31 @@ pub fn run_prompt(prompt: String, model_override: String) -> String {
     if bin.is_empty() {
         return fail("no Gauss runner found: set CARL_GAUSS_BIN or put gauss-clack or gauss on PATH", 127);
     }
+    let me = self_bin();
+    if me.is_empty() {
+        return fail("Carl cannot find its own program, which has to judge the agent's commands", 126);
+    }
+    if !has_gate(bin.clone()) {
+        return fail(no_gate_message(bin), 126);
+    }
+    let dir = gate::open_run(channel.clone(), target.clone());
+    if dir.is_empty() {
+        return fail(format!("state directory is not writable: {}", util::state_dir()), 1);
+    }
+    // Neither the agent nor its commands get Carl's secrets: with them it could answer its own questions.
     let mut args: Vec<String> = Vec::new ();
+    args.push("/usr/bin/env");
+    for a in sandbox::scrub_args() {
+        args.push(a);
+    }
+    // Gauss may work in another folder, and the gate has to find the same files from there.
+    for name in "CARL_HOME,CARL_STATE_DIR,CARL_CONFIG".split(",") {
+        let p = util::env_or(name.clone(), "");
+        if !p.is_empty() && !p.starts_with("/") {
+            args.push(format!("{}={}", name, std::path::join(std::env::current_dir(), p)));
+        }
+    }
+    args.push(bin);
     let prov = provider();
     if !prov.is_empty() {
         args.push("--provider");
@@ -92,21 +257,28 @@ pub fn run_prompt(prompt: String, model_override: String) -> String {
             args.push(extra);
         }
     }
+    // After CARL_GAUSS_ARGS, so nothing there can replace it.
+    args.push("--tool-gate");
+    args.push(me);
     args.push("-p");
     args.push(prompt);
     let timeout_ms = util::clamp_i64(util::env_i64("CARL_GAUSS_TIMEOUT_MS", 300000), 1000, 3600000);
-    let o = std::process::run_timeout(bin, args, util::env_or("CARL_WORKDIR", ""), timeout_ms);
-    if !o.ok {
-        let mut detail = o.stderr_str.trim();
+    let o = run_watched(args, dir, timeout_ms, channel, target, fd);
+    let code = util::ji(o.clone(), "code", -1);
+    if code != 0 {
+        let mut detail = util::js(o.clone(), "err").trim();
         if detail.is_empty() {
-            detail = o.stdout_str.trim();
+            detail = util::js(o.clone(), "out").trim();
+        }
+        if util::jtrue(o, "late") {
+            detail = format!("the agent worked longer than {} s and was stopped. {}", timeout_ms / 1000, detail).trim();
         }
         if detail.is_empty() {
             detail = "runner timed out or could not start";
         }
-        return fail(util::truncate_utf8(detail, 2000), o.exit_code);
+        return fail(util::truncate_utf8(detail, 2000), code);
     }
-    format!("{{\"ok\":true,\"text\":{},\"error\":\"\",\"exit_code\":0,\"model\":{}}}", util::jq(o.stdout_str.trim()), util::jq(chosen))
+    format!("{{\"ok\":true,\"text\":{},\"error\":\"\",\"exit_code\":0,\"model\":{}}}", util::jq(util::js(o, "out").trim()), util::jq(chosen))
 }
 
 #[test]

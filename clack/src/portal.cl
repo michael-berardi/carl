@@ -10,6 +10,8 @@ use crate::conversations;
 use crate::telegram;
 use crate::update;
 use crate::portal_assets;
+use crate::approvals;
+use crate::gate;
 
 fn http_status_name(code: i64) -> String {
     if code == 200 { return "OK"; }
@@ -21,6 +23,8 @@ fn http_status_name(code: i64) -> String {
     if code == 403 { return "Forbidden"; }
     if code == 404 { return "Not Found"; }
     if code == 405 { return "Method Not Allowed"; }
+    if code == 409 { return "Conflict"; }
+    if code == 410 { return "Gone"; }
     if code == 503 { return "Service Unavailable"; }
     "Internal Server Error"
 }
@@ -134,6 +138,43 @@ fn handle_portal_update(fd: i64, body: String) {
     send_err(fd, 400, "action must be install, check, skip, or auto/checks with a boolean on");
 }
 
+// ---- Questions of the agent, on the open stream of its turn ----
+
+pub fn offer_approval(fd: i64, req: String) -> bool {
+    let ev = format!("event: approval\ndata: {{\"id\":{},\"command\":{},\"reason\":{},\"expires_at\":{}}}\n\n",
+    util::jq(util::js(req.clone(), "approval_id")), util::jq(util::js(req.clone(), "command")), util::jq(util::js(req.clone(), "reason")), util::ji(req, "expires_at", 0));
+    std::net::write(fd, ev) > 0
+}
+
+pub fn approval_closed(fd: i64, id: String, status: String) {
+    let _ = std::net::write(fd, format!("event: approval_closed\ndata: {{\"id\":{},\"status\":{}}}\n\n", util::jq(id), util::jq(status)));
+}
+
+// A comment line: a proxy between the browser and Carl may drop a stream that stays silent while someone decides.
+pub fn keep_alive(fd: i64) {
+    let _ = std::net::write(fd, ": waiting\n\n");
+}
+
+// GET lists what waits in this conversation (after a reload the stream is gone, the question is not); POST {"id","decision"}
+// decides it. The caller holds the API key, as for every /carl route.
+fn handle_approvals(fd: i64, method: String, key: String, body: String) {
+    let subject = format!("web/{}", key);
+    if method == "GET" {
+        send_json(fd, 200, format!("{{\"data\":{}}}", approvals::agent_pending(subject)));
+        return;
+    }
+    if method != "POST" {
+        send_err(fd, 405, "use GET or POST");
+        return;
+    }
+    let res = approvals::decide_for_chat(util::js(body.clone(), "id"), subject, util::js(body, "decision"));
+    if !util::jtrue(res.clone(), "ok") {
+        send_err(fd, util::ji(res.clone(), "http", 500), util::js(res, "error"));
+        return;
+    }
+    send_json(fd, 200, format!("{{\"status\":{}}}", util::jq(util::js(res, "status"))));
+}
+
 fn handle_post_message(fd: i64, key: String, body: String) {
     let text = util::js(body, "text").trim();
     if text.is_empty() {
@@ -143,7 +184,9 @@ fn handle_post_message(fd: i64, key: String, body: String) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     let _ = std::net::write(fd, head);
     let t0 = std::time::unix_ms();
-    let res = runner::run_prompt(text.clone(), "");
+    // With --once there is no second request that could carry an answer, so nobody can be asked.
+    let channel = if util::env_or("CARL_TURN_QUEUE", "").is_empty() { "" } else { "web" };
+    let res = runner::run_turn(text.clone(), "", channel, key.clone(), fd);
     let elapsed = std::time::unix_ms() - t0;
     let ms = if elapsed < 0 { 0 } else { elapsed };
     if util::jtrue(res.clone(), "ok") {
@@ -202,8 +245,12 @@ fn handle_conversations(fd: i64, method: String, path: String, query: String, bo
         send_err(fd, 405, "use GET or POST");
         return;
     }
+    if action == "approvals" {
+        handle_approvals(fd, method, key, body);
+        return;
+    }
     if action == "stop" && method == "POST" {
-        send_json(fd, 200, "{\"stopped\":false}");
+        send_json(fd, 200, if gate::stop("web", key) > 0 { "{\"stopped\":true}" } else { "{\"stopped\":false}" });
         return;
     }
     if action == "new" && method == "POST" {
@@ -301,6 +348,31 @@ fn handle_psyche(fd: i64, method: String, path: String, body: String) {
         return;
     }
     send_err(fd, 404, "no such route");
+}
+
+// A turn may wait minutes for an answer that needs a connection of its own, so turns never hold one of the workers that
+// accept connections. Returns false when the caller has to handle the request itself.
+pub fn queue_turn(fd: i64, method: String, path: String, body: String) -> bool {
+    let queue = util::env_i64("CARL_TURN_QUEUE", -1);
+    if queue < 0 || method != "POST" || !path.starts_with("/carl/conversations/") || !path.ends_with("/messages") {
+        return false;
+    }
+    std::sync::channel_send(queue, format!("{{\"fd\":{},\"path\":{},\"body\":{}}}", fd, util::jq(path), util::jq(body)));
+    true
+}
+
+pub fn turn_loop(queue: i64) -> i64 {
+    while true {
+        match std::sync::channel_recv(queue) {
+            Some(job) => {
+                let fd = util::ji(job.clone(), "fd", -1);
+                dispatch(fd, "POST", util::js(job.clone(), "path"), "", util::js(job, "body"));
+                std::net::close(fd);
+            }
+            None => { break; }
+        }
+    }
+    0
 }
 
 pub fn dispatch(fd: i64, method: String, path: String, query: String, body: String) {

@@ -95,7 +95,7 @@ fn path_used(id: String) -> String {
     std::path::join(dir_used(), format!("{}.json", id))
 }
 
-fn random_hex() -> String {
+pub fn random_hex() -> String {
     let mut args: Vec<String> = Vec::new ();
     args.push("-An");
     args.push("-N32");
@@ -152,6 +152,22 @@ pub fn token_for(sec: String, id: String, chat_id: String, command: String, expi
     std::crypto::sha256::str(format!("carl-approval-v1|{}|{}|{}|{}|{}:{}", sec, id, chat_id, expires_at, command.len() as i64, command))
 }
 
+// The token of a command the agent wants to run. Its own prefix keeps the two kinds apart: a record moved from one kind to
+// the other on disk fails its integrity check.
+fn agent_token_for(sec: String, id: String, subject: String, command: String, expires_at: i64) -> String {
+    std::crypto::sha256::str(format!("carl-agent-approval-v1|{}|{}|{}|{}|{}:{}", sec, id, subject, expires_at, command.len() as i64, command))
+}
+
+fn expected_token(origin: String, id: String, subject: String, command: String, expires_at: i64) -> String {
+    if origin == "post" {
+        return token_for(secret(), format!("post-{}", id), subject, command, expires_at);
+    }
+    if origin == "agent" {
+        return agent_token_for(secret(), id, subject, command, expires_at);
+    }
+    token_for(secret(), id, subject, command, expires_at)
+}
+
 fn err(http: i64, status: String, message: String) -> String {
     format!("{{\"ok\":false,\"http\":{},\"status\":{},\"error\":{}}}", http, util::jq(status), util::jq(message))
 }
@@ -161,17 +177,43 @@ fn record_json(id: String, chat_id: String, command: String, created_at: i64, ex
     util::jq(id), util::jq(chat_id), util::jq(command), created_at, expires_at, util::jq(token), util::jq(status), decided_at)
 }
 
+// Adds who asked to a record. Only commands of the agent carry it: Carl runs an approved /run command itself, while the agent
+// runs its own, so an approval of one must never start the other.
+fn with_origin(record: String, origin: String, reason: String) -> String {
+    if origin.is_empty() {
+        return record;
+    }
+    format!("{},\"origin\":{},\"reason\":{}}}", record.slice(0, (record.len() as i64) - 1), util::jq(origin), util::jq(reason))
+}
+
 // Requests an approval. Returns JSON with "http" (status code) and, on success,
 // approval_id, token, chat_id, command, expires_at, ttl_secs, decision, reason, risk.
 pub fn request_approval(chat_id: String, command: String, ttl_secs: i64) -> String {
     if !util::is_chat_id(chat_id.clone()) {
         return err(400, "invalid_chat_id", "chat_id must be an integer");
     }
+    create(chat_id, command, "", ttl_secs, "")
+}
+
+// The same for a draft post the operator wants to approve from the terminal. Nothing runs it: deciding it only records the answer.
+pub fn request_post_approval(what: String, ttl_secs: i64) -> String {
+    create("operator", what, "", ttl_secs, "post")
+}
+
+// The same for a command the agent wants to run. `subject` is a chat id, or "web/<conversation>" for the web app.
+pub fn request_agent_approval(subject: String, command: String, cwd: String, ttl_secs: i64) -> String {
+    if !util::is_chat_id(subject.clone()) && !subject.starts_with("web/") {
+        return err(400, "invalid_chat_id", "an approval needs a chat or a web conversation");
+    }
+    create(subject, command, cwd, ttl_secs, "agent")
+}
+
+fn create(chat_id: String, command: String, cwd: String, ttl_secs: i64, origin: String) -> String {
     let cmd = command.trim();
     if cmd.is_empty() {
         return err(400, "invalid_command", "command must not be empty");
     }
-    let pol = policy::classify(cmd.clone());
+    let pol: String = if origin == "post" { "{\"decision\":\"confirm\",\"reason\":\"publishes a post\",\"risk\":50}" } else { policy::classify_in(cmd.clone(), cwd) };
     let decision = util::js(pol.clone(), "decision");
     let reason = util::js(pol.clone(), "reason");
     let risk = util::ji(pol, "risk", 100);
@@ -192,8 +234,8 @@ pub fn request_approval(chat_id: String, command: String, ttl_secs: i64) -> Stri
     if std::fs::exists(path_pending(id.clone())) {
         id = std::crypto::sha256::str(format!("id2|{}|{}", id, std::time::monotonic_ns())).slice(0, 20);
     }
-    let token = token_for(sec, id.clone(), chat_id.clone(), cmd.clone(), expires_at);
-    let rec = record_json(id.clone(), chat_id.clone(), cmd.clone(), now, expires_at, token.clone(), "pending", 0);
+    let token = expected_token(origin.clone(), id.clone(), chat_id.clone(), cmd.clone(), expires_at);
+    let rec = with_origin(record_json(id.clone(), chat_id.clone(), cmd.clone(), now, expires_at, token.clone(), "pending", 0), origin, reason.clone());
     if !util::write_private(path_pending(id.clone()), rec) {
         return err(500, "state_unavailable", "could not store the approval");
     }
@@ -236,8 +278,9 @@ pub fn decide_approval(id: String, chat_id: String, token: String, decision: Str
     let r_cmd = util::js(rec.clone(), "command");
     let r_created = util::ji(rec.clone(), "created_at", 0);
     let r_exp = util::ji(rec.clone(), "expires_at", 0);
+    let r_origin = util::js(rec.clone(), "origin");
     let r_tok = util::js(rec, "token");
-    let expect = token_for(secret(), id.clone(), r_chat.clone(), r_cmd.clone(), r_exp);
+    let expect = expected_token(r_origin.clone(), id.clone(), r_chat.clone(), r_cmd.clone(), r_exp);
     if r_id != id {
         return err(403, "tampered_record", "stored approval does not match its id");
     }
@@ -253,7 +296,7 @@ pub fn decide_approval(id: String, chat_id: String, token: String, decision: Str
     let now = std::time::unix_secs();
     if !is_live(now, r_exp) {
         if std::fs::rename(pend.clone(), used.clone()).is_ok() {
-            let _ = util::write_private(used, record_json(id, r_chat, r_cmd, r_created, r_exp, expect, "expired", now));
+            let _ = util::write_private(used, with_origin(record_json(id, r_chat, r_cmd, r_created, r_exp, expect, "expired", now), r_origin, ""));
         }
         return err(410, "expired", "approval expired");
     }
@@ -265,9 +308,9 @@ pub fn decide_approval(id: String, chat_id: String, token: String, decision: Str
     if decision == "approve" {
         status = "approved";
     }
-    let _ = util::write_private(used, record_json(id.clone(), r_chat.clone(), r_cmd.clone(), r_created, r_exp, expect, status.clone(), now));
-    format!("{{\"ok\":true,\"http\":200,\"status\":{},\"approval_id\":{},\"chat_id\":{},\"command\":{}}}",
-    util::jq(status), util::jq(id), util::jq(r_chat), util::jq(r_cmd))
+    let _ = util::write_private(used, with_origin(record_json(id.clone(), r_chat.clone(), r_cmd.clone(), r_created, r_exp, expect, status.clone(), now), r_origin.clone(), ""));
+    format!("{{\"ok\":true,\"http\":200,\"status\":{},\"approval_id\":{},\"chat_id\":{},\"command\":{},\"origin\":{}}}",
+    util::jq(status), util::jq(id), util::jq(r_chat), util::jq(r_cmd), util::jq(r_origin))
 }
 
 // Decision arriving from a chat button: the callback carries only the approval id, so the
@@ -285,6 +328,77 @@ pub fn decide_for_chat(id: String, chat_id: String, decision: String) -> String 
         }
     }
     decide_approval(id, chat_id, token, decision)
+}
+
+// Where one approval stands: "pending", "approved", "denied", "expired", or "gone" when there is no trustworthy record.
+// Anything that is not "approved" means the command must not run.
+pub fn outcome(id: String) -> String {
+    if !util::is_hex_id(id.clone()) {
+        return "gone";
+    }
+    let mut decided = false;
+    let mut r = std::fs::read_to_string(path_pending(id.clone()));
+    if r.is_err() {
+        decided = true;
+        r = std::fs::read_to_string(path_used(id.clone()));
+    }
+    if r.is_err() {
+        return "gone";
+    }
+    let rec = r.unwrap();
+    let exp = util::ji(rec.clone(), "expires_at", 0);
+    let expect = expected_token(util::js(rec.clone(), "origin"), id, util::js(rec.clone(), "chat_id"), util::js(rec.clone(), "command"), exp);
+    if !util::ct_eq(expect, util::js(rec.clone(), "token")) {
+        return "gone";
+    }
+    let status = util::js(rec, "status");
+    // The record is moved before its status is written, so for a moment a decided one still says pending.
+    if !decided || status == "pending" {
+        return if is_live(std::time::unix_secs(), exp) { "pending" } else { "expired" };
+    }
+    status
+}
+
+// Takes back a question nobody can act on any more, so a late tap cannot approve it.
+pub fn withdraw(id: String) {
+    if !util::is_hex_id(id.clone()) {
+        return;
+    }
+    let used = path_used(id.clone());
+    if !std::fs::rename(path_pending(id), used.clone()).is_ok() {
+        return;
+    }
+    let r = std::fs::read_to_string(used.clone());
+    if r.is_ok() {
+        let _ = util::write_private(used, r.unwrap().replace("\"status\":\"pending\"", "\"status\":\"expired\""));
+    }
+}
+
+// The agent's open questions as a JSON array; `subject` limits it to one chat or conversation, "" means all.
+pub fn agent_pending(subject: String) -> String {
+    let dir = dir_pending();
+    if !std::fs::is_dir(dir.clone()) {
+        return "[]";
+    }
+    let now = std::time::unix_secs();
+    let mut out = String::new ();
+    for name in std::fs::read_dir(dir.clone()) {
+        if name.ends_with(".json") {
+            let r = std::fs::read_to_string(std::path::join(dir.clone(), name));
+            if r.is_ok() {
+                let rec = r.unwrap();
+                let who = util::js(rec.clone(), "chat_id");
+                let exp = util::ji(rec.clone(), "expires_at", 0);
+                if util::js(rec.clone(), "origin") == "agent" && is_live(now, exp) && (subject.is_empty() || who == subject) {
+                    let cmd = util::js(rec.clone(), "command");
+                    let item = format!("{{\"id\":{},\"command\":{},\"reason\":{},\"expires_at\":{}}}",
+                    util::jq(util::js(rec.clone(), "id")), util::jq(cmd), util::jq(util::js(rec, "reason")), exp);
+                    out = if out.is_empty() { item } else { format!("{},{}", out, item) };
+                }
+            }
+        }
+    }
+    format!("[{}]", out)
 }
 
 // Moves expired pending approvals aside and returns how many are still pending.
@@ -321,6 +435,36 @@ pub fn execute(command: String) -> String {
     }
     let timeout_ms = util::clamp_i64(util::env_i64("CARL_RUN_TIMEOUT_MS", 30000), 100, 600000);
     sandbox::run_command(command, util::env_or("CARL_WORKDIR", ""), timeout_ms)
+}
+
+#[test]
+fn test_agent_approvals() {
+    let dir = std::path::join(std::env::temp_dir(), format!("carl-agent-approvals-{}", std::time::monotonic_ns()));
+    std::env::set_var("CARL_STATE_DIR", dir.clone());
+    assert_eq!(util::ji(request_agent_approval("nobody", "rm x", "/", 60), "http", 0), 400);
+    assert_eq!(util::js(request_agent_approval("web/web:main", "rm -rf /", "/", 60), "status"), "denied_by_policy");
+    let a = util::js(request_agent_approval("web/web:main", "rm -rf build", "/", 60), "approval_id");
+    let b = util::js(request_agent_approval("42", "rm two", "/", 60), "approval_id");
+    assert_eq!(util::jarr_len(agent_pending("")), 2);
+    assert_eq!(util::js(util::jarr_item(agent_pending("web/web:main"), 0), "command"), "rm -rf build");
+    assert_eq!(outcome(a.clone()), "pending");
+    // Only the conversation that was asked can answer.
+    assert_eq!(util::js(decide_for_chat(a.clone(), "42", "approve"), "status"), "chat_mismatch");
+    let ok = decide_for_chat(a.clone(), "web/web:main", "approve");
+    assert_eq!(util::js(ok.clone(), "status"), "approved");
+    assert_eq!(util::js(ok, "origin"), "agent");
+    assert_eq!(outcome(a), "approved");
+    withdraw(b.clone());
+    assert_eq!(outcome(b.clone()), "expired");
+    assert_eq!(util::js(decide_for_chat(b, "42", "approve"), "status"), "already_used");
+    // Turning an agent record into a /run record on disk, which Carl would execute, breaks its token.
+    let c = util::js(request_agent_approval("42", "rm three", "/", 60), "approval_id");
+    let p = path_pending(c.clone());
+    assert!(std::fs::write_atomic(p.clone(), std::fs::read_to_string(p).unwrap().replace(",\"origin\":\"agent\"", "")).is_ok());
+    assert_eq!(util::js(decide_for_chat(c.clone(), "42", "approve"), "status"), "tampered_record");
+    assert_eq!(outcome(c), "gone");
+    assert_eq!(outcome("ffffffffffffffffffff"), "gone");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

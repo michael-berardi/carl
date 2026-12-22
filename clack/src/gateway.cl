@@ -3,6 +3,7 @@ use crate::portal_assets;
 use crate::portal;
 use crate::schedules;
 use crate::sandbox;
+use crate::gate;
 // Native multi-threaded HTTP gateway.
 //
 //   GET  /health                 status, version, uptime, pending approvals (no auth)
@@ -263,8 +264,9 @@ fn handle_approval_decide(fd: i64, body: String, lock: i64) {
         respond(fd, util::ji(res.clone(), "http", 500), res);
         return;
     }
-    let command = util::js(res, "command");
-    if util::jfalse(body, "execute") {
+    let command = util::js(res.clone(), "command");
+    // The agent runs its own command as soon as the gate lets it; Carl must not run it a second time.
+    if util::jfalse(body, "execute") || !util::js(res, "origin").is_empty() {
         respond(fd, 200, format!("{{\"ok\":true,\"status\":\"approved\",\"approval_id\":{},\"chat_id\":{},\"command\":{},\"executed\":false}}",
         util::jq(id), util::jq(chat_id), util::jq(command)));
         return;
@@ -352,6 +354,9 @@ fn handle_connection(fd: i64, lock: i64) {
     if !authorized(head) {
         respond(fd, 401, error_body("authentication_error", "missing or invalid bearer token"));
         std::net::close(fd);
+        return;
+    }
+    if portal::queue_turn(fd, method.clone(), path.clone(), body.clone()) {
         return;
     }
     if path.starts_with("/carl/") {
@@ -492,6 +497,14 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         return 0;
     }
 
+    gate::sweep();
+    let queue = std::sync::channel_new();
+    std::env::set_var("CARL_TURN_QUEUE", format!("{}", queue));
+    let mut turns: i64 = 0;
+    while turns < 16 {
+        let _ = std::thread::spawn(portal::turn_loop, queue);
+        turns = turns + 1;
+    }
     if telegram_on {
         let _ = std::thread::spawn(telegram::poll_forever, lock);
     }

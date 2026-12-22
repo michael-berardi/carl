@@ -6,7 +6,7 @@
   <a href="https://github.com/michael-berardi/carl/releases/latest"><img src="https://img.shields.io/github/v/release/michael-berardi/carl?style=flat-square&label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/runtime-Clack%20Native%20%C2%B7%20Zero%20Node-111827?style=flat-square" alt="Clack Native · Zero Node">
-  <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20WSL-555?style=flat-square" alt="macOS, Linux, WSL">
+  <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20silicon-555?style=flat-square" alt="macOS on Apple silicon">
 </p>
 
 <p align="center">
@@ -22,28 +22,22 @@ Carl is a bot gateway for people who run AI agents. One process on your own mach
 
 <table>
 <tr><td><b>Lives in your chats</b></td><td>Telegram, Slack and Discord from one process, one conversation per chat or thread. Voice notes, photos, files and PDFs. A message sent mid-turn joins that turn. In team groups it answers only when addressed.</td></tr>
-<tr><td><b>Asks before risky actions</b></td><td>Deletes, <code>git push</code>, deploys and billing changes show you the exact command with <b>Run once</b> and <b>Deny</b>. <code>sudo</code> and force-pushes to <code>main</code> never run. Unattended runs refuse instead of asking.</td></tr>
-<tr><td><b>Kernel sandbox on macOS</b></td><td>Shell, MCP servers and file tools run under one Seatbelt profile. The agent can write only its own folders and cannot read Carl's secrets or your SSH, AWS, GPG and Keychain stores.</td></tr>
+<tr><td><b>Asks before risky actions</b></td><td>Every shell command of the agent is judged before it runs. Ordinary work runs at once. A recursive delete, a <code>git push</code>, a deploy or another risky command shows you the exact command with <b>Run once</b> and <b>Deny</b> in Telegram or the web app. Wiping your home folder or a disk, <code>sudo</code> and force-pushes to <code>main</code> never run. Schedules, the API and <code>carl ask</code> refuse instead of asking.</td></tr>
+<tr><td><b>Kernel sandbox on macOS</b></td><td>Commands you send with <code>/run</code> and command schedules run under a Seatbelt profile that cannot read Carl's secrets or your SSH, AWS, GPG and Keychain stores. The native binary does not sandbox the agent's own commands; those are held by the approval above.</td></tr>
 <tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~600 KB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.1</a> with zero Node.js runtime (<code>186</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
+<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~1 MB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.1</a> with zero Node.js runtime (<code>294</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
 </table>
 
 ## Install
 
-macOS or Linux:
+macOS 14+ on Apple silicon:
 
 ```sh
 curl -fsSL https://github.com/michael-berardi/carl/releases/latest/download/install.sh | sh
 carl setup      # channel, credentials, model, health check
 carl gateway    # chats, web app, API and schedules
-```
-
-Windows (PowerShell, runs Carl in WSL):
-
-```powershell
-irm https://github.com/michael-berardi/carl/releases/latest/download/install.ps1 | iex
 ```
 
 The installer checks the release archive's SHA-256 against `SHA256SUMS`, installs the standalone native `carl` binary (zero Node.js runtime) into `~/.carl/app/current`, and links `~/.local/bin/carl` (add `~/.local/bin` to your PATH if needed). Setup stores secrets in a file only you can read. For Telegram it asks you to message your bot once, so it knows who you are; by default it answers nobody else.
@@ -97,7 +91,7 @@ Stop Carl and delete that folder to remove them; optional integrations, caches a
 
 ## Safety
 
-Carl runs tools with your permissions, because it does real work. On macOS a kernel sandbox keeps the agent away from Carl's own files, its secrets and your credential stores. A guard asks before risky commands. Linux and Windows have the guard but no kernel boundary, and on every platform the agent can still use the network and the tools you give it. Read [docs/SAFETY.md](docs/SAFETY.md) before giving an agent access to files or tools.
+Carl runs tools with your permissions, because it does real work. It judges every shell command of the agent first: ordinary commands run, risky ones wait for your **Run once**, and the worst never run. When Carl cannot ask you, a risky command does not run. A command that runs has your full permissions: the native binary does not put the agent in a sandbox, and the guard cannot see what a script does inside. Read [docs/SAFETY.md](docs/SAFETY.md) before giving an agent access to files or tools.
 
 ## Documentation
 
@@ -107,7 +101,7 @@ Carl runs tools with your permissions, because it does real work. On macOS a ker
 | [Configuration](docs/CONFIGURATION.md) | `carl.json`, MCP servers, voice notes, every command |
 | [Models and routing](docs/MODELS.md) | Fallbacks, plan-first chains, local models, the Claude Code route |
 | [Schedules](docs/SCHEDULES.md) | Cron and interval jobs, command jobs, skip gates, the waste check |
-| [Safety](docs/SAFETY.md) | The macOS sandbox, the approval guard and what neither covers |
+| [Safety](docs/SAFETY.md) | What runs, what asks, what is refused, and what is not covered |
 | [The psyche](docs/PSYCHE.md) | Self, persona, shadow, lessons, procedures and the mirror |
 | [Modules](docs/MODULES.md) | Work queue, asks, feedback intake, UltraTerm, your own extensions |
 | [Posting](docs/POSTING.md) | Social posts from draft files, only after your approval |
@@ -127,10 +121,10 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 ## Native Clack Architecture
 
-Carl `1.0.13` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
+Carl `1.0.14` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
 
-- **Contract-verified:** `clack verify --strict .` passes with **186 proved / 151 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
-- **Single binary with embedded Web App PWA:** ~600 KB executable (`68x` smaller than the Node runtime), `~4–7 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
+- **Contract-verified:** `clack verify --strict .` passes with **294 proved / 579 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
+- **Single binary with embedded Web App PWA:** ~1 MB executable (`40x` smaller than the Node runtime), `~4–8 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
 - **Full suite:**
 
 ```sh

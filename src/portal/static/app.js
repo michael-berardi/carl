@@ -165,12 +165,39 @@ async function openConversation(key) {
   const lines = [...(at < 0 ? data : data.slice(0, at)).map(line), ...(live?.key === key ? live.nodes : [])];
   $("#messages").replaceChildren(...(lines.length ? lines : [empty()]));
   scrollDown();
+  if (live?.key === key) return;
+  // After a reload the stream is gone, but a question of the turn behind it still waits for its answer.
+  const waiting = await api(`/carl/conversations/${encodeURIComponent(key)}/approvals`).catch(() => ({ data: [] }));
+  if (mine !== opening || live?.key === key || !waiting.data?.length) return;
+  $("#messages .empty")?.remove();
+  $("#messages").append(...waiting.data.map((a) => approvalCard(key, a)));
+  scrollDown();
 }
 
 function line(m) {
   if (m.role === "tool") return el("li", { class: "tool" }, `⚙ ${m.tool} ${m.text}`);
   return el("li", { class: m.role }, m.role === "assistant" ? rich(m.text) : m.text, m.model && m.role === "assistant" ? el("span", { class: "meta" }, `${m.model.split("/").pop()} · ${time(m.at)}`) : null);
 }
+const APPROVAL_ENDS = { approved: "Approved", denied: "Denied. Nothing was run.", expired: "Expired. Nothing was run." };
+/** A command the agent may run only after a tap: all of it, never shortened, with the two answers. */
+function approvalCard(key, a) {
+  const answer = (decision) => async () => {
+    for (const b of card.querySelectorAll("button")) b.disabled = true;
+    try { closeApproval(card, (await api(`/carl/conversations/${encodeURIComponent(key)}/approvals`, { method: "POST", body: { id: a.id, decision } })).status); }
+    catch (err) {
+      if (!card.querySelector("button")) return; // the stream was faster and has closed it
+      for (const b of card.querySelectorAll("button")) b.disabled = false;
+      report(err);
+    }
+  };
+  const card = el("li", { class: "approval", "data-approval": a.id, role: "group", "aria-label": "Approval needed" },
+    el("strong", {}, "Run this command?"),
+    el("pre", { class: "code", tabindex: "0" }, a.command),
+    el("small", {}, a.reason),
+    el("div", { class: "answers" }, el("button", { type: "button", onclick: answer("approve") }, "Run once"), el("button", { type: "button", class: "quiet", onclick: answer("deny") }, "Deny")));
+  return card;
+}
+function closeApproval(card, status) { card?.querySelector(".answers")?.replaceChildren(APPROVAL_ENDS[status] ?? "Closed. Nothing was run."); }
 function scrollDown() { const box = $("#messages"); box.scrollTop = box.scrollHeight; }
 /** Whether the end of the thread is in view: only then does it follow a reply being written. */
 function atEnd() { const box = $("#messages"); return box.scrollHeight - box.scrollTop - box.clientHeight < 80; }
@@ -220,8 +247,17 @@ $("#composer").addEventListener("submit", async (e) => {
           const row = el("li", { class: "tool" }, `⚙ ${data.name} ${data.detail}`);
           live.nodes.splice(-1, 0, row);
           if (reply.isConnected) reply.before(row);
+        } else if (event === "approval") {
+          const card = approvalCard(key, data);
+          live.nodes.splice(-1, 0, card);
+          $("#messages").removeAttribute("aria-busy"); // the turn stands still until this is answered
+          if (reply.isConnected) { reply.before(card); scrollDown(); }
+        } else if (event === "approval_closed") {
+          closeApproval(live.nodes.find((n) => n.dataset?.approval === data.id), data.status);
+          $("#messages").setAttribute("aria-busy", "true");
         } else if (event === "done") {
           finished = true;
+          for (const n of live.nodes) if (n.dataset?.approval && n.querySelector("button")) closeApproval(n, "expired");
           if (data.steered) reply.textContent = "(added to the running reply)";
           else if (!data.ok) reply.replaceChildren(rich(`${data.text ? data.text + "\n\n" : ""}${data.aborted ? "Stopped." : `Run failed: ${data.error}`}`));
           else reply.replaceChildren(rich(data.text || "Done."));

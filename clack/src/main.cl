@@ -4,8 +4,11 @@
 mod util;
 mod config;
 mod sandbox;
+mod shell;
+mod rx;
 mod policy;
 mod approvals;
+mod gate;
 mod runner;
 mod schedules;
 mod psyche;
@@ -35,6 +38,9 @@ fn check_gauss() -> String {
     va.push("--version");
     let vo = std::process::run_timeout(gbin.clone(), va, "", 5000);
     let gv = if vo.ok { vo.stdout_str.trim() } else { gbin.clone() };
+    if !runner::has_gate(gbin.clone()) {
+        return check_json("gauss", "fail", runner::no_gate_message(format!("{} ({})", gbin, gv)));
+    }
     check_json("gauss", "ok", format!("{} ({})", gbin, gv))
 }
 
@@ -65,7 +71,9 @@ fn doctor(as_json: bool) -> i64 {
     let mut failed = false;
 
     items.push(check_json("runtime", "ok", format!("carl {} (clack native, {}/{})", util::version(), std::env::os(), std::env::arch())));
-    items.push(check_gauss());
+    let runner_check = check_gauss();
+    if util::js(runner_check.clone(), "status") == "fail" { failed = true; }
+    items.push(runner_check);
     items.push(check_sandbox());
 
     let cfg = config::config_file();
@@ -105,6 +113,14 @@ fn doctor(as_json: bool) -> i64 {
     }
 
     items.push(check_json("schedules", "ok", format!("{} configured", schedules::count())));
+
+    let wrong = policy::guard_problem();
+    if wrong.is_empty() {
+        items.push(check_json("guard", "ok", format!("mode {}", if util::js(util::jsub(config::read_config_text(), "guard"), "mode") == "strict" { "strict" } else { "risky" })));
+    } else {
+        failed = true;
+        items.push(check_json("guard", "fail", format!("{}; until it is right, every command of the agent asks", wrong)));
+    }
 
     if as_json {
         let mut arr = "[";
@@ -242,9 +258,16 @@ fn cmd_gateway(args: Vec<String>) -> i64 {
 }
 
 fn run_cli() -> i64 {
-    config::load_env_file();
     let args = std::env::args();
     let n = args.len() as i64;
+    // Called by Gauss before each command of the agent. It needs none of the settings or secrets loaded below.
+    if n > 1 && args[1] == "tool-gate" {
+        return gate::cmd_gate(args);
+    }
+    config::load_env_file();
+    // Both belong to this process alone; a value inherited from another Carl would name nothing here.
+    std::env::set_var("CARL_SPAWN_LOCK", format!("{}", std::sync::mutex_new()));
+    std::env::set_var("CARL_TURN_QUEUE", "");
     if n < 2 {
         println!("{}", usage());
         return 2;

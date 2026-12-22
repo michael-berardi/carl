@@ -205,9 +205,12 @@ function judgeSegment(s: { verb: string; args: string; text: string }, sandboxed
   if (verb === "screen" && /(^|\s)-X\b/.test(args)) return { level: "dangerous", reason: "screen driving another terminal" };
   // Indirection hides the real command: ask.
   if (verb === "eval" || verb === "source" || verb === ".") return { level: "dangerous", reason: `${verb} runs code the guard cannot see` };
-  if (/^(ba|z|k|da|fi)?sh$/.test(verb) && /(^|\s)-[a-zA-Z]*c(\s|$)/.test(args)) return { level: "dangerous", reason: `${verb} -c runs code the guard cannot see` };
+  // Options after a script file belong to the script (`node server.js -p 3000`), and `--version` runs nothing.
+  const scriptFirst = !!words[0] && !words[0].startsWith("-");
+  const asksVersion = words.length === 1 && /^(--version|-V|-v|--help|-h)$/.test(words[0]);
+  if (/^(ba|z|k|da|fi)?sh$/.test(verb) && !scriptFirst && /(^|\s)-[a-zA-Z]*c(\s|$)/.test(args)) return { level: "dangerous", reason: `${verb} -c runs code the guard cannot see` };
   // A shell or interpreter with no script file reads its code from stdin (a pipe or heredoc): unseen code.
-  if (!sandboxed && /^((ba|z|k|da|fi)?sh|python[0-9.]*|node|perl|ruby|php|osascript|deno|bun)$/.test(verb)) {
+  if (!sandboxed && !asksVersion && !(verb === "node" && words.includes("--test")) && /^((ba|z|k|da|fi)?sh|python[0-9.]*|node|perl|ruby|php|osascript|deno|bun)$/.test(verb)) {
     const words = args.split(/\s+/).filter(Boolean);
     const script = words.find((w) => !w.startsWith("-") || w === "-");
     if (!script || script === "-" || /^\/dev\/stdin$/.test(script)) return { level: "dangerous", reason: `${verb} reading code from stdin` };
@@ -217,7 +220,7 @@ function judgeSegment(s: { verb: string; args: string; text: string }, sandboxed
     php: /(^|\s)-[a-zA-Z]*r/, osascript: /(^|\s)-e/, bun: /(^|\s)(-e|--eval|-p|--print)/, deno: /(^|\s)eval\b/,
   };
   const interp = verb.replace(/[0-9.]+$/, "");
-  if (inline[interp]?.test(args) && !(sandboxed && interp !== "osascript")) return { level: "dangerous", reason: `${verb} with inline code` };
+  if (inline[interp]?.test(args) && !asksVersion && !(scriptFirst && !["deno", "bun"].includes(interp)) && !(sandboxed && interp !== "osascript")) return { level: "dangerous", reason: `${verb} with inline code` };
   if (verb.startsWith("$")) return { level: "dangerous", reason: "a variable used as the command" };
   if (verb === "base64" && /(^|\s)(-d|--decode|-D)(\s|$)/.test(args)) return { level: "dangerous", reason: "decoding hidden content" };
   // Publishing, deploys, production data, billing.
@@ -235,7 +238,9 @@ function judgeWhole(normalised: string): Verdict {
   if (/\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(normalised)) return { level: "dangerous", reason: "piping a download into a shell" };
   if (/(>|\btee\b\s+(-a\s+)?)\s*\S*\/(\.ssh|\.aws|\.gnupg|LaunchAgents|LaunchDaemons)\//.test(normalised)) return { level: "dangerous", reason: "writes to credential or service directories" };
   if (/(>|\btee\b\s+(-a\s+)?)\s*\S*(\.env\b|auth\.json|\.zshrc|\.bashrc|\.zprofile|\.bash_profile|\.profile)\b/.test(normalised)) return { level: "dangerous", reason: "writes to secrets or shell startup files" };
-  if (/\b(cat|less|more|head|tail|strings|xxd|base64|cp|scp|grep|rg|sed|awk)\b[^\n|;]*(\/\.env\b|^\.env\b|\s\.env\b|auth\.json|id_rsa|id_ed25519|\.pem\b)/.test(normalised)) return { level: "dangerous", reason: "reading secrets" };
+  // What grep and rg look for is not a file they read.
+  const files = normalised.replace(/\b(grep|rg)((?:\s+-[^\sf]+)*)\s+[^\s-]\S*/g, "$1$2 _");
+  if (/\b(cat|less|more|head|tail|strings|xxd|base64|cp|scp|grep|rg|sed|awk)\b[^\n|;]*(\/\.env\b|^\.env\b|\s\.env\b|auth\.json|id_rsa(?!\.pub)|id_ed25519(?!\.pub)|\.pem\b)/.test(files)) return { level: "dangerous", reason: "reading secrets" };
   return { level: "ok" };
 }
 

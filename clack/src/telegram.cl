@@ -1,4 +1,5 @@
 use crate::schedules;
+use crate::gate;
 // Native Telegram Bot API client and tap-to-approve chat flow.
 //
 //   CARL_TELEGRAM_BOT_TOKEN   bot token (required for --telegram)
@@ -62,6 +63,30 @@ pub fn approval_keyboard(id: String) -> String {
     util::jq(format!("approve:{}", id)), util::jq(format!("deny:{}", id)))
 }
 
+// Asks about a command of the agent. The whole command is shown, in messages before the card when it does not fit on it: a tap
+// must never approve a part nobody saw. Returns false when it could not all be sent.
+pub fn ask_for_agent(chat_id: String, req: String) -> bool {
+    let command = util::js(req.clone(), "command");
+    let id = util::js(req.clone(), "approval_id");
+    let mut shown = command.clone();
+    if (command.len() as i64) > 3000 {
+        let mut rest = command.clone();
+        while !rest.is_empty() {
+            let part = util::truncate_utf8(rest.clone(), 3500);
+            if part.is_empty() || !send_message(chat_id.clone(), part.clone(), "") {
+                return false;
+            }
+            rest = rest.slice(part.len() as i64, rest.len() as i64);
+        }
+        shown = format!("(the {} bytes above)", command.len() as i64);
+    }
+    let card = format!("The agent wants to run\n\n{}\n\nWhy Carl asks: {}\nExpires in {}s. Nothing runs until you tap.",
+    shown, util::js(req.clone(), "reason"), util::ji(req, "ttl_secs", 0));
+    let keyboard = format!("{{\"inline_keyboard\":[[{{\"text\":\"Run once\",\"callback_data\":{}}},{{\"text\":\"Deny\",\"callback_data\":{}}}]]}}",
+    util::jq(format!("approve:{}", id)), util::jq(format!("deny:{}", id)));
+    send_message(chat_id, card, keyboard)
+}
+
 pub fn send_message(chat_id: String, text: String, reply_markup: String) -> bool {
     if !util::is_chat_id(chat_id.clone()) {
         return false;
@@ -108,7 +133,7 @@ fn load_offset() -> i64 {
 }
 
 fn help_text() -> String {
-    "Commands:\n/run <command> - ask to run a shell command (always needs a tap to approve)\n/policy <command> - show how a command is classified\n/help - this message\nAny other text is sent to the configured Gauss runner."
+    "Commands:\n/run <command> - ask to run a shell command (always needs a tap to approve)\n/policy <command> - show how a command is classified\n/stop - stop the turn in this chat\n/help - this message\nAny other text is sent to the configured Gauss runner."
 }
 
 // First word of a message with any @botname suffix removed, e.g. "/run@bot ls" -> "/run".
@@ -171,7 +196,105 @@ fn handle_run(chat_id: String, command: String, lock: i64) {
     let _ = send_message(chat_id, card, approval_keyboard(id));
 }
 
-fn handle_message(msg: String, lock: i64) {
+// ---- Agent turns ----
+//
+// A turn may wait minutes for a tap, and the tap arrives through the same poll that brought the message, so turns run beside
+// the poll. A chat with a turn under way keeps its lane, so its messages are answered one after another; any other chat gets
+// a lane that is free, or a new one.
+
+const MAX_LANES: i64 = 64;
+
+struct Lanes {
+    finished: i64, inbox: Vec<i64>, chat: Vec<String>, waiting: Vec<i64>
+}
+
+fn open_lanes() -> Lanes {
+    Lanes { finished: std::sync::channel_new(), inbox: Vec::new (), chat: Vec::new (), waiting: Vec::new () }
+}
+
+fn lane_loop(inbox: i64) -> i64 {
+    let hello = std::sync::channel_recv(inbox).unwrap_or("").split(" ");
+    let finished = hello[0].parse_i64().unwrap_or(-1);
+    while true {
+        match std::sync::channel_recv(inbox) {
+            Some(job) => {
+                answer_message(util::js(job.clone(), "chat"), util::js(job, "text"));
+                std::sync::channel_send(finished, hello[1].clone());
+            }
+            None => { break; }
+        }
+    }
+    0
+}
+
+// Notes the turns that ended. Returns how many are still going on or waiting.
+fn settle(lanes: &mut Lanes) -> i64 {
+    while true {
+        match std::sync::channel_try_recv(lanes.finished) {
+            Some(n) => {
+                let i = n.parse_i64().unwrap_or(-1);
+                if i >= 0 && i < (lanes.waiting.len() as i64) { lanes.waiting[i as usize] = lanes.waiting[i as usize] - 1; }
+            }
+            None => { break; }
+        }
+    }
+    let mut busy: i64 = 0;
+    for n in lanes.waiting.clone() { busy = busy + n; }
+    busy
+}
+
+// The lane for the next message of a chat; -1 when there is none.
+fn lane_for(lanes: &mut Lanes, chat_id: String) -> i64 {
+    let n = lanes.inbox.len() as i64;
+    let mut free: i64 = -1;
+    let mut i: i64 = 0;
+    while i < n {
+        if lanes.waiting[i as usize] > 0 {
+            if lanes.chat[i as usize] == chat_id { return i; }
+        } else if free < 0 {
+            free = i;
+        }
+        i = i + 1;
+    }
+    if free < 0 && n < MAX_LANES {
+        let inbox = std::sync::channel_new();
+        std::sync::channel_send(inbox, format!("{} {}", lanes.finished, n));
+        if std::thread::spawn(lane_loop, inbox) > 0 {
+            lanes.inbox.push(inbox);
+            lanes.chat.push("");
+            lanes.waiting.push(0);
+            free = n;
+        }
+    }
+    free
+}
+
+fn start_turn(chat_id: String, text: String, lanes: &mut Lanes) {
+    let _ = settle(&mut *lanes);
+    let lane = lane_for(&mut *lanes, chat_id.clone());
+    if lane < 0 {
+        let _ = send_message(chat_id, "Carl is working in too many chats at once. Send this again in a moment.", "");
+        return;
+    }
+    lanes.chat[lane as usize] = chat_id.clone();
+    lanes.waiting[lane as usize] = lanes.waiting[lane as usize] + 1;
+    std::sync::channel_send(lanes.inbox[lane as usize], format!("{{\"chat\":{},\"text\":{}}}", util::jq(chat_id), util::jq(text)));
+}
+
+fn answer_message(chat_id: String, text: String) {
+    let r = runner::run_turn(text, "", "telegram", chat_id.clone(), -1);
+    if util::jtrue(r.clone(), "ok") {
+        let mut reply = util::js(r, "text");
+        if reply.is_empty() {
+            reply = "(empty reply)";
+        }
+        let _ = send_message(chat_id, reply, "");
+    } else {
+        let _ = send_message(chat_id, format!("Runner error: {}", util::js(r, "error")), "");
+    }
+}
+
+fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
     let chat_id = util::js(util::jsub(msg.clone(), "chat"), "id");
     if !chat_allowed(chat_id.clone()) {
         // No reply: an unlisted chat learns nothing about the bot.
@@ -196,6 +319,10 @@ fn handle_message(msg: String, lock: i64) {
         let _ = send_message(chat_id, format!("Configured schedules: {}", schedules::count()), "");
         return;
     }
+    if word == "/stop" {
+        let _ = send_message(chat_id.clone(), if gate::stop("telegram", chat_id) > 0 { "Stopped." } else { "Nothing is running here." }, "");
+        return;
+    }
     if word == "/new" {
         let _ = send_message(chat_id, "Started a fresh conversation.", "");
         return;
@@ -218,16 +345,7 @@ fn handle_message(msg: String, lock: i64) {
         let _ = send_message(chat_id, help_text(), "");
         return;
     }
-    let r = runner::run_prompt(text, "");
-    if util::jtrue(r.clone(), "ok") {
-        let mut reply = util::js(r, "text");
-        if reply.is_empty() {
-            reply = "(empty reply)";
-        }
-        let _ = send_message(chat_id, reply, "");
-    } else {
-        let _ = send_message(chat_id, format!("Runner error: {}", util::js(r, "error")), "");
-    }
+    start_turn(chat_id, text, lanes);
 }
 
 fn handle_callback(cb: String, lock: i64) {
@@ -266,6 +384,14 @@ fn handle_callback(cb: String, lock: i64) {
     let status = util::js(res.clone(), "status");
     let command = util::js(res.clone(), "command");
 
+    if status == "approved" && util::js(res.clone(), "origin") == "agent" {
+        // The agent runs its own command as soon as the gate lets it.
+        let _ = answer_callback_query(cb_id, "Approved. The agent goes on.", false);
+        if message_id > 0 {
+            let _ = edit_message_text(chat_id, message_id, format!("Approved\n\nCommand:\n{}", command));
+        }
+        return;
+    }
     if status == "approved" {
         let _ = answer_callback_query(cb_id, "Approved. Running...", false);
         if message_id > 0 {
@@ -300,7 +426,7 @@ fn handle_callback(cb: String, lock: i64) {
         why = "This approval expired. Nothing was run.";
     }
     if status == "already_used" {
-        why = "This approval was already decided.";
+        why = "This approval was already decided or has expired.";
     }
     if status == "chat_mismatch" {
         why = "This approval belongs to a different chat.";
@@ -316,10 +442,10 @@ fn handle_callback(cb: String, lock: i64) {
     }
 }
 
-fn handle_update(u: String, lock: i64) {
+fn handle_update(u: String, lock: i64, lanes: &mut Lanes) {
     let msg = util::jsub(u.clone(), "message");
     if msg != "null" {
-        handle_message(msg, lock);
+        handle_message(msg, lock, &mut *lanes);
         return;
     }
     let cb = util::jsub(u, "callback_query");
@@ -329,7 +455,7 @@ fn handle_update(u: String, lock: i64) {
 }
 
 // One getUpdates long-poll cycle. Returns the number of updates handled, or -1 on failure.
-pub fn poll_cycle(lock: i64, timeout_secs: i64) -> i64 {
+fn poll_cycle(lock: i64, timeout_secs: i64, lanes: &mut Lanes) -> i64 {
     let wait = util::clamp_i64(timeout_secs, 0, 50);
     let offset = load_offset();
     let body = format!("{{\"offset\":{},\"timeout\":{},\"allowed_updates\":[\"message\",\"callback_query\"]}}", offset, wait);
@@ -358,24 +484,38 @@ pub fn poll_cycle(lock: i64, timeout_secs: i64) -> i64 {
             // Persist before handling so a crash never replays a command request.
             let _ = std::fs::write_atomic(offset_path(), format!("{}", next));
         }
-        handle_update(u, lock);
+        handle_update(u, lock, &mut *lanes);
         i = i + 1;
     }
     n
 }
 
-// Drains pending updates and returns: 0 on success, 1 on failure. Used by --telegram --once.
+// Drains pending updates, waits for the turns they started (still polling, for the taps those need) and returns: 0 on
+// success, 1 on failure. Used by --telegram --once.
 pub fn run_once(lock: i64) -> i64 {
+    let mut lanes = open_lanes();
     let mut cycles: i64 = 0;
-    while cycles < 50 {
-        let n = poll_cycle(lock, 0);
+    let mut busy: i64 = 0;
+    let mut failures: i64 = 0;
+    while true {
+        let n = poll_cycle(lock, 0, &mut lanes);
+        busy = settle(&mut lanes);
         if n < 0 {
-            return 1;
+            failures = failures + 1;
+            if busy <= 0 || failures >= 30 {
+                return 1;
+            }
+            std::time::sleep_ms(1000);
+            continue;
         }
-        if n == 0 {
+        failures = 0;
+        cycles = cycles + 1;
+        if busy <= 0 && (n == 0 || cycles >= 50) {
             return 0;
         }
-        cycles = cycles + 1;
+        if n == 0 {
+            std::time::sleep_ms(250);
+        }
     }
     0
 }
@@ -384,8 +524,9 @@ pub fn run_once(lock: i64) -> i64 {
 pub fn poll_forever(arg: i64) -> i64 {
     let wait = util::clamp_i64(util::env_i64("CARL_TELEGRAM_POLL_TIMEOUT_SECS", 25), 0, 50);
     let mut backoff_ms: i64 = 1000;
+    let mut lanes = open_lanes();
     while true {
-        let n = poll_cycle(arg, wait);
+        let n = poll_cycle(arg, wait, &mut lanes);
         if n < 0 {
             std::time::sleep_ms(backoff_ms);
             backoff_ms = util::clamp_i64(backoff_ms * 2, 1000, 30000);
@@ -409,6 +550,23 @@ fn test_allowlist_is_strict() {
     std::env::set_var("CARL_ALLOWED_CHAT_IDS", "");
     assert!(!chat_allowed("4242"));
     assert_eq!(allowed_count(), 0);
+}
+
+#[test]
+fn test_chats_do_not_share_a_lane() {
+    let mut lanes = open_lanes();
+    let a = lane_for(&mut lanes, "100");
+    lanes.chat[a as usize] = "100";
+    lanes.waiting[a as usize] = 2;
+    // The old rule put 100 and 108 in the same lane.
+    let b = lane_for(&mut lanes, "108");
+    assert!(b != a);
+    assert_eq!(lane_for(&mut lanes, "100"), a);
+    std::sync::channel_send(lanes.finished, format!("{}", a));
+    assert_eq!(settle(&mut lanes), 1);
+    std::sync::channel_send(lanes.finished, format!("{}", a));
+    assert_eq!(settle(&mut lanes), 0);
+    assert_eq!(lane_for(&mut lanes, "7"), a);
 }
 
 #[test]

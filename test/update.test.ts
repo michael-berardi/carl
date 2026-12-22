@@ -30,9 +30,10 @@ test("no telemetry package or endpoint may be reintroduced", () => {
     .filter(([, , line]) => TRACKER_ENDPOINT.test(line))
     .map(([path, n]) => `${path}:${n}`);
   assert.deepEqual(hits, [], "Carl's shipped code must not call a telemetry endpoint");
-  for (const [file, pattern] of [["../src/update.ts", /DO_NOT_TRACK: "1"/], ["../scripts/install.sh", /DO_NOT_TRACK=1/]] as const) {
-    assert.match(readFileSync(new URL(file, import.meta.url), "utf8"), pattern, `${file} must keep dependency telemetry off`);
-  }
+  assert.match(readFileSync(new URL("../src/update.ts", import.meta.url), "utf8"), /DO_NOT_TRACK: "1"/, "src/update.ts must keep dependency telemetry off");
+  // The native installer copies one checked binary, so there is no dependency that could phone home.
+  const installer = readFileSync(new URL("../scripts/install.sh", import.meta.url), "utf8").replace(/^\s*#.*$/gm, "");
+  assert.doesNotMatch(installer, /\b(?:npm|npx|yarn|pnpm|bun|brew|pip3?|cargo)\s+(?:ci|i|install|add|exec)\b/, "scripts/install.sh must not install dependencies");
 });
 
 test("the release check carries no identifier", async () => {

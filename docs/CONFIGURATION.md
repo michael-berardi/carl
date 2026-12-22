@@ -36,6 +36,18 @@
 
 MCP servers go in `~/.carl/mcp.json` (the same format as Claude Desktop). Give them `"exposure": "codemode"` so they stay behind the codemode tool. Carl runs servers started by a `command`; an entry with only a `url` (a remote server) is skipped and logged.
 
+## Guard rules
+
+`guard` adds to the built-in rules that [Safety](SAFETY.md) describes. It cannot loosen them.
+
+| Key | What it does |
+|---|---|
+| `hardline` | List of `[pattern, reason]`. A command that matches never runs. |
+| `dangerous` | List of `[pattern, reason]`. A command that matches asks first. |
+| `mode` | `"risky"` (default) asks before risky commands. `"strict"` lets only a fixed list of read-only commands run and asks before everything else. Native binary only. |
+
+Patterns are regular expressions; upper and lower case are the same. They are matched against the command without its quotes and backslashes. The native binary has no lookbehind, backreferences or named groups, and `carl doctor` names a pattern it cannot use. Try a rule with `carl policy check <command>`.
+
 ## Commands
 
 
