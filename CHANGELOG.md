@@ -2,7 +2,7 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
-## 1.0.14 (2026-12-21)
+## 1.0.14 (2026-12-22)
 
 - **Approving a draft post works with Retex 1.12**: Retex now needs `--vault` on every command, so `carl post approve` failed with `--vault PATH is required` on a machine that has Retex installed.
 - **The install command works again**: releases 1.0.6 to 1.0.13 did not include `install.sh` and the file it downloads, so the command in the README returned a 404. This release has every file, and the installer tests now cover the native installer instead of the old Node.js one.
@@ -23,7 +23,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 - **Gauss and the agent's commands no longer see Carl's secrets**: the API token (also under a name you chose with `api.keyEnv`), channel tokens and approval secret were in their environment.
 - **The safety page says what the native binary does**: it also claimed that the macOS sandbox holds the agent. It covers `/run`, approved API commands and command schedules, not the agent's own commands.
 - **The Node.js gateway waits for the network at the start**: after a reboot it exited when Telegram or Slack could not be reached yet. Now it stays up, says that it is waiting, and connects when they answer. A bad token still stops it at once, also when Telegram's answer is no JSON, and Slack is not asked again after it has refused the account. (The native binary never exited there.)
-- Align `gauss-harness` dependency with **Gauss v2.1.21** (`--tool-gate`, tool calls longer than 60 seconds with Claude Code, long thinking no longer ends a turn, the prompt cache is reused, attached images reach Claude Code).
+- Align `gauss-harness` dependency with **Gauss v2.1.23** (`--tool-gate`, tool calls longer than 60 seconds with Claude Code, long thinking no longer ends a turn, the prompt cache is reused, attached images reach Claude Code, models you block in the settings of Gauss never start).
 
 ## 1.0.13
 
