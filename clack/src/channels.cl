@@ -9,24 +9,24 @@ fn send_slack(target: String, text: String) -> String {
     if target.starts_with("https://") || (!webhook.is_empty() && target == "webhook") {
         let url = if target.starts_with("https://") { target } else { webhook };
         let body = format!("{{\"text\":{}}}", util::jq(text));
-        let r = std::http::request("POST", url, "Content-Type: application/json", body, 15000);
+        let r = std::http::request("POST", url, util::json_headers(""), body, 15000);
         if r.ok && r.status >= 200 && r.status < 300 {
             return "{\"ok\":true,\"channel\":\"slack\"}";
         }
-        return format!("{{\"ok\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(r.error));
+        return format!("{{\"ok\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
     }
     if tok.is_empty() {
         return "{\"ok\":false,\"channel\":\"slack\",\"error\":\"CARL_SLACK_BOT_TOKEN is not set\"}";
     }
     let api_base = util::env_or("CARL_SLACK_API_BASE", "https://slack.com/api");
     let url = format!("{}/chat.postMessage", api_base);
-    let hdr = format!("Content-Type: application/json\nAuthorization: Bearer {}", tok);
+    let hdr = util::json_headers(format!("Bearer {}", tok));
     let body = format!("{{\"channel\":{},\"text\":{}}}", util::jq(target), util::jq(text));
     let r = std::http::request("POST", url, hdr, body, 15000);
     if r.ok && r.status >= 200 && r.status < 300 && util::jtrue(r.body.clone(), "ok") {
         return "{\"ok\":true,\"channel\":\"slack\"}";
     }
-    let err = if !r.error.is_empty() { r.error } else { util::js(r.body, "error") };
+    let err = util::http_failure(r.error, r.status, util::js(r.body, "error"));
     format!("{{\"ok\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(err))
 }
 
@@ -36,24 +36,24 @@ fn send_discord(target: String, text: String) -> String {
     if target.starts_with("https://") || (!webhook.is_empty() && target == "webhook") {
         let url = if target.starts_with("https://") { target } else { webhook };
         let body = format!("{{\"content\":{}}}", util::jq(text));
-        let r = std::http::request("POST", url, "Content-Type: application/json", body, 15000);
+        let r = std::http::request("POST", url, util::json_headers(""), body, 15000);
         if r.ok && r.status >= 200 && r.status < 300 {
             return "{\"ok\":true,\"channel\":\"discord\"}";
         }
-        return format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(r.error));
+        return format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
     }
     if tok.is_empty() {
         return "{\"ok\":false,\"channel\":\"discord\",\"error\":\"CARL_DISCORD_BOT_TOKEN is not set\"}";
     }
     let api_base = util::env_or("CARL_DISCORD_API_BASE", "https://discord.com/api/v10");
     let url = format!("{}/channels/{}/messages", api_base, target);
-    let hdr = format!("Content-Type: application/json\nAuthorization: Bot {}", tok);
+    let hdr = util::json_headers(format!("Bot {}", tok));
     let body = format!("{{\"content\":{}}}", util::jq(text));
     let r = std::http::request("POST", url, hdr, body, 15000);
     if r.ok && r.status >= 200 && r.status < 300 {
         return "{\"ok\":true,\"channel\":\"discord\"}";
     }
-    format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(r.error))
+    format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, util::js(r.body, "message"))))
 }
 
 pub fn send_to(spec: String, text: String) -> String {

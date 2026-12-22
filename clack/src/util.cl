@@ -2,7 +2,7 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "1.0.14"
+    "1.0.15"
 }
 
 pub fn note(msg: String) {
@@ -13,6 +13,38 @@ pub fn note(msg: String) {
 
 pub fn jq(s: String) -> String {
     std::json::stringify(std::Json::str(s))
+}
+
+// The headers of a request as std::http takes them, a JSON object: `more` holds each name and then its value.
+pub fn headers(more: Vec<String>) -> String {
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i + 1 < more.len() {
+        let field = format!("{}:{}", jq(more[i].clone()), jq(more[i + 1].clone()));
+        out = if out.is_empty() { field } else { format!("{},{}", out, field) };
+        i = i + 2;
+    }
+    format!("{{{}}}", out)
+}
+
+pub fn json_headers(auth: String) -> String {
+    let mut more: Vec<String> = Vec::new();
+    more.push("User-Agent");
+    more.push("carl");
+    more.push("Content-Type");
+    more.push("application/json");
+    if !auth.is_empty() {
+        more.push("Authorization");
+        more.push(auth);
+    }
+    headers(more)
+}
+
+// Why a request failed: the transport's own words, else what the service said, else its status.
+pub fn http_failure(error: String, status: i64, said: String) -> String {
+    if !error.is_empty() { return error; }
+    if !said.is_empty() { return format!("{} (HTTP {})", said, status); }
+    format!("HTTP {}", status)
 }
 
 pub fn jsub(text: String, key: String) -> String {

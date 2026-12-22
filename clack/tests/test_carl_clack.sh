@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.0.14"
+check "clack.toml version" "$toml_version" "1.0.15"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -474,6 +474,44 @@ CARL_TELEGRAM_API_BASE="http://127.0.0.1:1" CARL_TELEGRAM_BOT_TOKEN="$BOT_TOKEN"
 check "telegram: unreachable API exits 1" "$?" "1"
 if grep -q "$BOT_TOKEN" "$TMP/tg-down.err"; then fail "telegram: bot token leaked on a transport error"; else pass "telegram: transport errors do not leak the bot token"; fi
 
+# ---- 5a. Updates, Slack and Discord against local servers ----
+echo "--- updates, slack & discord"
+SV="$TMP/services"; mkdir -p "$SV/dl" "$SV/bin" "$SV/new"
+python3 "$HERE/tests/mock_services.py" "$SV/port" "$SV/log" "$SV/dl" >/dev/null 2>&1 &
+PIDS+=("$!")
+for _ in $(seq 1 100); do [ -s "$SV/port" ] && break; sleep 0.05; done
+SV_BASE="http://127.0.0.1:$(cat "$SV/port")"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64) SLUG=macos-arm64 ;; Darwin:*) SLUG=macos-x86_64 ;; *:aarch64|*:arm64) SLUG=linux-arm64 ;; *) SLUG=linux-x86_64 ;;
+esac
+ASSET="carl-9.9.9-$SLUG.tar.gz"
+printf '#!/bin/sh\necho "carl 9.9.9"\n' >"$SV/new/carl"; chmod 755 "$SV/new/carl"
+tar -C "$SV/new" -czf "$SV/dl/$ASSET" carl
+(cd "$SV/dl" && { shasum -a 256 "$ASSET" 2>/dev/null || sha256sum "$ASSET"; } >SHA256SUMS)
+cp "$BIN" "$SV/bin/carl"
+upd() { CARL_BIN_DIR="$SV/bin" CARL_RELEASE_API_URL="$SV_BASE/${URL:-release}" CARL_RELEASE_BASE="$SV_BASE/dl" "$BIN" update "$@" 2>&1; }
+MINE="$("$BIN" --version)"
+out="$(upd --check)"; check "update --check names the new release and exits 10" "$?:$out" "10:update available: $MINE -> 9.9.9"
+check "the update check sends no version of Carl" "$(tail -1 "$SV/log" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); print(r["User-Agent"], r["Accept"], r["Authorization"] == "")')" "carl-update-check application/vnd.github+json True"
+out="$(URL=limited upd)"; check "a refused update check says why" "$?:$out" "1:carl: cannot check the latest release: API rate limit exceeded (HTTP 403)"
+out="$(CARL_RELEASE_API_URL="http://127.0.0.1:1/" "$BIN" update --check 2>&1)"; rc=$?
+if [ "$rc" = 1 ] && [[ "$out" == *"cannot check the latest release: "*onnect* ]]; then pass "an update check without a network names the cause"; else fail "an update check without a network names the cause" "$rc:$out"; fi
+cp "$SV/dl/$ASSET" "$SV/good"; printf x >>"$SV/dl/$ASSET"
+out="$(upd)"; check "a changed download is refused and nothing is replaced" "$?:$out:$("$SV/bin/carl" --version)" "1:carl: checksum mismatch:$MINE"
+mv "$SV/good" "$SV/dl/$ASSET"
+out="$(upd)"; check "carl update installs the new release" "$?:$out:$("$SV/bin/carl" --version)" "0:Updated $MINE -> 9.9.9 at $SV/bin/carl:carl 9.9.9"
+out="$(upd --rollback)"; check "carl update --rollback brings the old one back" "$?:$("$SV/bin/carl" --version)" "0:$MINE"
+
+sent() { env CARL_SLACK_API_BASE="$SV_BASE/slack" CARL_DISCORD_API_BASE="$SV_BASE/discord" "$@" 2>&1; }
+SLACK=CARL_SLACK_BOT_TOKEN=xoxb-test; DISCORD=CARL_DISCORD_BOT_TOKEN=discord-test
+check "slack: a message arrives" "$(sent $SLACK "$BIN" send -t slack:C1 "hi \"you\""):$(tail -1 "$SV/log" | python3 -c 'import json,sys; print(json.loads(json.loads(sys.stdin.read())["body"])["text"])')" 'sent via slack:hi "you"'
+check "slack: a refusal names its cause" "$(sent $SLACK "$BIN" send -t slack:nope hi)" "carl: channel_not_found (HTTP 200)"
+check "slack: a webhook gets the message" "$(sent CARL_SLACK_WEBHOOK_URL="$SV_BASE/hook" "$BIN" send -t slack:webhook hi)" "sent via slack"
+check "discord: a message arrives" "$(sent $DISCORD "$BIN" send -t discord:42 hi)" "sent via discord"
+check "discord: a refusal names its cause" "$(sent $DISCORD "$BIN" send -t discord:7 hi)" "carl: Unknown Channel (HTTP 404)"
+check "discord: a webhook gets the message" "$(sent CARL_DISCORD_WEBHOOK_URL="$SV_BASE/hook" "$BIN" send -t discord:webhook hi)" "sent via discord"
+check "discord: a webhook that is gone names its status" "$(sent CARL_DISCORD_WEBHOOK_URL="$SV_BASE/gone" "$BIN" send -t discord:webhook hi)" "carl: HTTP 404"
+
 # ---- 5b. Full Carl v1.0.0 CLI & web portal E2E ----
 echo "--- v1.0.0 cli & portal"
 V1_HOME="$TMP/v1home"
@@ -531,7 +569,7 @@ done
 html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
 contains "GET / serves web portal" "$html" "<!doctype html>"
 st_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
-contains "GET /v1/status returns version" "$st_json" '"version":"1.0.14"'
+contains "GET /v1/status returns version" "$st_json" '"version":"1.0.15"'
 sched_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
 contains "GET /v1/schedules returns array" "$sched_json" '['
 css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
@@ -545,7 +583,7 @@ contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
 sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
 contains "GET /sw.js serves service worker" "$sw" "carl-shell"
 cst="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
-contains "GET /carl/status returns version" "$cst" '"version":"1.0.14"'
+contains "GET /carl/status returns version" "$cst" '"version":"1.0.15"'
 contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
 contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
 cpsy="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"

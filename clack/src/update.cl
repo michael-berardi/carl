@@ -63,14 +63,27 @@ fn sh_run(script: String, a1: String, a2: String, a3: String) -> String {
 }
 
 
-pub fn check_summary() -> String {
-    let cur = util::version();
-    let r = std::http::request("GET", "https://api.github.com/repos/michael-berardi/carl/releases/latest", "User-Agent: carl-updater
-Accept: application/vnd.github+json", "", 10000);
+// Asks for the newest release: its tag, or "ERR:" and why there is none.
+fn latest_tag(timeout_ms: i64) -> String {
+    let url = util::env_or("CARL_RELEASE_API_URL", "https://api.github.com/repos/michael-berardi/carl/releases/latest");
+    let mut more: Vec<String> = Vec::new();
+    more.push("User-Agent");
+    more.push("carl-update-check");
+    more.push("Accept");
+    more.push("application/vnd.github+json");
+    let r = std::http::request("GET", url, util::headers(more), "", timeout_ms);
     if !r.ok || r.status < 200 || r.status >= 300 {
-        return format!("Could not check GitHub Releases (HTTP {}).", r.status);
+        return format!("ERR:cannot check the latest release: {}", util::http_failure(r.error, r.status, util::js(r.body, "message")));
     }
     let tag = util::js(r.body, "tag_name");
+    if tag.is_empty() { return "ERR:cannot check the latest release: the answer names none"; }
+    tag
+}
+
+pub fn check_summary() -> String {
+    let cur = util::version();
+    let tag = latest_tag(10000);
+    if tag.starts_with("ERR:") { return tag.slice(4, tag.len()); }
     let latest = if tag.starts_with("v") { tag.slice(1, tag.len()) } else { tag };
     if latest.is_empty() {
         return format!("Up to date (Carl {}).", cur);
@@ -117,16 +130,9 @@ pub fn cmd_update(args: Vec<String>) -> i64 {
     }
 
     let current = util::version();
-    let api_url = util::env_or("CARL_RELEASE_API_URL", "https://api.github.com/repos/michael-berardi/carl/releases/latest");
-    let hdr = format!("User-Agent: carl/{}\nAccept: application/vnd.github+json", current);
-    let r = std::http::request("GET", api_url, hdr, "", 15000);
-    if !r.ok || r.status < 200 || r.status >= 300 {
-        util::note(format!("failed to check latest release (HTTP {})", r.status));
-        return 1;
-    }
-    let raw_tag = util::js(r.body, "tag_name");
-    if raw_tag.is_empty() {
-        util::note("release metadata missing tag_name");
+    let raw_tag = latest_tag(15000);
+    if raw_tag.starts_with("ERR:") {
+        util::note(raw_tag.slice(4, raw_tag.len()));
         return 1;
     }
     let latest = strip_v(raw_tag.clone());

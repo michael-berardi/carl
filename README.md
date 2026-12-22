@@ -57,7 +57,7 @@ clack build --release -o carl .
 
 ## Quick start
 
-Message your bot, or open `http://127.0.0.1:8642/` with the API key setup created. `/status` shows what it is doing, `/stop` stops a turn, `/new` starts fresh and `/update` installs a new release.
+Message your bot, or open `http://127.0.0.1:8642/` with the API key setup created. `/status` shows what it is doing, `/stop` stops a turn, `/new` starts fresh. `carl update` installs a new release.
 
 ```
 carl doctor          check config, model logins and channels
@@ -85,7 +85,7 @@ Carl is private, free and neutral.
 
 No telemetry, analytics or install ID.
 Messages go only to the model providers, chat platforms, tools and integrations you configure.
-Once a day Carl asks GitHub anonymously for the latest release; `CARL_NO_UPDATE_CHECK=1` turns that off.
+Carl asks GitHub for the latest release only when you run `carl update` or press **Check now**. The Node.js gateway also asks once a day; `CARL_NO_UPDATE_CHECK=1` turns that off.
 Settings, secrets, transcripts, logs and schedules stay in `~/.carl` (`CARL_HOME`) by default, readable only by you.
 Stop Carl and delete that folder to remove them; optional integrations, caches and every request: [PRIVACY.md](PRIVACY.md).
 
@@ -105,7 +105,7 @@ Carl runs tools with your permissions, because it does real work. It judges ever
 | [The psyche](docs/PSYCHE.md) | Self, persona, shadow, lessons, procedures and the mirror |
 | [Modules](docs/MODULES.md) | Work queue, asks, feedback intake, UltraTerm, your own extensions |
 | [Posting](docs/POSTING.md) | Social posts from draft files, only after your approval |
-| [Updates](docs/updates.md) | The daily check, `/update`, automatic installs and rollback |
+| [Updates](docs/updates.md) | `carl update`, rollback, and the daily check of the Node.js gateway |
 | [Telegram delivery](docs/TELEGRAM-DELIVERY.md) | Retries, ambiguous sends and the message audit log |
 
 ## Development
@@ -121,9 +121,9 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 ## Native Clack Architecture
 
-Carl `1.0.14` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
+Carl `1.0.15` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
 
-- **Contract-verified:** `clack verify --strict .` passes with **363 proved / 968 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
+- **Contract-verified:** `clack verify --strict .` passes with **363 proved / 973 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
 - **Single binary with embedded Web App PWA:** ~1 MB executable (`40x` smaller than the Node runtime), `~4–8 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
 - **Full suite:**
 

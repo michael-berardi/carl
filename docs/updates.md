@@ -2,7 +2,17 @@
 
 # Updates
 
-Carl tells you when a newer release is out and installs it in one step. It never installs on its own unless you turn automatic installs on.
+Carl installs a newer release in one step. It never installs on its own unless you turn automatic installs on.
+
+## The native binary
+
+- `carl update` downloads the newest release for your platform, checks its SHA-256 against the release's `SHA256SUMS`, and replaces the `carl` command with one rename. A failed or changed download leaves the current one in place and names the cause.
+- `carl update --check` only reports. Exit code `0`: up to date, `10`: an update is available, `1`: the check failed.
+- `carl update --rollback` brings back the copy from before the last update.
+
+It asks GitHub only when you run one of these or press **Check now** in the web app: one anonymous request with `User-Agent: carl-update-check`. `CARL_NO_UPDATE_CHECK=1` turns `carl update` off. Releases 1.0.0 to 1.0.14 cannot update themselves (the request never left the machine); run the [install command](../README.md#install) once.
+
+The rest of this page is about the Node.js gateway.
 
 ## The check
 

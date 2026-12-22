@@ -2,6 +2,14 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.15 (2026-12-22)
+
+- **`carl update` works again**: in the native binary it failed with `HTTP 0`, because the request was put together wrongly and never left the machine. The same went for **Check now** in the web app. Releases 1.0.0 to 1.0.14 cannot update themselves: run the install command from the README once.
+- **Slack and Discord messages arrive**: `carl send -t slack:..` and `discord:..` failed for the same reason, with a bot token and with a webhook.
+- **An error names its cause**: the network error, what GitHub, Slack or Discord answered, or the HTTP status.
+- The tests now run updates, a changed download, rollback, Slack and Discord against local servers.
+- The README and the updates page say what the native binary does: it asks GitHub only when you ask it to.
+
 ## 1.0.14 (2026-12-22)
 
 - **Approving a draft post works with Retex 1.12**: Retex now needs `--vault` on every command, so `carl post approve` failed with `--vault PATH is required` on a machine that has Retex installed.
