@@ -6,6 +6,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 - **`carl update` works again**: in the native binary it failed with `HTTP 0`, because the request was put together wrongly and never left the machine. The same went for **Check now** in the web app. Releases 1.0.0 to 1.0.14 cannot update themselves: run the install command from the README once.
 - **Slack and Discord messages arrive**: `carl send -t slack:..` and `discord:..` failed for the same reason, with a bot token and with a webhook.
+- **An update never costs you the working copy**: the new one must start before it takes the old one's place, and a full disk no longer leaves a broken copy for `carl update --rollback`. A copy that does not start is not brought back.
 - **An error names its cause**: the network error, what GitHub, Slack or Discord answered, or the HTTP status.
 - The tests now run updates, a changed download, rollback, Slack and Discord against local servers.
 - The README and the updates page say what the native binary does: it asks GitHub only when you ask it to.

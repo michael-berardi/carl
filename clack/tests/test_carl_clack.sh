@@ -501,6 +501,20 @@ out="$(upd)"; check "a changed download is refused and nothing is replaced" "$?:
 mv "$SV/good" "$SV/dl/$ASSET"
 out="$(upd)"; check "carl update installs the new release" "$?:$out:$("$SV/bin/carl" --version)" "0:Updated $MINE -> 9.9.9 at $SV/bin/carl:carl 9.9.9"
 out="$(upd --rollback)"; check "carl update --rollback brings the old one back" "$?:$("$SV/bin/carl" --version)" "0:$MINE"
+printf 'half a file' >"$SV/bin/carl.prev"; chmod 755 "$SV/bin/carl.prev"
+out="$(upd --rollback)"; check "a copy that does not start is not brought back" "$?:$out:$("$SV/bin/carl" --version)" "1:carl: $SV/bin/carl.prev does not start; the current Carl stays:$MINE"
+rm "$SV/bin/carl.prev"
+# A full disk: the copy of the old one, or of the new one, cannot be written.
+mkdir "$SV/full"; for n in 0 1; do
+  printf '#!/bin/sh\n[ "$(ls "%s"/n* 2>/dev/null | wc -l)" -lt %s ] || { echo "cp: No space left on device" >&2; head -c 9 "$1" >"$2"; exit 1; }\n: >"%s/n$$"; exec /bin/cp "$@"\n' "$SV/full" "$n" "$SV/full" >"$SV/full/cp"
+  chmod 755 "$SV/full/cp"; rm -f "$SV"/full/n*
+  out="$(PATH="$SV/full:$PATH" upd)"; check "a full disk replaces nothing and leaves nothing ($n)" "$?:$out:$("$SV/bin/carl" --version):$(ls "$SV/bin")" "1:carl: cp: No space left on device:$MINE:carl"
+done
+printf '#!/bin/sh\nexit 1\n' >"$SV/new/carl"; tar -C "$SV/new" -czf "$SV/dl/$ASSET" carl
+(cd "$SV/dl" && { shasum -a 256 "$ASSET" 2>/dev/null || sha256sum "$ASSET"; } >SHA256SUMS)
+out="$(upd)"; check "a new release that does not start replaces nothing" "$?:$out:$("$SV/bin/carl" --version):$(ls "$SV/bin")" "1:carl: the downloaded carl does not start here or is another version; nothing was replaced:$MINE:carl"
+check "CARL_NO_UPDATE_CHECK=1 asks nobody" "$(n=$(wc -l <"$SV/log"); CARL_NO_UPDATE_CHECK=1 upd --check; [ "$n" = "$(wc -l <"$SV/log")" ] && echo "none asked")" "update checks disabled (CARL_NO_UPDATE_CHECK=1)
+none asked"
 
 sent() { env CARL_SLACK_API_BASE="$SV_BASE/slack" CARL_DISCORD_API_BASE="$SV_BASE/discord" "$@" 2>&1; }
 SLACK=CARL_SLACK_BOT_TOKEN=xoxb-test; DISCORD=CARL_DISCORD_BOT_TOKEN=discord-test

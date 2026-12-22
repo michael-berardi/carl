@@ -82,6 +82,9 @@ fn latest_tag(timeout_ms: i64) -> String {
 
 pub fn check_summary() -> String {
     let cur = util::version();
+    if util::env_or("CARL_NO_UPDATE_CHECK", "") == "1" {
+        return "Update checks are off (CARL_NO_UPDATE_CHECK=1).";
+    }
     let tag = latest_tag(10000);
     if tag.starts_with("ERR:") { return tag.slice(4, tag.len()); }
     let latest = if tag.starts_with("v") { tag.slice(1, tag.len()) } else { tag };
@@ -109,6 +112,13 @@ pub fn cmd_update(args: Vec<String>) -> i64 {
     if rollback {
         if !std::fs::is_file(prev.clone()) {
             util::note("no previous Carl binary available for rollback");
+            return 1;
+        }
+        let mut ask: Vec<String> = Vec::new();
+        ask.push("--version");
+        let o = std::process::run_timeout(prev.clone(), ask, "", 20000);
+        if !o.ok || o.exit_code != 0 || !o.stdout_str.starts_with("carl ") {
+            util::note(format!("{} does not start; the current Carl stays", prev));
             return 1;
         }
         let r = std::fs::rename(prev, bin.clone());
@@ -160,7 +170,7 @@ pub fn cmd_update(args: Vec<String>) -> i64 {
     let sums_url = format!("{}/SHA256SUMS", base);
     let asset_url = format!("{}/{}", base, asset);
 
-    let script = "set -eu; tmp=$(mktemp -d \"${TMPDIR:-/tmp}/carl-upd.XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL \"$1\" -o \"$tmp/SHA256SUMS\"; curl -fsSL \"$2\" -o \"$tmp/asset.tar.gz\"; name=$(basename \"$2\"); want=$(awk -v n=\"$name\" '{f=$2; sub(/^\\*/,\"\",f); if(f==n){print $1; exit}}' \"$tmp/SHA256SUMS\"); [ -n \"$want\" ] || { echo \"missing checksum for $name\" >&2; exit 1; }; if command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp/asset.tar.gz\" | awk '{print $1}'); else got=$(sha256sum \"$tmp/asset.tar.gz\" | awk '{print $1}'); fi; [ \"$got\" = \"$want\" ] || { echo \"checksum mismatch\" >&2; exit 1; }; tar -xzf \"$tmp/asset.tar.gz\" -C \"$tmp\"; src=\"$tmp/carl\"; [ -f \"$src\" ] || src=$(find \"$tmp\" -maxdepth 3 -type f -name carl | head -n 1); [ -f \"$src\" ] || { echo \"binary missing in archive\" >&2; exit 1; }; dest=\"$3\"; mkdir -p \"$(dirname \"$dest\")\"; [ -f \"$dest\" ] && cp \"$dest\" \"$dest.prev\" || true; cp \"$src\" \"$dest.new.$$\"; chmod 755 \"$dest.new.$$\"; mv -f \"$dest.new.$$\" \"$dest\"; echo \"$dest\"";
+    let script = "set -eu; tmp=$(mktemp -d \"${TMPDIR:-/tmp}/carl-upd.XXXXXX\"); dest=\"$3\"; new=\"$dest.new.$$\"; old=\"$dest.prev.$$\"; trap 'rm -rf \"$tmp\" \"$new\" \"$old\"' EXIT; curl -fsSL \"$1\" -o \"$tmp/SHA256SUMS\"; curl -fsSL \"$2\" -o \"$tmp/asset.tar.gz\"; name=$(basename \"$2\"); want=$(awk -v n=\"$name\" '{f=$2; sub(/^\\*/,\"\",f); if(f==n){print $1; exit}}' \"$tmp/SHA256SUMS\"); [ -n \"$want\" ] || { echo \"missing checksum for $name\" >&2; exit 1; }; if command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp/asset.tar.gz\" | awk '{print $1}'); else got=$(sha256sum \"$tmp/asset.tar.gz\" | awk '{print $1}'); fi; [ \"$got\" = \"$want\" ] || { echo \"checksum mismatch\" >&2; exit 1; }; tar -xzf \"$tmp/asset.tar.gz\" -C \"$tmp\"; src=\"$tmp/carl\"; [ -f \"$src\" ] || src=$(find \"$tmp\" -maxdepth 3 -type f -name carl | head -n 1); [ -f \"$src\" ] || { echo \"binary missing in archive\" >&2; exit 1; }; mkdir -p \"$(dirname \"$dest\")\"; cp \"$src\" \"$new\"; chmod 755 \"$new\"; got=$(\"$new\" --version 2>/dev/null) || got=; case \"$name\" in \"carl-${got#carl }-\"*) ;; *) echo \"the downloaded carl does not start here or is another version; nothing was replaced\" >&2; exit 1 ;; esac; if [ -f \"$dest\" ]; then cp \"$dest\" \"$old\"; mv -f \"$old\" \"$dest.prev\"; fi; mv -f \"$new\" \"$dest\"; echo \"$dest\"";
     let res = sh_run(script, sums_url, asset_url, bin.clone());
     if !res.starts_with("OK:") {
         util::note(res.slice(4, res.len()));
