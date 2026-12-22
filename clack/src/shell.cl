@@ -1,6 +1,10 @@
 // Splits a shell command line into the simple commands that will run, the way sh reads it: quotes, backslashes and $'..' are
 // taken off, "..." and here documents are searched for the substitutions that run inside them, comments are dropped, and
 // redirections are kept apart from the arguments. policy.cl judges the result, never the raw text.
+//
+// Shells do not agree on every text. bash 3.2, which macOS has as /bin/sh, looks for the end of $(..) and "..." by pairing
+// characters; newer shells read the commands inside. parse() reads the second way, parse_old() the first. Where the two differ, or
+// a construct is not known here, `unsure` tells policy.cl to judge every piece of the text as well.
 
 pub struct Cmd {
     words: Vec<String>,   // without quotes; a substitution leaves "$()" in its place, a process substitution "<()"
@@ -12,11 +16,17 @@ pub struct Cmd {
 }
 
 pub struct Script {
-    cmds: Vec<Cmd>, bodies: Vec<String>, broken: String, steps: i64
+    cmds: Vec<Cmd>, bodies: Vec<String>, broken: String, steps: i64,
+    old: bool, unsure: bool,
+    loops: Vec<String>,   // "name=value" for each value a `for` goes through
+    doc_of: Vec<i64>, doc_sub: Vec<i64>  // a command that runs inside a here document, and the document
 }
 
+// each:    1 after `for`, 2 after its name, 3 in its list, 4 after `function`
+// case_at: 1 after `case`, 2 after its subject, 3 where a pattern starts, 4 in a pattern
 struct Reader {
-    word: String, in_word: bool, quoted: bool, words: Vec<String>, redirs: Vec<String>, subs: Vec<i64>, here: i64, op: String, skip: bool, pattern: bool,
+    word: String, in_word: bool, quoted: bool, words: Vec<String>, redirs: Vec<String>, subs: Vec<i64>, here: i64, op: String,
+    each: i64, name: String, case_at: i64, case_in: i64, test: bool, regex: bool, list: bool, named: bool,
     feed: i64, first: i64, opens: Vec<String>, starts: Vec<i64>, feeds: Vec<i64>, depth: i64,
     wait_end: Vec<String>, wait_strip: Vec<bool>, wait_raw: Vec<bool>, wait_body: Vec<i64>
 }
@@ -44,7 +54,8 @@ fn part(text: &String, from: i64, to: i64) -> String {
     text.slice(from, e)
 }
 
-fn is_blank(c: i64) -> bool { c == 32 || c == 9 || c == 13 }
+// A carriage return is an ordinary character for the shell.
+fn is_blank(c: i64) -> bool { c == 32 || c == 9 }
 
 fn is_name(c: i64) -> bool {
     (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
@@ -58,46 +69,84 @@ fn all_digits(s: String) -> bool {
     true
 }
 
-// NAME=value or NAME+=value: the length of "NAME=", 0 when the word is no assignment.
+// NAME=value, NAME+=value or NAME[..]=value: the length of "NAME=", 0 when the word is no assignment.
 pub fn assignment(w: String) -> i64 {
     let b = codes(w);
     let mut i: i64 = 0;
     while is_name(at(&b, i)) { i = i + 1; }
     if i == 0 || (at(&b, 0) >= 48 && at(&b, 0) <= 57) { return 0; }
+    if at(&b, i) == 91 {
+        while i < (b.len() as i64) && at(&b, i) != 93 { i = i + 1; }
+        i = i + 1;
+    }
     if at(&b, i) == 43 { i = i + 1; }
     if at(&b, i) == 61 { i + 1 } else { 0 }
 }
 
-// The index of the bracket that closes the one before `from`; -1 when it is missing.
-fn closing(b: &Vec<i64>, from: i64, open: i64, close: i64) -> i64 {
-    let mut depth: i64 = 1;
-    let mut i = from;
+// Where bash 3.2 sees the end of what `open` started: it pairs characters and reads no commands. -1 when the end is missing.
+// `esc` is for $'..', `notes` for $(..) outside quotes, where comments count.
+fn pair(b: &Vec<i64>, from: i64, open: i64, esc: bool, notes: bool, depth: i64) -> i64 {
+    let close = if open == 40 { 41 } else if open == 91 { 93 } else if open == 123 { 125 } else { open };
     let n = b.len() as i64;
+    if depth > 100 { return -1; }
+    let mut count: i64 = 1;
+    let mut dollar = false;
+    let mut i = from;
     while i < n {
         let c = at(b, i);
-        if c == 92 { i = i + 2; continue; }
-        if c == 39 {
-            i = i + 1;
-            while i < n && at(b, i) != 39 { i = i + 1; }
-        } else if c == 34 {
-            i = i + 1;
-            while i < n && at(b, i) != 34 {
-                if at(b, i) == 92 { i = i + 1; }
-                else if at(b, i) == 36 && at(b, i + 1) == 40 {
-                    let e = closing(b, i + 2, 40, 41);
-                    if e < 0 { return -1; }
-                    i = e;
-                }
-                i = i + 1;
-            }
-        } else if c == open { depth = depth + 1; }
-        else if c == close {
-            depth = depth - 1;
-            if depth == 0 { return i; }
+        if notes && c == 35 && (i == from || at(b, i - 1) == 10 || is_blank(at(b, i - 1))) {
+            while i < n && at(b, i) != 10 { i = i + 1; }
+            continue;
         }
+        if c == 92 && (open != 39 || esc) { i = i + 2; dollar = false; continue; }
+        if c == close {
+            count = count - 1;
+            if count == 0 { return i; }
+        }
+        if open == 39 { i = i + 1; continue; }
+        let quote = open != close && (c == 39 || c == 34 || c == 96);
+        let inside = dollar && (c == 123 || (open == close && (c == 40 || c == 91)));
+        if quote || inside || (open == 34 && c == 96) {
+            let e = pair(b, i + 1, c, dollar && c == 39, false, depth + 1);
+            if e < 0 { return -1; }
+            i = e + 1;
+            dollar = false;
+            continue;
+        }
+        if open != close && open != 123 && c == open { count = count + 1; }
+        dollar = c == 36;
         i = i + 1;
     }
     -1
+}
+
+fn has_code(b: &Vec<i64>, from: i64, to: i64, some: String) -> bool {
+    let set = codes(some);
+    let mut i = from;
+    while i < to {
+        for x in set.clone() { if x == at(b, i) { return true; } }
+        i = i + 1;
+    }
+    false
+}
+
+// The end of $((..)) or ((..)): the index of the first of the two brackets, -1 when these are commands in brackets.
+fn arith_end(s: &mut Script, b: &Vec<i64>, from: i64) -> i64 {
+    s.steps = s.steps + 1;
+    let e = pair(b, from, 40, false, false, 0);
+    if e < 0 || at(b, e + 1) != 41 { return -1; }
+    if has_code(b, from, e, "'\"\\#\n;") { s.unsure = true; }
+    // Two words side by side are no sum: zsh may run them.
+    let mut i = from;
+    while i < e {
+        if is_name(at(b, i)) && is_blank(at(b, i + 1)) {
+            let mut k = i + 1;
+            while is_blank(at(b, k)) { k = k + 1; }
+            if is_name(at(b, k)) || (at(b, k) == 45 && is_name(at(b, k + 1))) { s.unsure = true; }
+        }
+        i = i + 1;
+    }
+    e
 }
 
 fn end_word(s: &mut Script, r: &mut Reader) {
@@ -120,20 +169,48 @@ fn end_word(s: &mut Script, r: &mut Reader) {
         r.redirs.push(format!("{} {}", op.slice(0, 1), w));
         return;
     }
+    if r.list { return; }
+    if r.test {
+        r.regex = w == "=~" && !quoted;
+        let ends = w == "]]" && !quoted;
+        r.words.push(w);
+        // zsh: `if [[ .. ]] cmd` without `then`.
+        if ends { r.test = false; r.regex = false; end_cmd(&mut *s, &mut *r); }
+        return;
+    }
     // `case x in a|b)`: patterns are no commands.
-    if r.pattern && (w != "esac" || quoted) { return; }
-    if r.words.len() == 0 && r.skip && (w != "{" || quoted) { return; }
+    if r.case_at == 1 { r.case_at = 2; return; }
+    if r.case_at == 2 {
+        if w != "in" { s.unsure = true; }
+        r.case_at = 3;
+        return;
+    }
+    if r.case_at == 3 && w == "esac" && !quoted { r.case_at = 0; close_group(&mut *s, &mut *r, w); return; }
+    if r.case_at >= 3 { r.case_at = 4; return; }
+    if r.each == 4 { r.each = 0; return; }
+    if r.each == 1 { r.each = 2; r.name = w; return; }
+    if r.each == 2 && !quoted && w == "in" { r.each = 3; return; }
+    if r.each == 2 && !quoted && (w == "do" || w == "{") { r.each = 0; }
+    if r.each == 3 { s.loops.push(format!("{}={}", r.name, w)); }
+    if r.each > 0 { return; }
+    // coproc NAME { ..; }
+    if r.named && r.words.len() == 1 && !quoted && (w == "{" || w == "if" || w == "while" || w == "until" || w == "for" || w == "case") { r.words = Vec::new (); }
     if r.words.len() == 0 && !quoted {
         if w == "{" || w == "if" || w == "while" || w == "until" || w == "for" || w == "case" || w == "select" {
             open_group(&mut *s, &mut *r, w.clone());
-            r.skip = w == "for" || w == "select";
-            r.pattern = w == "case";
+            if w == "for" || w == "select" { r.each = 1; }
+            if w == "case" { r.case_at = 1; r.case_in = 0; }
             return;
         }
-        if w == "function" { r.skip = true; return; }
-        if w == "then" || w == "do" || w == "else" || w == "elif" || w == "!" || w == "time" || w == "coproc" || w == "-p" { return; }
-        if w == "}" || w == "fi" || w == "done" || w == "esac" { r.pattern = false; close_group(&mut *r); return; }
+        if w == "function" { r.each = 4; return; }
+        if w == "coproc" { r.named = true; return; }
+        if w == "then" || w == "do" || w == "else" || w == "elif" || w == "!" || w == "time" || w == "-p" { return; }
+        if w == "}" || w == "fi" || w == "done" || w == "esac" { close_group(&mut *s, &mut *r, w); return; }
+        if w == "[[" { r.test = true; }
+        if w == "repeat" || w == "foreach" { s.unsure = true; }
     }
+    // zsh takes {cmd} without a blank after the bracket.
+    if r.words.len() == 0 && w.starts_with("{") && w.len() > 1 { s.unsure = true; }
     r.words.push(w);
 }
 
@@ -142,24 +219,33 @@ fn open_group(s: &mut Script, r: &mut Reader, kind: String) {
     r.starts.push(r.first);
     r.feeds.push(r.feed);
     r.first = s.cmds.len() as i64;
-    r.skip = false;
+    r.each = 0;
 }
 
-fn close_group(r: &mut Reader) {
+fn top_group(r: &Reader) -> String {
+    let n = r.opens.len();
+    if n == 0 { "" } else { r.opens[n - 1].clone() }
+}
+
+fn close_group(s: &mut Script, r: &mut Reader, word: String) {
+    let top = top_group(&*r);
+    let fits = if word == ")" { top == "(" } else if word == "}" { top == "{" } else if word == "fi" { top == "if" }
+        else if word == "esac" { top == "case" } else { top == "while" || top == "until" || top == "for" || top == "select" };
+    if !fits { s.unsure = true; return; }
     let n = r.opens.len() as i64;
-    if n == 0 { return; }
     r.first = r.starts[(n - 1) as usize];
     r.feed = r.feeds[(n - 1) as usize];
     r.opens.pop();
     r.starts.pop();
     r.feeds.pop();
-    r.skip = false;
+    r.each = 0;
 }
 
 fn end_cmd(s: &mut Script, r: &mut Reader) {
     end_word(&mut *s, &mut *r);
     r.op = "";
-    r.skip = false;
+    r.each = 0;
+    r.named = false;
     if r.words.len() > 0 || r.redirs.len() > 0 {
         s.cmds.push(Cmd { words: r.words.clone(), redirs: r.redirs.clone(), feed: r.feed, subs: r.subs.clone(), here: r.here, depth: r.depth });
     }
@@ -177,9 +263,7 @@ fn end_pipeline(s: &mut Script, r: &mut Reader) {
     r.feed = if n > 0 { r.feeds[(n - 1) as usize] } else { -1 };
 }
 
-fn inner(s: &mut Script, r: &mut Reader, text: String, feed: i64) {
-    let from = s.cmds.len() as i64;
-    read_script(&mut *s, text, feed, r.depth + 1);
+fn take_subs(s: &Script, r: &mut Reader, from: i64) {
     let mut i = from;
     while i < (s.cmds.len() as i64) {
         r.subs.push(i);
@@ -187,8 +271,36 @@ fn inner(s: &mut Script, r: &mut Reader, text: String, feed: i64) {
     }
 }
 
-fn unescape_ticks(t: String) -> String {
-    t.replace("\\`", "`").replace("\\\\", "\\").replace("\\$", "$")
+// Commands in a text of their own.
+fn inner(s: &mut Script, r: &mut Reader, text: String, feed: i64) {
+    let from = s.cmds.len() as i64;
+    let b = codes(text.clone());
+    let _ = read_part(&mut *s, &text, &b, 0, feed, r.depth + 1, 0);
+    take_subs(&*s, &mut *r, from);
+}
+
+// Commands (or the values of an array, `stop` 1) in the same text, up to their closing bracket: returns its index.
+fn nested(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, start: i64, feed: i64, stop: i64) -> i64 {
+    let from = s.cmds.len() as i64;
+    let e = read_part(&mut *s, text, b, start, feed, r.depth + 1, stop);
+    take_subs(&*s, &mut *r, from);
+    e
+}
+
+// What `..` hands on: a backslash is taken off before ` $ \ and, inside "..", before ".
+fn unescape_ticks(t: String, in_quotes: bool) -> String {
+    let b = codes(t.clone());
+    let n = b.len() as i64;
+    let mut out = String::new ();
+    let mut i: i64 = 0;
+    while i < n {
+        let x = at(&b, i + 1);
+        if at(&b, i) == 92 && (x == 96 || x == 36 || x == 92 || (in_quotes && x == 34)) { i = i + 1; }
+        let e = char_end(&b, i);
+        out.push_str(part(&t, i, e));
+        i = e;
+    }
+    out
 }
 
 fn tick_end(b: &Vec<i64>, from: i64) -> i64 {
@@ -201,27 +313,50 @@ fn tick_end(b: &Vec<i64>, from: i64) -> i64 {
     -1
 }
 
-// Text that is data, but in which $(..) and `..` still run: here documents, ${..}, array values.
+// Reads what a $ or ` inside data starts, without adding to the word.
+fn runs_inside(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64) -> i64 {
+    let keep = r.word.clone();
+    let was = r.in_word;
+    let e = dollar(&mut *s, &mut *r, text, b, i, true);
+    r.word = keep;
+    r.in_word = was;
+    e
+}
+
+// Text that is data, but in which $(..) and `..` still run: here documents, $((..)), subscripts.
 fn substitutions(s: &mut Script, r: &mut Reader, text: String) {
+    if !text.contains("$") && !text.contains("`") { return; }
     let b = codes(text.clone());
     let n = b.len() as i64;
     let mut i: i64 = 0;
-    while i < n {
+    while i < n && s.broken.is_empty() {
         let c = at(&b, i);
+        if c == 92 { i = i + 2; }
+        else if c == 36 || c == 96 { i = runs_inside(&mut *s, &mut *r, &text, &b, i); }
+        else { i = i + 1; }
+    }
+}
+
+// From the text after ${ to its }, whose index is returned; what runs in between is read.
+fn param(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, from: i64, in_quotes: bool) -> i64 {
+    let n = b.len() as i64;
+    let mut i = from;
+    let mut quote = false;
+    while i < n && s.broken.is_empty() {
+        let c = at(b, i);
         if c == 92 { i = i + 2; continue; }
-        if c == 36 && at(&b, i + 1) == 40 {
-            let e = closing(&b, i + 2, 40, 41);
-            if e < 0 { s.broken = "a substitution is not closed"; return; }
-            inner(&mut *s, &mut *r, part(&text, i + 2, e), -1);
-            i = e;
-        } else if c == 96 {
-            let e = tick_end(&b, i + 1);
-            if e < 0 { return; }
-            inner(&mut *s, &mut *r, unescape_ticks(part(&text, i + 1, e)), -1);
-            i = e;
+        if c == 125 && !quote { return i; }
+        if c == 123 && !quote { s.unsure = true; }
+        if c == 39 && !quote && !in_quotes {
+            i = i + 1;
+            while i < n && at(b, i) != 39 { i = i + 1; }
         }
+        if c == 34 { quote = !quote; }
+        if c == 36 || c == 96 { i = runs_inside(&mut *s, &mut *r, text, b, i); continue; }
         i = i + 1;
     }
+    if s.broken.is_empty() { s.broken = "a ${ is not closed"; }
+    n
 }
 
 fn hexv(c: i64) -> i64 {
@@ -237,73 +372,115 @@ fn chr(c: i64) -> String {
 }
 
 // $'..': returns the index of the closing quote and adds the decoded text.
-fn ansi(b: &Vec<i64>, from: i64, r: &mut Reader, text: String) -> i64 {
+fn ansi(s: &mut Script, b: &Vec<i64>, from: i64, r: &mut Reader, text: &String) -> i64 {
     let mut i = from;
+    let before = r.word.clone();
+    let mut out = String::new ();
+    // A NUL ends the text.
+    let mut cut = false;
     while i < (b.len() as i64) {
         let c = at(b, i);
-        if c == 39 { return i; }
+        if c == 39 {
+            r.word = format!("{}{}", before, out);
+            return i;
+        }
+        let mut add = String::new ();
         if c != 92 {
-            r.word.push_str(part(&text, i, i + 1));
+            add = part(text, i, i + 1);
             i = i + 1;
-            continue;
+        } else {
+            let e = at(b, i + 1);
+            i = i + 2;
+            let base = if e == 120 || e == 117 || e == 85 { 16 } else if e >= 48 && e <= 55 { 8 } else { 0 };
+            if base == 0 {
+                if e == 110 { add = "\n"; }
+                else if e == 99 && at(b, i) != 39 { add = " "; i = i + 1; }
+                else if e == 116 || e == 114 || e == 97 || e == 98 || e == 101 || e == 102 || e == 118 || e == 69 { add = " "; }
+                else if e >= 0 { add = part(text, i - 1, i); }
+            } else {
+                let mut v: i64 = 0;
+                if base == 8 { i = i - 1; }
+                let braced = e == 120 && at(b, i) == 123;
+                if braced { i = i + 1; s.unsure = true; }
+                let most = if braced { 8 } else if e == 120 { 2 } else if e == 117 { 4 } else if e == 85 { 8 } else { 3 };
+                let mut k: i64 = 0;
+                while k < most && hexv(at(b, i)) >= 0 && hexv(at(b, i)) < base {
+                    v = v * base + hexv(at(b, i));
+                    i = i + 1;
+                    k = k + 1;
+                }
+                if braced && at(b, i) == 125 { i = i + 1; }
+                if e != 117 && e != 85 { v = v % 256; }
+                if k > 0 && v == 0 { cut = true; s.unsure = true; }
+                add = chr(v);
+            }
         }
-        let e = at(b, i + 1);
-        i = i + 2;
-        let base = if e == 120 || e == 117 || e == 85 { 16 } else if e >= 48 && e <= 55 { 8 } else { 0 };
-        if base == 0 {
-            if e == 110 { r.word.push_str("\n"); }
-            else if e == 116 || e == 114 || e == 97 || e == 98 || e == 101 || e == 102 || e == 118 { r.word.push_str(" "); }
-            else if e >= 0 { r.word.push_str(part(&text, i - 1, i)); }
-            continue;
-        }
-        let mut v: i64 = 0;
-        if base == 8 { i = i - 1; }
-        let most = if e == 120 { 2 } else if e == 117 { 4 } else if e == 85 { 8 } else { 3 };
-        let mut k: i64 = 0;
-        while k < most && hexv(at(b, i)) >= 0 && hexv(at(b, i)) < base {
-            v = v * base + hexv(at(b, i));
-            i = i + 1;
-            k = k + 1;
-        }
-        r.word.push_str(chr(v));
+        if !cut { out.push_str(add); }
     }
     -1
 }
 
 // What starts with $ or `: returns the index after it. In "..." a ${IFS} does not split the word.
-fn dollar(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, i: i64, in_quotes: bool) -> i64 {
+fn dollar(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, in_quotes: bool) -> i64 {
     r.in_word = true;
+    let n = b.len() as i64;
     if at(b, i) == 96 {
         let e = tick_end(b, i + 1);
-        if e < 0 { s.broken = "a ` is not closed"; return b.len() as i64; }
-        inner(&mut *s, &mut *r, unescape_ticks(part(&text, i + 1, e)), -1);
+        if e < 0 { s.broken = "a ` is not closed"; return n; }
+        let code = part(text, i + 1, e);
+        inner(&mut *s, &mut *r, unescape_ticks(code.clone(), false), -1);
+        if in_quotes && code.contains("\\\"") { inner(&mut *s, &mut *r, unescape_ticks(code, true), -1); }
         r.word.push_str("$()");
         return e + 1;
     }
     let c = at(b, i + 1);
     if c == 40 {
-        let e = closing(b, i + 2, 40, 41);
-        if e < 0 { s.broken = "a $( is not closed"; return b.len() as i64; }
-        if at(b, i + 2) == 40 && at(b, e - 1) == 41 {
-            // $((..)) counts; only substitutions inside it run.
-            substitutions(&mut *s, &mut *r, part(&text, i + 3, e - 1));
+        // $((..)) counts; only substitutions inside it run. $((a); (b)) is a subshell in a substitution.
+        let sum = if at(b, i + 2) == 40 { arith_end(&mut *s, b, i + 3) } else { -1 };
+        if at(b, i + 2) == 40 && sum < 0 { s.unsure = true; }
+        if sum >= 0 {
+            substitutions(&mut *s, &mut *r, part(text, i + 3, sum));
             r.word.push_str("0");
-        } else {
-            inner(&mut *s, &mut *r, part(&text, i + 2, e), -1);
-            r.word.push_str("$()");
+            return sum + 2;
         }
+        let mut e: i64 = 0;
+        if s.old {
+            s.steps = s.steps + 1;
+            e = pair(b, i + 2, 40, false, true, 0);
+            if e < 0 { s.broken = "a $( is not closed"; return n; }
+            inner(&mut *s, &mut *r, part(text, i + 2, e), -1);
+        } else {
+            e = nested(&mut *s, &mut *r, text, b, i + 2, -1, 41);
+        }
+        r.word.push_str("$()");
+        return e + 1;
+    }
+    if c == 91 {
+        let e = pair(b, i + 2, 91, false, false, 0);
+        if e < 0 { s.unsure = true; r.word.push_str("$"); return i + 1; }
+        substitutions(&mut *s, &mut *r, part(text, i + 2, e));
+        r.word.push_str("0");
         return e + 1;
     }
     if c == 123 {
-        let e = closing(b, i + 2, 123, 125);
-        if e < 0 { s.broken = "a ${ is not closed"; return b.len() as i64; }
-        let body = part(&text, i + 2, e);
-        if body == "IFS" && !in_quotes { end_word(&mut *s, &mut *r); return e + 1; }
-        substitutions(&mut *s, &mut *r, body.clone());
+        let mut e: i64 = 0;
+        if s.old {
+            s.steps = s.steps + 1;
+            e = pair(b, i + 2, 123, false, false, 0);
+            if e < 0 { s.broken = "a ${ is not closed"; return n; }
+            substitutions(&mut *s, &mut *r, part(text, i + 2, e));
+        } else {
+            e = param(&mut *s, &mut *r, text, b, i + 2, in_quotes);
+        }
+        let body = part(text, i + 2, e);
+        // ${X:-<(cmd)} runs it.
+        if body.contains("<(") || body.contains(">(") || body.contains("=(") { s.unsure = true; }
+        // ${IFS}, ${IFS:0:1}
+        if !in_quotes && body.starts_with("IFS") && !is_name(at(b, i + 5)) { end_word(&mut *s, &mut *r); return e + 1; }
         r.word.push_str(format!("${{{}}}", body));
         return e + 1;
     }
-    if part(&text, i, i + 4) == "$IFS" && !is_name(at(b, i + 4)) && !in_quotes {
+    if part(text, i, i + 4) == "$IFS" && !is_name(at(b, i + 4)) && !in_quotes {
         end_word(&mut *s, &mut *r);
         return i + 4;
     }
@@ -320,27 +497,68 @@ fn char_end(b: &Vec<i64>, i: i64) -> i64 {
     e
 }
 
-fn read_here_docs(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, from: i64) -> i64 {
+fn line_end(b: &Vec<i64>, from: i64) -> i64 {
+    let mut e = from;
+    while e < (b.len() as i64) && at(b, e) != 10 { e = e + 1; }
+    e
+}
+
+// Does the line end in a backslash that joins it to the next one?
+fn joins(b: &Vec<i64>, from: i64, e: i64) -> bool {
+    let mut k = e;
+    while k > from && at(b, k - 1) == 92 { k = k - 1; }
+    (e - k) % 2 == 1 && e < (b.len() as i64)
+}
+
+fn read_here_docs(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, from: i64, stop: i64) -> i64 {
     let n = b.len() as i64;
     let mut i = from;
     let mut k: usize = 0;
+    let keep = r.subs.clone();
     while k < r.wait_end.len() {
         let mut body = String::new ();
-        while i < n {
-            let mut e = i;
-            while e < n && at(b, e) != 10 { e = e + 1; }
-            let line = part(&text, i, e);
+        let end = r.wait_end[k].clone();
+        let mut found = false;
+        while i < n && !found {
+            if r.wait_strip[k] { while at(b, i) == 9 { i = i + 1; } }
+            let start = i;
+            let mut from_here = i;
+            let mut e = line_end(b, i);
+            let mut line = part(text, i, e);
             i = e + 1;
-            let bare = if r.wait_strip[k] { line.trim() } else { line.clone() };
-            if bare == r.wait_end[k] { break; }
+            // Without quotes around the end mark a backslash joins two lines before they are compared.
+            while !r.wait_raw[k] && joins(b, from_here, e) {
+                from_here = i;
+                e = line_end(b, i);
+                line = format!("{}{}", line.slice(0, (line.len() as i64) - 1), part(text, i, e));
+                i = e + 1;
+            }
+            if line == end { found = true; break; }
+            // $(cat <<E .. E): newer bash ends the text at the mark, zsh does not.
+            if stop == 41 && !end.is_empty() && line.starts_with(end.clone()) && line.contains(")") && part(text, start, start + (end.len() as i64)) == end {
+                s.unsure = true;
+                found = true;
+                i = start + (end.len() as i64);
+                break;
+            }
             body.push_str(line);
             body.push_str("\n");
         }
+        if !found { s.unsure = true; }
         s.bodies[r.wait_body[k] as usize] = body.clone();
-        if !r.wait_raw[k] { substitutions(&mut *s, &mut *r, body); }
+        if !r.wait_raw[k] {
+            let first = s.cmds.len() as i64;
+            substitutions(&mut *s, &mut *r, body);
+            let mut c = first;
+            while c < (s.cmds.len() as i64) {
+                s.doc_of.push(r.wait_body[k]);
+                s.doc_sub.push(c);
+                c = c + 1;
+            }
+        }
         k = k + 1;
     }
-    r.subs = Vec::new ();
+    r.subs = keep;
     r.wait_end = Vec::new ();
     r.wait_strip = Vec::new ();
     r.wait_raw = Vec::new ();
@@ -348,40 +566,58 @@ fn read_here_docs(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, fr
     if i > n { n } else { i }
 }
 
-// '..' or "..": returns the index after it.
-fn quoted_text(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start: i64) -> i64 {
+// The text of "..": returns the index of its closing quote, or the end of the text.
+fn quoted_walk(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, from: i64) -> i64 {
     let n = b.len() as i64;
-    let mut i = start + 1;
-    r.in_word = true;
-    r.quoted = true;
-    if at(b, start) == 39 {
-        while i < n && at(b, i) != 39 { i = i + 1; }
-        if i >= n { s.broken = "a ' is not closed"; return n; }
-        r.word.push_str(part(&text, start + 1, i));
-        return i + 1;
-    }
-    while i < n && at(b, i) != 34 && s.broken.is_empty() {
+    let mut i = from;
+    while i < n && s.broken.is_empty() {
         let q = at(b, i);
-        if q == 92 {
+        if q == 34 && !s.old { return i; }
+        if q == 92 && i + 1 < n {
             let x = at(b, i + 1);
             let e = char_end(b, i + 1);
             if x != 36 && x != 96 && x != 34 && x != 92 && x != 10 { r.word.push_str("\\"); }
-            if x != 10 { r.word.push_str(part(&text, i + 1, e)); }
+            if x != 10 { r.word.push_str(part(text, i + 1, e)); }
             i = e;
         } else if q == 36 || q == 96 {
-            i = dollar(&mut *s, &mut *r, text.clone(), b, i, true);
+            i = dollar(&mut *s, &mut *r, text, b, i, true);
         } else {
             let e = char_end(b, i);
-            r.word.push_str(part(&text, i, e));
+            r.word.push_str(part(text, i, e));
             i = e;
         }
     }
-    if i >= n && s.broken.is_empty() { s.broken = "a \" is not closed"; }
-    i + 1
+    n
+}
+
+// '..' or "..": returns the index after it.
+fn quoted_text(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, start: i64) -> i64 {
+    let n = b.len() as i64;
+    r.in_word = true;
+    r.quoted = true;
+    if at(b, start) == 39 {
+        let mut i = start + 1;
+        while i < n && at(b, i) != 39 { i = i + 1; }
+        if i >= n { s.broken = "a ' is not closed"; return n; }
+        r.word.push_str(part(text, start + 1, i));
+        return i + 1;
+    }
+    let mut e: i64 = 0;
+    if s.old {
+        s.steps = s.steps + 1;
+        e = pair(b, start + 1, 34, false, false, 0);
+        if e < 0 { e = n; }
+        let own = part(text, start + 1, e);
+        let _ = quoted_walk(&mut *s, &mut *r, &own, &codes(own.clone()), 0);
+    } else {
+        e = quoted_walk(&mut *s, &mut *r, text, b, start + 1);
+    }
+    if e >= n && s.broken.is_empty() { s.broken = "a \" is not closed"; }
+    e + 1
 }
 
 // <<END: its lines are read when the command line ends.
-fn here_doc(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start: i64) -> i64 {
+fn here_doc(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, start: i64) -> i64 {
     let n = b.len() as i64;
     let mut i = start;
     let strip = at(b, i) == 45;
@@ -391,18 +627,32 @@ fn here_doc(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start: i
     let mut raw = false;
     while i < n {
         let d = at(b, i);
+        let x = at(b, i + 1);
         if d == 39 || d == 34 {
             // A quoted end mark may hold blanks.
             raw = true;
             i = i + 1;
-            while i < n && at(b, i) != d { end.push_str(part(&text, i, i + 1)); i = i + 1; }
+            while i < n && at(b, i) != d {
+                let y = at(b, i + 1);
+                if d == 34 && at(b, i) == 92 && (y == 34 || y == 92 || y == 36 || y == 96 || y == 10) { i = i + 1; }
+                if !(d == 34 && at(b, i) == 10) { end.push_str(part(text, i, i + 1)); }
+                i = i + 1;
+            }
             i = i + 1;
             continue;
         }
         if is_blank(d) || d == 10 || d == 59 || d == 38 || d == 124 || d == 60 || d == 62 || d == 40 || d == 41 { break; }
-        if d == 92 { raw = true; } else { end.push_str(part(&text, i, i + 1)); }
+        if d == 92 {
+            if x != 10 { raw = true; end.push_str(part(text, i + 1, i + 2)); }
+            i = i + 2;
+            continue;
+        }
+        // An end mark with an expansion in it is read in more than one way.
+        if d == 36 || d == 96 { s.unsure = true; }
+        if !(d == 36 && (x == 39 || x == 34)) { end.push_str(part(text, i, i + 1)); }
         i = i + 1;
     }
+    if (end.is_empty() && !raw) || end.contains("\n") { s.unsure = true; }
     r.here = s.bodies.len() as i64;
     s.bodies.push("");
     r.wait_end.push(end);
@@ -413,24 +663,27 @@ fn here_doc(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start: i
     i
 }
 
-fn in_case(r: &Reader) -> bool {
-    let n = r.opens.len();
-    n > 0 && r.opens[n - 1] == "case"
-}
-
 // What starts with < or > (or &>): returns the index after the operator.
-fn redirection(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start: i64) -> i64 {
+fn redirection(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, start: i64) -> i64 {
     let mut i = start;
     let c = at(b, i);
     if c != 38 && at(b, i + 1) == 40 {
-        let e = closing(b, i + 2, 40, 41);
-        if e < 0 { s.broken = "a <( is not closed"; return b.len() as i64; }
         let from = if c == 62 { r.first } else { -1 };
-        inner(&mut *s, &mut *r, part(&text, i + 2, e), from);
+        let mut e: i64 = 0;
+        if s.old {
+            s.steps = s.steps + 1;
+            e = pair(b, i + 2, 40, false, true, 0);
+            if e < 0 { s.broken = "a <( is not closed"; return b.len() as i64; }
+            inner(&mut *s, &mut *r, part(text, i + 2, e), from);
+        } else {
+            e = nested(&mut *s, &mut *r, text, b, i + 2, from, 41);
+        }
         r.word.push_str("<()");
         r.in_word = true;
         return e + 1;
     }
+    // In a[1<<2] this may be no redirection at all.
+    if r.in_word && r.word.contains("[") { s.unsure = true; }
     // 2>file: the number belongs to the redirection.
     if r.in_word && !r.quoted && all_digits(r.word.clone()) { r.word = ""; r.in_word = false; }
     end_word(&mut *s, &mut *r);
@@ -449,46 +702,128 @@ fn redirection(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, start
     i + 1
 }
 
-fn bracket(s: &mut Script, r: &mut Reader, text: String, b: &Vec<i64>, i: i64) -> i64 {
-    if r.pattern {
-        end_word(&mut *s, &mut *r);
-        if at(b, i) == 41 { r.pattern = false; }
-        return i + 1;
-    }
-    if at(b, i) == 40 {
-        if r.in_word && r.word.ends_with("=") && assignment(r.word.clone()) > 0 {
-            let e = closing(b, i + 1, 40, 41);
-            if e < 0 { s.broken = "a ( is not closed"; return b.len() as i64; }
-            substitutions(&mut *s, &mut *r, part(&text, i + 1, e));
-            return e + 1;
+fn all_name(w: String) -> bool {
+    for c in codes(w) { if !is_name(c) { return false; } }
+    true
+}
+
+// ( and ) outside $(..): returns the index after what was read.
+fn bracket(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64) -> i64 {
+    let opening = at(b, i) == 40;
+    if r.case_at > 0 {
+        let fresh = r.case_at == 3 && !r.in_word;
+        if !opening || r.case_at < 3 { end_word(&mut *s, &mut *r); }
+        // `esac)` has ended the case; the bracket belongs to what is around it.
+        if r.case_at > 0 {
+            if opening && fresh { r.case_at = 4; }
+            else if opening { s.unsure = true; r.case_in = r.case_in + 1; }
+            else if r.case_in > 0 { r.case_in = r.case_in - 1; }
+            else { r.case_at = 0; }
+            return i + 1;
         }
-        end_cmd(&mut *s, &mut *r);
-        open_group(&mut *s, &mut *r, "(");
-        r.depth = r.depth + 1;
+    }
+    if !opening {
+        end_word(&mut *s, &mut *r);
+        if top_group(&*r) == "(" {
+            end_cmd(&mut *s, &mut *r);
+            close_group(&mut *s, &mut *r, ")");
+            r.depth = r.depth - 1;
+        } else {
+            s.unsure = true;
+            end_pipeline(&mut *s, &mut *r);
+        }
         return i + 1;
     }
-    // In `case x in a) ..` the bracket closes nothing.
-    let k = r.opens.len() as i64;
-    if k > 0 && r.opens[(k - 1) as usize] == "(" {
-        end_cmd(&mut *s, &mut *r);
-        close_group(&mut *r);
-        r.depth = r.depth - 1;
-    } else {
-        end_pipeline(&mut *s, &mut *r);
+    if r.in_word && r.word.ends_with("=") && assignment(r.word.clone()) > 0 {
+        if r.words.len() > 0 { s.unsure = true; }
+        return nested(&mut *s, &mut *r, text, b, i + 1, -1, 1) + 1;
     }
+    if !r.in_word && r.words.len() == 0 && r.op.is_empty() && at(b, i + 1) == 40 && r.each < 2 {
+        let e = arith_end(&mut *s, b, i + 2);
+        if e >= 0 {
+            r.each = 0;
+            substitutions(&mut *s, &mut *r, part(text, i + 2, e));
+            return e + 2;
+        }
+        // bash 3.2 forgets here documents in ((a); b) and runs their lines.
+        s.unsure = true;
+    }
+    let mut next = i + 1;
+    while is_blank(at(b, next)) { next = next + 1; }
+    let defines = at(b, next) == 41 && ((r.in_word && r.words.len() == 0) || (!r.in_word && r.words.len() < 2));
+    if (r.in_word || r.words.len() > 0 || !r.op.is_empty()) && !defines { s.unsure = true; }
+    end_cmd(&mut *s, &mut *r);
+    open_group(&mut *s, &mut *r, "(");
+    r.depth = r.depth + 1;
     i + 1
 }
 
-fn read_script(s: &mut Script, text: String, feed: i64, depth: i64) {
+// A backslash, $'..', $".." or a comment: returns the index after it, -1 when there is none here.
+fn escape_or_note(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, depth: i64) -> i64 {
+    let c = at(b, i);
+    if c == 92 {
+        if at(b, i + 1) == 10 { return i + 2; }
+        let e = char_end(b, i + 1);
+        if i + 1 < (b.len() as i64) { r.word.push_str(part(text, i + 1, e)); }
+        r.in_word = true;
+        r.quoted = true;
+        return e;
+    }
+    if c == 36 && at(b, i + 1) == 39 {
+        r.in_word = true;
+        r.quoted = true;
+        let e = ansi(&mut *s, b, i + 2, &mut *r, text);
+        if e < 0 { s.broken = "a $' is not closed"; return b.len() as i64; }
+        return e + 1;
+    }
+    if c == 36 && at(b, i + 1) == 34 { return i + 1; }
+    if c == 35 && !r.in_word {
+        let e = line_end(b, i);
+        // bash 3.2 may take a bracket or quote in the comment of a substitution for a real one.
+        if r.test || r.case_at > 0 || (depth > 0 && has_code(b, i, e, "()'\"`\\${}")) { s.unsure = true; }
+        return e;
+    }
+    -1
+}
+
+// name[..]= or the brackets of a pattern after =~ : returns the index after them, -1 when there are none here.
+fn subscript_or_regex(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64) -> i64 {
+    let c = at(b, i);
+    if c == 91 && !r.quoted && r.each == 0 && r.case_at == 0 && !r.test && r.words.len() == 0 && r.op.is_empty() && (r.in_word || r.list) && all_name(r.word.clone()) {
+        // What is between the brackets is counted, not run.
+        let e = pair(b, i + 1, 91, false, false, 0);
+        if e > 0 && (has_code(b, i, e, " \t\n;&|<>()#'\"`\\") || !r.in_word) {
+            if at(b, e + 1) != 61 && at(b, e + 1) != 43 { s.unsure = true; }
+            substitutions(&mut *s, &mut *r, part(text, i + 1, e));
+            r.word.push_str("[0]");
+            r.in_word = true;
+            return e + 1;
+        }
+    }
+    if r.regex && (c == 40 || c == 124) {
+        let e = if c == 40 { pair(b, i + 1, 40, false, false, 0) } else { i };
+        if e >= 0 {
+            substitutions(&mut *s, &mut *r, part(text, i, e));
+            r.word.push_str(part(text, i, e + 1));
+            r.in_word = true;
+            return e + 1;
+        }
+    }
+    -1
+}
+
+// Reads commands from `from` on. `stop` 0: to the end of the text; 41: to the bracket that closes $(..; 1: the values of an array,
+// to its bracket. Returns the index of that bracket.
+fn read_part(s: &mut Script, text: &String, b: &Vec<i64>, from: i64, feed: i64, depth: i64, stop: i64) -> i64 {
+    let n = b.len() as i64;
     if depth > 24 || s.steps > 2000 {
         s.broken = "it is nested too deeply";
-        return;
+        return n;
     }
     s.steps = s.steps + 1;
-    let b = codes(text.clone());
-    let n = b.len() as i64;
     let mut r = Reader {
-        word: "", in_word: false, quoted: false, words: Vec::new (), redirs: Vec::new (), subs: Vec::new (), here: -1, op: "", skip: false, pattern: false,
+        word: "", in_word: false, quoted: false, words: Vec::new (), redirs: Vec::new (), subs: Vec::new (), here: -1, op: "",
+        each: 0, name: "", case_at: 0, case_in: 0, test: false, regex: false, list: stop == 1, named: false,
         feed: feed, first: s.cmds.len() as i64, opens: Vec::new (), starts: Vec::new (), feeds: Vec::new (), depth: depth,
         wait_end: Vec::new (), wait_strip: Vec::new (), wait_raw: Vec::new (), wait_body: Vec::new ()
     };
@@ -496,78 +831,146 @@ fn read_script(s: &mut Script, text: String, feed: i64, depth: i64) {
     r.opens.push("");
     r.starts.push(r.first);
     r.feeds.push(feed);
-    let mut i: i64 = 0;
+    let mut i = from;
+    let mut closed = stop == 0;
     while i < n && s.broken.is_empty() {
-        let c = at(&b, i);
+        let c = at(b, i);
         if c == 39 || c == 34 {
-            i = quoted_text(&mut *s, &mut r, text.clone(), &b, i);
+            i = quoted_text(&mut *s, &mut r, text, b, i);
             continue;
         }
-        if c == 92 {
-            if at(&b, i + 1) == 10 { i = i + 2; continue; }
-            let e = char_end(&b, i + 1);
-            if i + 1 < n { r.word.push_str(part(&text, i + 1, e)); }
-            r.in_word = true;
-            r.quoted = true;
-            i = e;
-            continue;
-        }
-        if c == 36 && at(&b, i + 1) == 39 {
-            r.in_word = true;
-            r.quoted = true;
-            let e = ansi(&b, i + 2, &mut r, text.clone());
-            if e < 0 { s.broken = "a $' is not closed"; break; }
-            i = e + 1;
-            continue;
-        }
-        if c == 36 && at(&b, i + 1) == 34 { i = i + 1; continue; }
-        if c == 36 || c == 96 { i = dollar(&mut *s, &mut r, text.clone(), &b, i, false); continue; }
-        if c == 35 && !r.in_word {
-            while i < n && at(&b, i) != 10 { i = i + 1; }
-            continue;
-        }
+        let past = escape_or_note(&mut *s, &mut r, text, b, i, depth);
+        if past >= 0 { i = past; continue; }
+        if c == 36 || c == 96 { i = dollar(&mut *s, &mut r, text, b, i, false); continue; }
         if c == 10 {
-            end_pipeline(&mut *s, &mut r);
+            end_word(&mut *s, &mut r);
+            if !r.test && !r.list && r.each != 2 { end_pipeline(&mut *s, &mut r); }
             i = i + 1;
-            if r.wait_end.len() > 0 { i = read_here_docs(&mut *s, &mut r, text.clone(), &b, i); }
+            if r.wait_end.len() > 0 { i = read_here_docs(&mut *s, &mut r, text, b, i, stop); }
             continue;
         }
         if is_blank(c) { end_word(&mut *s, &mut r); i = i + 1; continue; }
-        if c == 60 || c == 62 || (c == 38 && at(&b, i + 1) == 62) {
-            i = redirection(&mut *s, &mut r, text.clone(), &b, i);
+        let past = subscript_or_regex(&mut *s, &mut r, text, b, i);
+        if past >= 0 { i = past; continue; }
+        if (r.test || r.list) && (c == 40 || c == 41 || c == 38 || c == 124 || c == 60 || c == 62 || c == 59) {
+            end_word(&mut *s, &mut r);
+            if r.list && c == 41 { closed = true; break; }
+            if r.list || (r.test && (c == 59 || (c == 40 && at(b, i + 1) == 35))) { s.unsure = true; }
+            if r.test && c == 59 { r.test = false; }
+            if r.test || r.list { i = i + 1; continue; }
+        }
+        if c == 60 || c == 62 || (c == 38 && at(b, i + 1) == 62) {
+            i = redirection(&mut *s, &mut r, text, b, i);
             continue;
         }
-        if c == 124 && r.pattern { end_word(&mut *s, &mut r); i = i + 1; continue; }
-        if c == 59 && (at(&b, i + 1) == 59 || at(&b, i + 1) == 38) && in_case(&r) {
+        if c == 124 && r.case_at >= 3 { end_word(&mut *s, &mut r); r.case_at = 4; i = i + 1; continue; }
+        if c == 59 && (at(b, i + 1) == 59 || at(b, i + 1) == 38 || at(b, i + 1) == 124) {
             end_pipeline(&mut *s, &mut r);
-            r.pattern = true;
+            if top_group(&r) == "case" { r.case_at = 3; } else { s.unsure = true; }
             i = i + 2;
             continue;
         }
         if c == 124 {
-            if at(&b, i + 1) == 124 { end_pipeline(&mut *s, &mut r); i = i + 2; continue; }
+            if at(b, i + 1) == 124 { end_pipeline(&mut *s, &mut r); i = i + 2; continue; }
             end_cmd(&mut *s, &mut r);
             r.feed = r.first;
-            i = if at(&b, i + 1) == 38 { i + 2 } else { i + 1 };
+            i = if at(b, i + 1) == 38 { i + 2 } else { i + 1 };
             continue;
         }
         if c == 59 || c == 38 { end_pipeline(&mut *s, &mut r); i = i + 1; continue; }
+        if c == 41 && stop == 41 {
+            if r.case_at >= 3 { end_word(&mut *s, &mut r); }
+            if r.case_at == 0 && top_group(&r) != "(" { closed = true; break; }
+        }
         if c == 40 || c == 41 {
-            i = bracket(&mut *s, &mut r, text.clone(), &b, i);
+            i = bracket(&mut *s, &mut r, text, b, i);
             continue;
         }
-        let e = char_end(&b, i);
-        r.word.push_str(part(&text, i, e));
+        let e = char_end(b, i);
+        r.word.push_str(part(text, i, e));
         r.in_word = true;
         i = e;
     }
     end_cmd(&mut *s, &mut r);
+    if r.opens.len() > 1 || r.case_at > 0 || r.test || r.wait_end.len() > 0 { s.unsure = true; }
+    if !closed {
+        if s.broken.is_empty() { s.broken = if stop == 41 { "a $( is not closed" } else { "a ( is not closed" }; }
+        return n;
+    }
+    i
 }
 
-pub fn parse(text: String) -> Script {
-    let mut s = Script { cmds: Vec::new (), bodies: Vec::new (), broken: "", steps: 0 };
-    read_script(&mut s, text, -1, 0);
+fn read_all(text: String, old: bool) -> Script {
+    let mut s = Script { cmds: Vec::new (), bodies: Vec::new (), broken: "", steps: 0, old: old, unsure: false, loops: Vec::new (), doc_of: Vec::new (), doc_sub: Vec::new () };
+    let b = codes(text.clone());
+    for c in b.clone() {
+        // bash 3.2 uses some control characters as marks of its own.
+        if c == 127 || (c < 32 && c != 9 && c != 10 && c != 13 && c != 27) { s.unsure = true; }
+    }
+    let _ = read_part(&mut s, &text, &b, 0, -1, 0, 0);
     s
+}
+
+pub fn parse(text: String) -> Script { read_all(text, false) }
+
+// The same text as bash 3.2 reads it.
+pub fn parse_old(text: String) -> Script { read_all(text, true) }
+
+// Lines that end in a backslash joined to the next one, wherever they are.
+pub fn joined(text: String) -> String { text.replace("\\\n", "") }
+
+fn same_list(a: &Vec<String>, b: &Vec<String>) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// Do two readings of a text run the same commands?
+pub fn same(a: &Script, b: &Script) -> bool {
+    if a.cmds.len() != b.cmds.len() || a.broken.is_empty() != b.broken.is_empty() || !same_list(&a.bodies, &b.bodies) { return false; }
+    let mut i: usize = 0;
+    while i < a.cmds.len() {
+        let x = a.cmds[i].clone();
+        let y = b.cmds[i].clone();
+        let words: Vec<String> = x.words.clone();
+        let others: Vec<String> = y.words.clone();
+        let files: Vec<String> = x.redirs.clone();
+        let more: Vec<String> = y.redirs.clone();
+        if x.feed != y.feed || x.depth != y.depth || x.here != y.here || !same_list(&words, &others) || !same_list(&files, &more) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// The pieces of a text that could be a command by themselves: from every place where one may start to the end of the line, and to
+// every kind of mark that could end it before. A quote does not start one: what follows it still belongs to its word. For texts that cannot be read with certainty. None when there are more than `most`.
+pub fn pieces(text: String, most: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new ();
+    let b = codes(text.clone());
+    let n = b.len() as i64;
+    let marks = codes("\"'`)};&|");
+    let mut i: i64 = 0;
+    while i < n {
+        let p = at(&b, i - 1);
+        // ; & | ( ) { } ` and the start of a line
+        let starts = i == 0 || p == 10 || p == 59 || p == 38 || p == 124 || p == 40 || p == 41 || p == 123 || p == 125 || p == 96;
+        let c = at(&b, i);
+        if !starts || c == 10 || c == 59 || c == 38 || c == 124 || c == 41 || c == 125 { i = i + 1; continue; }
+        let e = line_end(&b, i);
+        out.push(part(&text, i, e));
+        for m in marks.clone() {
+            let mut k = i;
+            while k < e && at(&b, k) != m { k = k + 1; }
+            if k < e && k > i { out.push(part(&text, i, k)); }
+        }
+        if (out.len() as i64) > most { return Vec::new (); }
+        i = i + 1;
+    }
+    out
 }
 
 fn show(text: String) -> String {
