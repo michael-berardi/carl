@@ -9,7 +9,7 @@ Like Carl itself, it is **private, free, and neutral**: zero hardcoded model or 
 ```sh
 python3 scripts/sync-portal-assets.py   # sync embedded Web App PWA from src/portal/static/
 clack verify --strict .                 # 363 proved, 957 runtime checked, 0 unproved, 0 unsafe
-clack test .                            # 43 native unit tests
+clack test .                            # 44 native unit tests
 clack build --release -o clack/build/carl .
 bash clack/tests/test_carl_clack.sh     # end-to-end, security, neutrality & benchmark checks
 ```
