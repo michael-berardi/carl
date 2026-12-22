@@ -90,16 +90,27 @@ export class SlackChannel {
   }
 
   async start(): Promise<void> {
-    const auth = await this.api<{ user_id: string }>("auth.test", {});
-    this.botUser = auth.user_id;
+    try {
+      await this.identify();
+    } catch (e) {
+      // An answer from Slack (a bad token) stops the start with its cause; no answer, or a 5xx, is asked again by connect().
+      if (/^Slack /.test((e as Error).message) && !/HTTP 5\d\d$/.test((e as Error).message)) throw e;
+      this.setStatus("retrying", (e as Error).message);
+      this.log.warn("slack auth.test failed; retrying", { error: (e as Error).message });
+    }
     if (!this.cfg.allowFrom.length) this.log.warn("slack.allowFrom is empty: Carl will answer nobody on Slack");
     void this.connect();
+  }
+
+  private async identify(): Promise<void> {
+    this.botUser = (await this.api<{ user_id: string }>("auth.test", {})).user_id;
   }
 
   private async connect(): Promise<void> {
     let failures = 0;
     while (!this.stopping) {
       try {
+        if (!this.botUser) await this.identify();
         const { url } = await this.api<{ url: string }>("apps.connections.open", {}, this.appToken);
         await new Promise<void>((resolve, reject) => {
           const ws = new WebSocket(url);

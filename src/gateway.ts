@@ -223,6 +223,7 @@ export class Gateway {
     if (this.slack) channelStarts.push(this.slack.start());
     if (this.discord) channelStarts.push(this.discord.start());
     if (channelStarts.length) await Promise.all(channelStarts);
+    if (this.stopping) return; // stopped while a channel was still waiting for the network
     if (hasPostAccounts) this.startPostDesk();
     if (this.brain.primaryUnavailable) {
       const u = this.brain.primaryUnavailable;

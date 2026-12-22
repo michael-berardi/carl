@@ -180,6 +180,7 @@ async function gateway(args: string[]): Promise<number> {
     await stopAll(`startup failed: ${(e as Error).message}`);
     return 78;
   }
+  if (exiting) await new Promise(() => {}); // stopped while waiting for the network: shutdown() ends the process
   gateways[0].log.info("agents", { hosted: gateways.map((g) => g.cfg.name) });
   // An extra agent that cannot start is logged and left out; it never takes the lead agent down with it.
   for (const other of gateways.slice(1)) {

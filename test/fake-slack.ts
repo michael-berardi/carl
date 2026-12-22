@@ -16,7 +16,7 @@ export class FakeSlack {
   private media = new Map<string, Buffer>();
   private uploadSeq = 1;
 
-  async start(): Promise<void> {
+  async start(port = 0): Promise<void> {
     this.server = createServer((req, res) => {
       const url = req.url ?? "";
       if (url.startsWith("/upload/")) {
@@ -77,7 +77,7 @@ export class FakeSlack {
       });
       this.push({ type: "hello" });
     });
-    await new Promise<void>((r) => this.server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => this.server.listen(port, "127.0.0.1", r));
     this.port = (this.server.address() as any).port;
   }
 
