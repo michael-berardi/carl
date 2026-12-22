@@ -6,7 +6,7 @@ Carl installs a newer release in one step. It never installs on its own unless y
 
 ## The native binary
 
-- `carl update` downloads the newest release for your platform, checks its SHA-256 against the release's `SHA256SUMS` and that it starts, and replaces the `carl` command with one rename. A failed or changed download, a full disk, or an update you stop leaves the current one in place; except for the last, the cause is named.
+- `carl update` downloads the newest release for your platform, checks its SHA-256 against the release's `SHA256SUMS` and that it starts, and replaces the `carl` command with one rename. A failed or changed download, a full disk, or an update you stop before the replacement leaves the current one in place; except for the last, the cause is named.
 - `carl update --check` only reports. Exit code `0`: up to date, `10`: an update is available, `1`: the check failed.
 - `carl update --rollback` brings back the copy from before the last update.
 
