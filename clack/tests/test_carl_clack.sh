@@ -500,6 +500,7 @@ cp "$SV/dl/$ASSET" "$SV/good"; printf x >>"$SV/dl/$ASSET"
 out="$(upd)"; check "a changed download is refused and nothing is replaced" "$?:$out:$("$SV/bin/carl" --version)" "1:carl: checksum mismatch:$MINE"
 mv "$SV/good" "$SV/dl/$ASSET"
 out="$(upd)"; check "carl update installs the new release" "$?:$out:$("$SV/bin/carl" --version)" "0:Updated $MINE -> 9.9.9 at $SV/bin/carl:carl 9.9.9"
+upd >/dev/null; check "the same update once more keeps the old copy for a rollback" "$("$SV/bin/carl.prev" --version)" "$MINE"
 out="$(upd --rollback)"; check "carl update --rollback brings the old one back" "$?:$("$SV/bin/carl" --version)" "0:$MINE"
 printf 'half a file' >"$SV/bin/carl.prev"; chmod 755 "$SV/bin/carl.prev"
 out="$(upd --rollback)"; check "a copy that does not start is not brought back" "$?:$out:$("$SV/bin/carl" --version)" "1:carl: $SV/bin/carl.prev does not start; the current Carl stays:$MINE"
@@ -510,6 +511,16 @@ mkdir "$SV/full"; for n in 0 1; do
   chmod 755 "$SV/full/cp"; rm -f "$SV"/full/n*
   out="$(PATH="$SV/full:$PATH" upd)"; check "a full disk replaces nothing and leaves nothing ($n)" "$?:$out:$("$SV/bin/carl" --version):$(ls "$SV/bin")" "1:carl: cp: No space left on device:$MINE:carl"
 done
+# Carl is stopped in the middle of the download: nothing is replaced and nothing stays.
+mkdir "$SV/slow" "$SV/tmp"; printf '#!/bin/sh\nsleep 1\nexec "%s" "$@"\n' "$(command -v curl)" >"$SV/slow/curl"; chmod 755 "$SV/slow/curl"
+PATH="$SV/slow:$PATH" TMPDIR="$SV/tmp" CARL_BIN_DIR="$SV/bin" CARL_RELEASE_API_URL="$SV_BASE/release" CARL_RELEASE_BASE="$SV_BASE/dl" "$BIN" update >/dev/null 2>&1 & upd_pid=$!
+for _ in $(seq 1 200); do [ -n "$(ls "$SV/tmp")" ] && break; sleep 0.05; done; seen="$(ls "$SV/tmp" | wc -l | tr -d ' ')"
+kill -TERM $upd_pid; wait $upd_pid 2>/dev/null; for _ in $(seq 1 200); do [ -z "$(ls "$SV/tmp")" ] && break; sleep 0.1; done
+check "an update that is stopped replaces nothing and leaves nothing" "$seen:$("$SV/bin/carl" --version):$(ls "$SV/bin"):$(ls "$SV/tmp")" "1:$MINE:carl:"
+# The new carl never answers.
+printf '#!/bin/sh\nexec sleep 60\n' >"$SV/new/carl"; tar -C "$SV/new" -czf "$SV/dl/$ASSET" carl
+(cd "$SV/dl" && { shasum -a 256 "$ASSET" 2>/dev/null || sha256sum "$ASSET"; } >SHA256SUMS)
+out="$(TMPDIR="$SV/tmp" upd)"; check "a new release that hangs replaces nothing and leaves nothing" "$?:$out:$("$SV/bin/carl" --version):$(ls "$SV/bin"):$(ls "$SV/tmp")" "1:carl: the downloaded carl does not start here or is another version; nothing was replaced:$MINE:carl:"
 printf '#!/bin/sh\nexit 1\n' >"$SV/new/carl"; tar -C "$SV/new" -czf "$SV/dl/$ASSET" carl
 (cd "$SV/dl" && { shasum -a 256 "$ASSET" 2>/dev/null || sha256sum "$ASSET"; } >SHA256SUMS)
 out="$(upd)"; check "a new release that does not start replaces nothing" "$?:$out:$("$SV/bin/carl" --version):$(ls "$SV/bin")" "1:carl: the downloaded carl does not start here or is another version; nothing was replaced:$MINE:carl"
