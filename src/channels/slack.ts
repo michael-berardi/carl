@@ -87,7 +87,7 @@ export class SlackChannel {
         continue;
       }
       const json: any = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-      if (!json.ok) throw new Error(`Slack ${method} failed: ${json.error ?? res.status}`);
+      if (!json.ok) throw new Error(`Slack ${method} failed: ${json.error ?? `HTTP ${res.status}`}`);
       return json as T;
     }
   }
