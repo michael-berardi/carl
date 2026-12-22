@@ -27,7 +27,7 @@ Carl is a bot gateway for people who run AI agents. One process on your own mach
 <tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~1 MB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.1</a> with zero Node.js runtime (<code>354</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
+<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~1 MB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.1</a> with zero Node.js runtime (<code>363</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
 </table>
 
 ## Install
@@ -123,7 +123,7 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 Carl `1.0.14` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
 
-- **Contract-verified:** `clack verify --strict .` passes with **354 proved / 892 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
+- **Contract-verified:** `clack verify --strict .` passes with **363 proved / 957 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
 - **Single binary with embedded Web App PWA:** ~1 MB executable (`40x` smaller than the Node runtime), `~4–8 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
 - **Full suite:**
 

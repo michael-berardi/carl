@@ -60,6 +60,7 @@ if [ "$verify_rc" -eq 0 ] && printf "%s" "$verify_summary" | grep -q ' 0 unprove
 proved="$(printf "%s" "$verify_summary" | sed -n 's/.*checked: \([0-9]*\) proved, \([0-9]*\) runtime checked.*/\1:\2/p')"
 stated="$(sed -n 's/.*<code>\([0-9]*\)<\/code> proved contracts.*/\1/p' "$ROOT/README.md"):$(sed -n 's/.*\*\*\([0-9]*\) proved \/ \([0-9]*\) runtime-checked.*/\1:\2/p' "$ROOT/README.md"):$(sed -n 's/.*# \([0-9]*\) proved, \([0-9]*\) runtime checked.*/\1:\2/p' "$HERE/README.md")"
 check "the READMEs state the contracts that are proved" "$stated" "${proved%%:*}:$proved:$proved"
+check "clack/README.md states the number of unit tests" "$(sed -n 's/.*# \([0-9]*\) native unit tests.*/\1/p' "$HERE/README.md")" "${unit_summary%% *}"
 if "$CLACK" verify --strict "$HERE" >/dev/null 2>&1; then pass "clack verify --strict (every contract proved or runtime checked)"; else fail "clack verify --strict"; fi
 
 # ---- 2. Neutrality: no model choice, no personal names, no telemetry endpoint ----
