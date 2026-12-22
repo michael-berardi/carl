@@ -17,6 +17,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 - **`carl post approve` works in the native binary**: it failed with `chat_id must be an integer` and still reported success. An approval now holds for the exact text you approved.
 - **Gauss and the agent's commands no longer see Carl's secrets**: the API token (also under a name you chose with `api.keyEnv`), channel tokens and approval secret were in their environment.
 - **The safety page says what the native binary does**: it also claimed that the macOS sandbox holds the agent. It covers `/run`, approved API commands and command schedules, not the agent's own commands.
+- **The Node.js gateway waits for the network at the start**: after a reboot it exited when Telegram or Slack could not be reached yet. Now it stays up, says that it is waiting, and connects when they answer. A bad token still stops it at once. (The native binary never exited there.)
 - Align `gauss-harness` dependency with **Gauss v2.1.21** (`--tool-gate`, tool calls longer than 60 seconds with Claude Code, long thinking no longer ends a turn, the prompt cache is reused, attached images reach Claude Code).
 
 ## 1.0.13
