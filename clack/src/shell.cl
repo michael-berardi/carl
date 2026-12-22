@@ -3,7 +3,7 @@
 // redirections are kept apart from the arguments. policy.cl judges the result, never the raw text.
 //
 // Shells do not agree on every text. bash 3.2, which macOS has as /bin/sh, looks for the end of $(..) and "..." by pairing
-// characters; newer shells read the commands inside. parse() reads the second way, parse_old() the first. Where the two differ, or
+// characters; newer shells read the commands inside. read_new() reads the second way, read_old() the first. Where the two differ, or
 // a construct is not known here, `unsure` tells policy.cl to judge every piece of the text as well.
 
 pub struct Cmd {
@@ -18,6 +18,9 @@ pub struct Cmd {
 pub struct Script {
     cmds: Vec<Cmd>, bodies: Vec<String>, broken: String, steps: i64,
     old: bool, unsure: bool,
+    meter: i64,           // the work that is left, see spend()
+    one: bool,            // read no further than the first pipeline
+    inside: i64,          // how many $.. and `..` around this place
     loops: Vec<String>,   // "name=value" for each value a `for` goes through
     doc_of: Vec<i64>, doc_sub: Vec<i64>  // a command that runs inside a here document, and the document
 }
@@ -30,6 +33,20 @@ struct Reader {
     feed: i64, first: i64, opens: Vec<String>, starts: Vec<i64>, feeds: Vec<i64>, depth: i64,
     wait_end: Vec<String>, wait_strip: Vec<bool>, wait_raw: Vec<bool>, wait_body: Vec<i64>
 }
+
+// One judgement has one budget of work, whatever the text looks like: about 100 ns a unit. It is a counter of the runtime, so that
+// everything that reads or judges can take from it. When it is empty nothing more is read, and policy.cl asks. -1 has no end.
+pub const BUDGET: i64 = 1500000;
+
+pub fn new_meter() -> i64 { std::sync::atomic_new(BUDGET) }
+
+pub fn end_meter(meter: i64) { std::sync::atomic_drop(meter); }
+
+pub fn spend(meter: i64, units: i64) {
+    if meter >= 0 { let _ = std::sync::atomic_fetch_add(meter, 0 - units, 0); }
+}
+
+pub fn spent(meter: i64) -> bool { meter >= 0 && std::sync::atomic_load(meter, 0) <= 0 }
 
 fn at(b: &Vec<i64>, i: i64) -> i64 {
     if i >= 0 && i < (b.len() as i64) { b[i as usize] } else { -1 }
@@ -124,16 +141,30 @@ fn has_code(b: &Vec<i64>, from: i64, to: i64, some: String) -> bool {
     let set = codes(some);
     let mut i = from;
     while i < to {
-        for x in set.clone() { if x == at(b, i) { return true; } }
+        let c = at(b, i);
+        let mut k: usize = 0;
+        while k < set.len() {
+            if set[k] == c { return true; }
+            k = k + 1;
+        }
         i = i + 1;
     }
     false
 }
 
+// pair() from the outside, paid for by what it read.
+fn end_of(s: &mut Script, b: &Vec<i64>, from: i64, open: i64, notes: bool) -> i64 {
+    if spent(s.meter) { s.broken = "it is too tangled"; return -1; }
+    let e = pair(b, from, open, false, notes, 0);
+    let read = if e < 0 { (b.len() as i64) - from } else { e - from };
+    spend(s.meter, 1 + read / 10);
+    e
+}
+
 // The end of $((..)) or ((..)): the index of the first of the two brackets, -1 when these are commands in brackets.
 fn arith_end(s: &mut Script, b: &Vec<i64>, from: i64) -> i64 {
     s.steps = s.steps + 1;
-    let e = pair(b, from, 40, false, false, 0);
+    let e = end_of(&mut *s, b, from, 40, false);
     if e < 0 || at(b, e + 1) != 41 { return -1; }
     if has_code(b, from, e, "'\"\\#\n;") { s.unsure = true; }
     // Two words side by side are no sum: zsh may run them.
@@ -315,6 +346,7 @@ fn tick_end(b: &Vec<i64>, from: i64) -> i64 {
 
 // Reads what a $ or ` inside data starts, without adding to the word.
 fn runs_inside(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64) -> i64 {
+    spend(s.meter, 1 + (r.word.len() as i64) / 200);
     let keep = r.word.clone();
     let was = r.in_word;
     let e = dollar(&mut *s, &mut *r, text, b, i, true);
@@ -325,6 +357,7 @@ fn runs_inside(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i
 
 // Text that is data, but in which $(..) and `..` still run: here documents, $((..)), subscripts.
 fn substitutions(s: &mut Script, r: &mut Reader, text: String) {
+    spend(s.meter, 1 + (text.len() as i64) / 10);
     if !text.contains("$") && !text.contains("`") { return; }
     let b = codes(text.clone());
     let n = b.len() as i64;
@@ -422,6 +455,14 @@ fn ansi(s: &mut Script, b: &Vec<i64>, from: i64, r: &mut Reader, text: &String) 
 
 // What starts with $ or `: returns the index after it. In "..." a ${IFS} does not split the word.
 fn dollar(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, in_quotes: bool) -> i64 {
+    if s.inside > 40 { s.broken = "it is nested too deeply"; return b.len() as i64; }
+    s.inside = s.inside + 1;
+    let e = expansion(&mut *s, &mut *r, text, b, i, in_quotes);
+    s.inside = s.inside - 1;
+    e
+}
+
+fn expansion(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, in_quotes: bool) -> i64 {
     r.in_word = true;
     let n = b.len() as i64;
     if at(b, i) == 96 {
@@ -446,7 +487,7 @@ fn dollar(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, i
         let mut e: i64 = 0;
         if s.old {
             s.steps = s.steps + 1;
-            e = pair(b, i + 2, 40, false, true, 0);
+            e = end_of(&mut *s, b, i + 2, 40, true);
             if e < 0 { s.broken = "a $( is not closed"; return n; }
             inner(&mut *s, &mut *r, part(text, i + 2, e), -1);
         } else {
@@ -456,7 +497,7 @@ fn dollar(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, i
         return e + 1;
     }
     if c == 91 {
-        let e = pair(b, i + 2, 91, false, false, 0);
+        let e = end_of(&mut *s, b, i + 2, 91, false);
         if e < 0 { s.unsure = true; r.word.push_str("$"); return i + 1; }
         substitutions(&mut *s, &mut *r, part(text, i + 2, e));
         r.word.push_str("0");
@@ -466,7 +507,7 @@ fn dollar(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64, i
         let mut e: i64 = 0;
         if s.old {
             s.steps = s.steps + 1;
-            e = pair(b, i + 2, 123, false, false, 0);
+            e = end_of(&mut *s, b, i + 2, 123, false);
             if e < 0 { s.broken = "a ${ is not closed"; return n; }
             substitutions(&mut *s, &mut *r, part(text, i + 2, e));
         } else {
@@ -605,7 +646,7 @@ fn quoted_text(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, star
     let mut e: i64 = 0;
     if s.old {
         s.steps = s.steps + 1;
-        e = pair(b, start + 1, 34, false, false, 0);
+        e = end_of(&mut *s, b, start + 1, 34, false);
         if e < 0 { e = n; }
         let own = part(text, start + 1, e);
         let _ = quoted_walk(&mut *s, &mut *r, &own, &codes(own.clone()), 0);
@@ -672,7 +713,7 @@ fn redirection(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, star
         let mut e: i64 = 0;
         if s.old {
             s.steps = s.steps + 1;
-            e = pair(b, i + 2, 40, false, true, 0);
+            e = end_of(&mut *s, b, i + 2, 40, true);
             if e < 0 { s.broken = "a <( is not closed"; return b.len() as i64; }
             inner(&mut *s, &mut *r, part(text, i + 2, e), from);
         } else {
@@ -789,9 +830,10 @@ fn escape_or_note(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i
 // name[..]= or the brackets of a pattern after =~ : returns the index after them, -1 when there are none here.
 fn subscript_or_regex(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64>, i: i64) -> i64 {
     let c = at(b, i);
-    if c == 91 && !r.quoted && r.each == 0 && r.case_at == 0 && !r.test && r.words.len() == 0 && r.op.is_empty() && (r.in_word || r.list) && all_name(r.word.clone()) {
+    if c == 91 && (!r.in_word || is_name(at(b, i - 1))) { spend(s.meter, 1 + (r.word.len() as i64) / 20); }
+    if c == 91 && (!r.in_word || is_name(at(b, i - 1))) && !spent(s.meter) && !r.quoted && r.each == 0 && r.case_at == 0 && !r.test && r.words.len() == 0 && r.op.is_empty() && (r.in_word || r.list) && all_name(r.word.clone()) {
         // What is between the brackets is counted, not run.
-        let e = pair(b, i + 1, 91, false, false, 0);
+        let e = end_of(&mut *s, b, i + 1, 91, false);
         if e > 0 && (has_code(b, i, e, " \t\n;&|<>()#'\"`\\") || !r.in_word) {
             if at(b, e + 1) != 61 && at(b, e + 1) != 43 { s.unsure = true; }
             substitutions(&mut *s, &mut *r, part(text, i + 1, e));
@@ -801,7 +843,7 @@ fn subscript_or_regex(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64
         }
     }
     if r.regex && (c == 40 || c == 124) {
-        let e = if c == 40 { pair(b, i + 1, 40, false, false, 0) } else { i };
+        let e = if c == 40 { end_of(&mut *s, b, i + 1, 40, false) } else { i };
         if e >= 0 {
             substitutions(&mut *s, &mut *r, part(text, i, e));
             r.word.push_str(part(text, i, e + 1));
@@ -812,12 +854,15 @@ fn subscript_or_regex(s: &mut Script, r: &mut Reader, text: &String, b: &Vec<i64
     -1
 }
 
+// Is this the end of a whole pipeline, outside every group?
+fn ends_here(s: &Script, r: &Reader, depth: i64) -> bool { depth == 0 && r.opens.len() == 1 && s.cmds.len() > 0 }
+
 // Reads commands from `from` on. `stop` 0: to the end of the text; 41: to the bracket that closes $(..; 1: the values of an array,
 // to its bracket. Returns the index of that bracket.
 fn read_part(s: &mut Script, text: &String, b: &Vec<i64>, from: i64, feed: i64, depth: i64, stop: i64) -> i64 {
     let n = b.len() as i64;
-    if depth > 24 || s.steps > 2000 {
-        s.broken = "it is nested too deeply";
+    if depth > 24 || s.steps > 2000 || spent(s.meter) {
+        s.broken = if spent(s.meter) { "it is too tangled" } else { "it is nested too deeply" };
         return n;
     }
     s.steps = s.steps + 1;
@@ -871,13 +916,23 @@ fn read_part(s: &mut Script, text: &String, b: &Vec<i64>, from: i64, feed: i64, 
             continue;
         }
         if c == 124 {
-            if at(b, i + 1) == 124 { end_pipeline(&mut *s, &mut r); i = i + 2; continue; }
+            if at(b, i + 1) == 124 {
+                end_pipeline(&mut *s, &mut r);
+                i = i + 2;
+                if s.one && ends_here(&*s, &r, depth) { break; }
+                continue;
+            }
             end_cmd(&mut *s, &mut r);
             r.feed = r.first;
             i = if at(b, i + 1) == 38 { i + 2 } else { i + 1 };
             continue;
         }
-        if c == 59 || c == 38 { end_pipeline(&mut *s, &mut r); i = i + 1; continue; }
+        if c == 59 || c == 38 {
+            end_pipeline(&mut *s, &mut r);
+            i = i + 1;
+            if s.one && ends_here(&*s, &r, depth) { break; }
+            continue;
+        }
         if c == 41 && stop == 41 {
             if r.case_at >= 3 { end_word(&mut *s, &mut r); }
             if r.case_at == 0 && top_group(&r) != "(" { closed = true; break; }
@@ -892,6 +947,8 @@ fn read_part(s: &mut Script, text: &String, b: &Vec<i64>, from: i64, feed: i64, 
         i = e;
     }
     end_cmd(&mut *s, &mut r);
+    // The brackets inside were read by calls of their own, which paid for them.
+    spend(s.meter, 5 + (i - from));
     if r.opens.len() > 1 || r.case_at > 0 || r.test || r.wait_end.len() > 0 { s.unsure = true; }
     if !closed {
         if s.broken.is_empty() { s.broken = if stop == 41 { "a $( is not closed" } else { "a ( is not closed" }; }
@@ -900,21 +957,27 @@ fn read_part(s: &mut Script, text: &String, b: &Vec<i64>, from: i64, feed: i64, 
     i
 }
 
-fn read_all(text: String, old: bool) -> Script {
-    let mut s = Script { cmds: Vec::new (), bodies: Vec::new (), broken: "", steps: 0, old: old, unsure: false, loops: Vec::new (), doc_of: Vec::new (), doc_sub: Vec::new () };
+fn new_script(old: bool, one: bool, meter: i64) -> Script {
+    Script { cmds: Vec::new (), bodies: Vec::new (), broken: "", steps: 0, old: old, unsure: false, meter: meter, one: one, inside: 0, loops: Vec::new (), doc_of: Vec::new (), doc_sub: Vec::new () }
+}
+
+fn read_all(text: String, old: bool, meter: i64) -> Script {
+    let mut s = new_script(old, false, meter);
     let b = codes(text.clone());
-    for c in b.clone() {
+    let mut i: usize = 0;
+    while i < b.len() {
         // bash 3.2 uses some control characters as marks of its own.
-        if c == 127 || (c < 32 && c != 9 && c != 10 && c != 13 && c != 27) { s.unsure = true; }
+        if b[i] == 127 || (b[i] < 32 && b[i] != 9 && b[i] != 10 && b[i] != 13 && b[i] != 27) { s.unsure = true; }
+        i = i + 1;
     }
     let _ = read_part(&mut s, &text, &b, 0, -1, 0, 0);
     s
 }
 
-pub fn parse(text: String) -> Script { read_all(text, false) }
+pub fn read_new(text: String, meter: i64) -> Script { read_all(text, false, meter) }
 
 // The same text as bash 3.2 reads it.
-pub fn parse_old(text: String) -> Script { read_all(text, true) }
+pub fn read_old(text: String, meter: i64) -> Script { read_all(text, true, meter) }
 
 // Lines that end in a backslash joined to the next one, wherever they are.
 pub fn joined(text: String) -> String { text.replace("\\\n", "") }
@@ -931,7 +994,13 @@ fn same_list(a: &Vec<String>, b: &Vec<String>) -> bool {
 
 // Do two readings of a text run the same commands?
 pub fn same(a: &Script, b: &Script) -> bool {
-    if a.cmds.len() != b.cmds.len() || a.broken.is_empty() != b.broken.is_empty() || !same_list(&a.bodies, &b.bodies) { return false; }
+    if a.cmds.len() != b.cmds.len() || a.broken.is_empty() != b.broken.is_empty() || a.bodies.len() != b.bodies.len() { return false; }
+    // A here document is data. Whether its lines are joined matters only to what reads it, and policy.cl reads that both ways again.
+    let mut k: usize = 0;
+    while k < a.bodies.len() {
+        if joined(a.bodies[k].clone()) != joined(b.bodies[k].clone()) { return false; }
+        k = k + 1;
+    }
     let mut i: usize = 0;
     while i < a.cmds.len() {
         let x = a.cmds[i].clone();
@@ -946,35 +1015,72 @@ pub fn same(a: &Script, b: &Script) -> bool {
     true
 }
 
-// The pieces of a text that could be a command by themselves: from every place where one may start to the end of the line, and to
-// every kind of mark that could end it before. A quote does not start one: what follows it still belongs to its word. For texts that cannot be read with certainty. None when there are more than `most`.
-pub fn pieces(text: String, most: i64) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new ();
-    let b = codes(text.clone());
-    let n = b.len() as i64;
-    let marks = codes("\"'`)};&|");
-    let mut i: i64 = 0;
-    while i < n {
-        let p = at(&b, i - 1);
-        // ; & | ( ) { } ` and the start of a line
-        let starts = i == 0 || p == 10 || p == 59 || p == 38 || p == 124 || p == 40 || p == 41 || p == 123 || p == 125 || p == 96;
-        let c = at(&b, i);
-        if !starts || c == 10 || c == 59 || c == 38 || c == 124 || c == 41 || c == 125 { i = i + 1; continue; }
-        let e = line_end(&b, i);
-        out.push(part(&text, i, e));
-        for m in marks.clone() {
-            let mut k = i;
-            while k < e && at(&b, k) != m { k = k + 1; }
-            if k < e && k > i { out.push(part(&text, i, k)); }
+// For texts that cannot be read with certainty: the pieces of one line that could be a command by themselves. They start at every
+// place where a command may start (a quote is none: what follows it still belongs to its word) and go to the end of the pipeline,
+// or to any kind of mark in it that could end them before. What stands behind the pipeline has a start of its own, so a line is
+// read about once and not once for each of its commands.
+pub struct Line { text: String, codes: Vec<i64>, starts: Vec<i64> }
+
+pub fn lines_of(text: String) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new ();
+    for t in text.split("\n") {
+        let b = codes(t.clone());
+        let mut starts: Vec<i64> = Vec::new ();
+        let mut i: i64 = 0;
+        while i < (b.len() as i64) {
+            let p = at(&b, i - 1);
+            let c = at(&b, i);
+            // behind ; & | ( ) { } ` and at the start of a line
+            if (i == 0 || p == 59 || p == 38 || p == 124 || p == 40 || p == 41 || p == 123 || p == 125 || p == 96)
+                && c != 59 && c != 38 && c != 124 && c != 41 && c != 125 { starts.push(i); }
+            i = i + 1;
         }
-        if (out.len() as i64) > most { return Vec::new (); }
-        i = i + 1;
+        if starts.len() > 0 { out.push(Line { text: t, codes: b, starts: starts }); }
     }
     out
 }
 
+// The readings of the piece that starts at `from`: the whole pipeline first, then what the marks leave of it.
+pub fn piece_at(line: &Line, from: i64, meter: i64) -> Vec<Script> {
+    let mut out: Vec<Script> = Vec::new ();
+    let mut whole = new_script(false, true, meter);
+    let end = read_part(&mut whole, &line.text, &line.codes, from, -1, 0, 0);
+    out.push(whole);
+    let mut seen: Vec<i64> = Vec::new ();
+    let mut k = from + 1;
+    while k < end {
+        let c = at(&line.codes, k);
+        // " ' ` ) } ; & |
+        if c == 34 || c == 39 || c == 96 || c == 41 || c == 125 || c == 59 || c == 38 || c == 124 {
+            let mut again = false;
+            for x in seen.clone() { if x == c { again = true; } }
+            // The mark that ends the pipeline leaves nothing new.
+            if !again && !(k == end - 1 && (c == 59 || c == 38)) {
+                seen.push(c);
+                out.push(read_new(part(&line.text, from, k), meter));
+            }
+        }
+        k = k + 1;
+    }
+    out
+}
+
+// For tests: a text many times over.
+pub fn times(text: String, n: i64) -> String {
+    let mut out = String::new ();
+    let mut i: i64 = 0;
+    while i < n { out.push_str(text.clone()); i = i + 1; }
+    out
+}
+
+fn places(text: String) -> i64 {
+    let mut n: i64 = 0;
+    for l in lines_of(text) { n = n + (l.starts.len() as i64); }
+    n
+}
+
 fn show(text: String) -> String {
-    let s = parse(text);
+    let s = read_new(text, -1);
     let mut out = String::new ();
     for c in s.cmds {
         let line = format!("{}{}{}", c.words.join(","), if c.redirs.len() > 0 { format!(" [{}]", c.redirs.join(",")) } else { "" }, if c.feed >= 0 { format!(" <{}", c.feed) } else { "" });
@@ -1006,4 +1112,30 @@ fn test_parser_reads_like_sh() {
     assert_eq!(show("time -p a"), "a");
     assert_eq!(show("curl x | tee >(sh)"), "curl,x; sh <0; tee,<() <0");
     assert_eq!(show("a 'b"), "a, !");
+}
+
+// What cannot be read with certainty is read piece by piece, and one budget pays for all of it.
+#[test]
+fn test_pieces_are_read_once_and_paid_for() {
+    assert_eq!(places("a; b && c | d\ne"), 5);
+    let lines: Vec<Line> = lines_of("a 'x; b\" y; c");
+    let line: Line = lines[0].clone();
+    // The whole pipeline, and what is left of it when a mark ends it.
+    let from = line.starts.clone();
+    assert_eq!(from.len(), 3);
+    assert_eq!(piece_at(&line, 0, -1).len(), 4);
+    let long: Vec<Line> = lines_of(times("true;", 2000));
+    let one: Line = long[0].clone();
+    let meter = new_meter();
+    let first: Script = piece_at(&one, 0, meter)[0].clone();
+    assert_eq!(first.cmds.len(), 1);
+    assert!(std::sync::atomic_load(meter, 0) > BUDGET - 100);
+    spend(meter, BUDGET);
+    assert!(spent(meter));
+    assert!(!read_new("ls", meter).broken.is_empty());
+    end_meter(meter);
+    // Nesting has an end of its own, before the stack has.
+    assert!(!read_new(times("${a:-", 20000), -1).broken.is_empty());
+    assert!(same(&read_new("cat <<'E'\na \\\nb\nE", -1), &read_new("cat <<'E'\na b\nE", -1)));
+    assert!(!same(&read_new("cat <<'E'\na\nE", -1), &read_new("cat <<'E'\nb\nE", -1)));
 }

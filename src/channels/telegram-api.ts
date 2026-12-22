@@ -247,7 +247,7 @@ export class TelegramApi {
     const read = READ_METHODS.has(method);
     for (let attempt = 0; ; attempt++) {
       if (opts.signal?.aborted) throw new TelegramError(method, 0, "cancelled before request", undefined, "failed", "ABORTED");
-      let res: Response;
+      let res: Response | undefined;
       let json: { ok?: boolean; result?: T; error_code?: number; description?: string; parameters?: { retry_after?: number } };
       const timeout = AbortSignal.timeout(opts.timeoutMs ?? 30_000);
       const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
@@ -261,6 +261,10 @@ export class TelegramApi {
         const value: unknown = await res.json();
         json = value && typeof value === "object" ? value : {};
       } catch (e) {
+        // A token Telegram does not know is refused with 401 or 404. That is an answer, also when it comes without JSON.
+        if (method === "getMe" && e instanceof SyntaxError && (res?.status === 401 || res?.status === 404)) {
+          throw new TelegramError(method, res.status, `the token was refused (HTTP ${res.status} without JSON)`);
+        }
         // A failure before the request left this machine (DNS, refused or unreachable connection, TLS handshake, or
         // any undici failure before HTTP headers were written) means Telegram never saw it: that is a plain failure,
         // safe to retry, not an "unknown delivery" to hold for the operator. Only a failure after the request may have

@@ -10,6 +10,8 @@ export class FakeSlack {
   private ts = 1000;
   acks: string[] = [];
   port = 0;
+  /** What auth.test answers, one entry for each call, before it accepts the token. The last one stays. */
+  authErrors: string[] = [];
   /** Bytes posted to upload_url, in order. */
   uploads: { id: string; data: Buffer }[] = [];
   /** Files served to the channel as attachments (url_private_download). */
@@ -40,6 +42,10 @@ export class FakeSlack {
         const body = raw ? JSON.parse(raw) : {};
         this.calls.push({ method, body });
         const reply = (o: any) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, ...o })); };
+        if (method === "auth.test" && this.authErrors.length) {
+          const error = this.authErrors.length > 1 ? this.authErrors.shift()! : this.authErrors[0];
+          if (error) return reply({ ok: false, error });
+        }
         if (method === "auth.test") return reply({ user_id: "UBOT" });
         if (method === "apps.connections.open") return reply({ url: `ws://127.0.0.1:${this.port}/socket` });
         if (method === "chat.postMessage") return reply({ ts: String(this.ts++) + ".0001", channel: body.channel });

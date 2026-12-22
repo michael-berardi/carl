@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getMeWithRetry } from "../src/channels/telegram.ts";
-import { TelegramError } from "../src/channels/telegram-api.ts";
+import { createServer } from "node:http";
+import { TelegramApi, TelegramError } from "../src/channels/telegram-api.ts";
 
 const noSleep = async () => {};
 
@@ -57,4 +58,33 @@ test("a stop ends the wait at once", async () => {
   const waiting = getMeWithRetry(async () => { calls++; throw offline(); }, () => setImmediate(() => stop.abort()), [60_000], undefined, stop.signal);
   await assert.rejects(waiting, /ENOTFOUND/);
   assert.equal(calls, 1);
+});
+
+/** An API that answers every request with this status and a page of HTML, as a proxy in front of Telegram may. */
+async function htmlApi(status: number, then?: () => unknown) {
+  let calls = 0;
+  const server = createServer((_req, res) => {
+    const ok = calls++ > 0 && then;
+    res.writeHead(ok ? 200 : status, { "content-type": ok ? "application/json" : "text/html" });
+    res.end(ok ? JSON.stringify({ ok: true, result: then() }) : "<html><body>error</body></html>");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const api = new TelegramApi(`123456:${"x".repeat(35)}`, `http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  return { api, calls: () => calls, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+}
+
+for (const status of [401, 404]) test(`a token refused with HTTP ${status} and no JSON fails at once with its cause`, async () => {
+  const t = await htmlApi(status);
+  try {
+    await assert.rejects(getMeWithRetry(() => t.api.getMe(), () => {}, [1, 1], noSleep), new RegExp(`getMe failed \\(${status}\\): the token was refused`));
+    assert.equal(t.calls(), 1);
+  } finally { await t.close(); }
+});
+
+test("a 502 page without JSON is asked again", async () => {
+  const t = await htmlApi(502, () => ({ id: 1 }));
+  try {
+    assert.deepEqual(await getMeWithRetry(() => t.api.getMe(), () => {}, [1], noSleep), { id: 1 });
+    assert.equal(t.calls(), 2);
+  } finally { await t.close(); }
 });

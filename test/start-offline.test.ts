@@ -84,3 +84,27 @@ test("Slack out of reach at the start: the gateway starts and connects when it a
   await g.until("it connects", () => /slack connected/.test(g.log()));
   assert.ok(slack.calls.some((c) => c.method === "auth.test"), "it learns its own user first");
 });
+
+test("Slack refuses the account after an offline start: the channel stops with the cause and asks no more", async (t) => {
+  const slack = new FakeSlack(), port = await closedPort();
+  slack.authErrors = ["account_inactive"];
+  const g = await gateway(t, { telegram: { enabled: false }, slack: { allowFrom: ["UOP"], homeChannel: "D1", apiBase: `http://127.0.0.1:${port}/api` } }, "SLACK_APP_TOKEN=xapp-test\nSLACK_BOT_TOKEN=xoxb-test");
+  await g.until("it starts", () => /slack auth\.test failed; retrying/.test(g.log()) && /carl ready/.test(g.log()));
+  await slack.start(port);
+  t.after(() => slack.stop());
+  await g.until("it gives up", () => /slack token rejected; channel stopped.*account_inactive/.test(g.log()));
+  const asked = slack.calls.length;
+  await new Promise((r) => setTimeout(r, 5_000));
+  assert.equal(slack.calls.length, asked, "no further attempts");
+  assert.equal(g.code(), undefined, "the gateway itself stays up");
+});
+
+test("a passing error of Slack after an offline start is asked again", async (t) => {
+  const slack = new FakeSlack(), port = await closedPort();
+  slack.authErrors = ["internal_error", ""];
+  const g = await gateway(t, { telegram: { enabled: false }, slack: { allowFrom: ["UOP"], homeChannel: "D1", apiBase: `http://127.0.0.1:${port}/api` } }, "SLACK_APP_TOKEN=xapp-test\nSLACK_BOT_TOKEN=xoxb-test");
+  await g.until("it starts", () => /slack auth\.test failed; retrying/.test(g.log()) && /carl ready/.test(g.log()));
+  await slack.start(port);
+  t.after(() => slack.stop());
+  await g.until("it connects", () => /slack connected/.test(g.log()));
+});

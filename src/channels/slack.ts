@@ -44,6 +44,9 @@ export function toMrkdwn(md: string): string {
     .join("");
 }
 
+/** Answers of Slack that no new attempt can change: the token is wrong, was withdrawn, or lacks a right. All others are asked again. */
+const REFUSED = /^Slack \S+ failed: (?:invalid_auth|not_authed|account_inactive|token_(?:revoked|expired)|no_permission|missing_scope|not_allowed_token_type|access_denied|team_access_not_granted|two_factor_setup_required|HTTP 40[14])$/;
+
 export class SlackChannel {
   status: { state: "connecting" | "connected" | "retrying" | "stopped" | "fatal"; error?: string; updatedAt: string } = { state: "connecting", updatedAt: new Date().toISOString() };
   private ws?: WebSocket;
@@ -127,7 +130,7 @@ export class SlackChannel {
       } catch (e) {
         failures++;
         this.setStatus("retrying", (e as Error).message);
-        if (/invalid_auth|not_authed|token_revoked/.test((e as Error).message)) {
+        if (REFUSED.test((e as Error).message)) {
           this.setStatus("fatal", (e as Error).message);
           this.log.error("slack token rejected; channel stopped", { error: (e as Error).message });
           return;

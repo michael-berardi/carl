@@ -22,6 +22,8 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 jget() { python3 -c 'import json,sys
 try:
     v = json.loads(sys.argv[1])
@@ -55,6 +57,9 @@ if [ "$unit_rc" -eq 0 ] && printf "%s" "$unit_summary" | grep -q '; 0 failed' &&
 "$CLACK" verify "$HERE" >"$TMP/verify.log" 2>&1; verify_rc=$?
 verify_summary="$(tail -1 "$TMP/verify.log")"
 if [ "$verify_rc" -eq 0 ] && printf "%s" "$verify_summary" | grep -q ' 0 unproved'; then pass "clack verify ($verify_summary)"; else fail "clack verify" "$verify_summary"; fi
+proved="$(printf "%s" "$verify_summary" | sed -n 's/.*checked: \([0-9]*\) proved, \([0-9]*\) runtime checked.*/\1:\2/p')"
+stated="$(sed -n 's/.*<code>\([0-9]*\)<\/code> proved contracts.*/\1/p' "$ROOT/README.md"):$(sed -n 's/.*\*\*\([0-9]*\) proved \/ \([0-9]*\) runtime-checked.*/\1:\2/p' "$ROOT/README.md"):$(sed -n 's/.*# \([0-9]*\) proved, \([0-9]*\) runtime checked.*/\1:\2/p' "$HERE/README.md")"
+check "the READMEs state the contracts that are proved" "$stated" "${proved%%:*}:$proved:$proved"
 if "$CLACK" verify --strict "$HERE" >/dev/null 2>&1; then pass "clack verify --strict (every contract proved or runtime checked)"; else fail "clack verify --strict"; fi
 
 # ---- 2. Neutrality: no model choice, no personal names, no telemetry endpoint ----
@@ -95,7 +100,7 @@ case "$terms_out" in
   SKIP) pass "private-name audit list not present (skipped)" ;;
   *) fail "private name found" "$terms_out" ;;
 esac
-urls="$(grep -rhoE 'https?://[A-Za-z0-9.-]+' "$HERE/src" | grep -v '^http://www\.w3\.org$' | sort -u | tr '\n' ' ')"
+urls="$(grep -rhoE 'https?://[A-Za-z0-9.-]+' "$HERE/src" | grep -vE '^http://(www\.w3\.org|localhost|127\.0\.0\.1|0\.0\.0\.0)$' | sort -u | tr '\n' ' ')"
 check "only official channel & release endpoints in source (no telemetry)" "$urls" "https://api.github.com https://api.telegram.org https://discord.com https://example.com https://github.com https://slack.com "
 if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! grep -nE 'env_or\("CARL_(MODEL|PROVIDER)", "[^"]+"\)' "$HERE/src/runner.cl" >/dev/null; then pass "model and provider come from env/config with empty defaults"; else fail "model/provider default"; fi
 
@@ -149,9 +154,27 @@ for c in 'npm test -- src/' 'npm test -- *.test.ts' 'aws s3 ls s3://my-startup-b
   check "policy allow: $c" "$(policy "$c")" "allow"
 done
 # Random shell syntax around a harmless marker: whatever /bin/bash (and zsh) really runs, the guard must see.
-diff_out="$(python3 "$HERE/tests/differential_guard.py" "$BIN" 2>&1)"; diff_rc=$?
+# In the background, so that an interrupted suite can end it: it stops its own children when it is told to.
+python3 "$HERE/tests/differential_guard.py" "$BIN" >"$TMP/diff.log" 2>&1 & DIFF_PID=$!; PIDS+=("$DIFF_PID")
+wait "$DIFF_PID"; diff_rc=$?
+diff_out="$(cat "$TMP/diff.log")"
 check "the guard sees every command the real shells run ($(printf "%s" "$diff_out" | tail -1))" "$diff_rc" "0"
 [ "$diff_rc" -eq 0 ] || printf "%s\n" "$diff_out"
+# An interrupted run ends every process it started, with the children of those, and removes its folder.
+mkdir -p "$TMP/cut"
+printf '#!/bin/sh\nsleep 47.31 &\nsleep 47.31\n' >"$TMP/slow-carl"; chmod +x "$TMP/slow-carl"
+TMPDIR="$TMP/cut" python3 "$HERE/tests/differential_guard.py" "$TMP/slow-carl" --cases 40 >"$TMP/cut.log" 2>&1 & CUT_PID=$!; PIDS+=("$CUT_PID")
+for _ in $(seq 1 100); do [ "$(ps ax -o command= | grep -c '^sleep 47\.31')" -ge 2 ] && break; sleep 0.2; done
+started="$(ps ax -o command= | grep -c '^sleep 47\.31')"
+kill "$CUT_PID"; wait "$CUT_PID" 2>/dev/null; cut_rc=$?
+sleep 0.5
+check "an interrupted differential run leaves no process and no folder" "$([ "$started" -ge 2 ] && echo started):$cut_rc:$(ps ax -o command= | grep -c '^sleep 47\.31'):$(ls -A "$TMP/cut" | wc -l | tr -d ' ')" "started:130:0:0"
+
+# However tangled a text is, the guard answers soon: processor time, because the clock says more about the machine than about Carl.
+python3 "$HERE/tests/guard_speed.py" "$BIN" >"$TMP/speed.log" 2>&1 & SPEED_PID=$!; PIDS+=("$SPEED_PID")
+wait "$SPEED_PID"; speed_rc=$?
+check "no text of 65,536 bytes or 100,000 bytes takes the guard a second ($(tail -1 "$TMP/speed.log"))" "$speed_rc" "0"
+
 mkdir -p "$TMP/guard"
 guarded() { printf '%s' "$1" >"$TMP/guard/carl.json"; jget "$(CARL_HOME="$TMP/guard" CARL_STATE_DIR="$TMP/guard/state" "$BIN" policy check "$2")" decision; }
 check "guard.mode strict: only the read-only list runs" "$(guarded '{"guard":{"mode":"strict"}}' 'ls | wc -l'):$(guarded '{"guard":{"mode":"strict"}}' 'npm test'):$(guarded '{"guard":{"mode":"strict"}}' 'sudo ls')" "allow:confirm:deny"

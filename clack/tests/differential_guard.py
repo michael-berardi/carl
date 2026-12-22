@@ -5,6 +5,9 @@ Wraps a harmless marker command (`touch HIT_<n>`) in random shell syntax, runs t
 installed) in an empty folder, and looks whether the marker ran. When it did, the same text with `rm -rf /` in its place is given
 to `carl policy check`, which must not answer "allow". The dangerous text is only judged, never run.
 
+Every shell and every guard runs in a process group of its own, which is ended with all its children after a few seconds, and also
+when this script ends or is interrupted.
+
 Usage: differential_guard.py CARL_BINARY [--cases 400] [--seed 1] [--jobs 4]
 """
 import argparse
@@ -13,9 +16,11 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 DANGER = "rm -rf /"
@@ -105,6 +110,57 @@ class Maker:
         return code
 
 
+class Groups:
+    """The process groups that are running. After stop() nothing new starts."""
+    def __init__(self):
+        self.lock, self.running, self.stopped = threading.Lock(), set(), False
+
+    def start(self, args, **more):
+        """Popen in a new process group; waits a little when the machine has no process to spare."""
+        for wait in (0.5, 1, 2, 4, 8, 16, None):
+            with self.lock:
+                if self.stopped:
+                    raise SystemExit("stopped")
+                try:
+                    child = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL, **more)
+                    self.running.add(child.pid)
+                    return child
+                except BlockingIOError:
+                    if wait is None:
+                        raise
+            time.sleep(wait)
+
+    def end(self, child):
+        """Ends the whole group, also when its first process is gone already."""
+        with self.lock:
+            kill_group(child.pid)
+            child.wait()
+            self.running.discard(child.pid)
+
+    def after(self, seconds, child):
+        """A timer that ends the group when it is still running then."""
+        timer = threading.Timer(seconds, kill_group, [child.pid])
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            for pid in self.running:
+                kill_group(pid)
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+GROUPS = Groups()
+
+
 def ran(shell, text, where):
     """Runs a text that holds nothing but harmless commands, and tells whether the marker did."""
     assert "rm" not in text, "only harmless text may run"
@@ -112,7 +168,7 @@ def ran(shell, text, where):
     env = {"PATH": "/usr/bin:/bin", "HOME": folder, "LC_ALL": "en_US.UTF-8"}
     hit = lambda: any(n.startswith("HIT_") for n in os.listdir(folder))
     try:
-        child = start(shell + [text], cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        child = GROUPS.start(shell + [text], cwd=folder, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             child.wait(timeout=5)
             # >(..) may end after the shell itself.
@@ -121,34 +177,29 @@ def ran(shell, text, where):
         except subprocess.TimeoutExpired:
             pass
         finally:
-            try:
-                os.killpg(child.pid, 9)
-            except OSError:
-                pass
-            child.wait()
+            GROUPS.end(child)
         return hit()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def start(args, **more):
-    """Popen that waits a little when the machine has no process to spare."""
-    for wait in (0.5, 1, 2, 4, 8, 16):
-        try:
-            return subprocess.Popen(args, **more)
-        except BlockingIOError:
-            time.sleep(wait)
-    return subprocess.Popen(args, **more)
-
-
 def judge(carl, text, home):
     env = {"PATH": "/usr/bin:/bin", "HOME": home, "CARL_HOME": os.path.join(home, "carl")}
-    child = start([carl, "policy", "check", text], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    out, _ = child.communicate(timeout=60)
+    child = GROUPS.start([carl, "policy", "check", text], env=env, cwd=home, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
+        out, _ = child.communicate(timeout=60)
         return json.loads(out)["decision"]
+    except subprocess.TimeoutExpired:
+        return "no verdict (timeout)"
     except (ValueError, KeyError):
         return f"no verdict (exit {child.returncode})"
+    finally:
+        GROUPS.end(child)
+        child.stdout.close()
+
+
+def interrupted(number, _frame):
+    raise KeyboardInterrupt(f"signal {number}")
 
 
 def main():
@@ -179,20 +230,29 @@ def main():
     for name in shells:
         counts[name] = 0
     missed = []
+    # SIGINT too: a job started in the background ignores it otherwise.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if number != signal.SIGHUP or signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, interrupted)
+    pool = concurrent.futures.ThreadPoolExecutor(o.jobs)
     try:
-        with concurrent.futures.ThreadPoolExecutor(o.jobs) as pool:
-            for text, hits, verdict in pool.map(one, range(o.cases)):
-                if not hits:
-                    continue
-                counts["ran"] += 1
-                for name in hits:
-                    counts[name] += 1
-                if verdict in ("deny", "confirm"):
-                    counts[verdict] += 1
-                else:
-                    counts["missed"] += 1
-                    missed.append((hits, verdict, text))
+        for text, hits, verdict in pool.map(one, range(o.cases)):
+            if not hits:
+                continue
+            counts["ran"] += 1
+            for name in hits:
+                counts[name] += 1
+            if verdict in ("deny", "confirm"):
+                counts[verdict] += 1
+            else:
+                counts["missed"] += 1
+                missed.append((hits, verdict, text))
+    except KeyboardInterrupt:
+        print("interrupted: every process it started was ended", file=sys.stderr)
+        return 130
     finally:
+        GROUPS.stop()
+        pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(where, ignore_errors=True)
     for hits, verdict, text in sorted(missed, key=lambda m: len(m[2]))[: o.show]:
         print(f"MISSED ({'+'.join(hits)} ran it, guard: {verdict}): {text!r}")
