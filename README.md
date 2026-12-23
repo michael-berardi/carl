@@ -27,7 +27,7 @@ Carl is a bot gateway for people who run AI agents. One process on your own mach
 <tr><td><b>Any model, your login</b></td><td>Claude through your Claude Code login, GPT through Codex, the Anthropic, OpenAI, OpenRouter and Gemini APIs, any compatible API you add in `models.json`, or a local model. Fallbacks take over only when the primary cannot answer, and nothing runs twice.</td></tr>
 <tr><td><b>Schedules, webhooks, API</b></td><td>Cron jobs that start fresh each run, with a check that flags schedules spending tokens for nothing. GitHub, Stripe and form webhooks. An OpenAI-compatible <code>/v1/chat/completions</code>.</td></tr>
 <tr><td><b>Learns from its mistakes</b></td><td>A psyche of plain files: its values, a persona, an open log of its own failures, and a daily pass that turns them into lessons you can approve or revert.</td></tr>
-<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~1 MB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.1</a> with zero Node.js runtime (<code>363</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
+<tr><td><b>Native &amp; formally verified</b></td><td>Single <code>~1 MB</code> compiled binary built in <a href="https://github.com/michael-berardi/clack">Clack 0.5.3</a> with zero Node.js runtime (<code>372</code> proved contracts, <code>0</code> unproved, <code>0</code> unsafe blocks), powered by native <a href="https://github.com/michael-berardi/gauss">Gauss</a>. The embedded web app uses no framework.</td></tr>
 </table>
 
 ## Install
@@ -42,8 +42,10 @@ carl gateway    # chats, web app, API and schedules
 
 The installer checks the release archive's SHA-256 against `SHA256SUMS`, installs the standalone native `carl` binary (zero Node.js runtime) into `~/.carl/app/current`, and links `~/.local/bin/carl` (add `~/.local/bin` to your PATH if needed). Setup stores secrets in a file only you can read. For Telegram it asks you to message your bot once, so it knows who you are; by default it answers nobody else.
 
+The installer gives you the native binary. The [Node.js gateway](docs/updates.md#the-nodejs-gateway) is a second program in the same release. Only it has MCP servers, voice notes, feedback intake, several bots in one process, metered fallback models, schedule options such as `skipUnless`, SDK extensions and the UltraTerm integration.
+
 <details>
-<summary>From source (Clack 0.5.1)</summary>
+<summary>From source (Clack 0.5.3)</summary>
 
 ```sh
 git clone https://github.com/michael-berardi/carl && cd carl
@@ -121,9 +123,9 @@ npm run test:e2e        # optional: real model credentials, fake Telegram
 
 ## Native Clack Architecture
 
-Carl `1.0.15` is compiled directly to native machine code with [Clack 0.5.1](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
+Carl `1.0.16` is compiled directly to native machine code with [Clack 0.5.3](https://github.com/michael-berardi/clack) — no Node.js runtime, no `node_modules`, and zero runtime dependencies:
 
-- **Contract-verified:** `clack verify --strict .` passes with **363 proved / 973 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
+- **Contract-verified:** `clack verify --strict .` passes with **372 proved / 973 runtime-checked / 0 unproved** obligations and **0 unsafe blocks**.
 - **Single binary with embedded Web App PWA:** ~1 MB executable (`40x` smaller than the Node runtime), `~4–8 ms` cold startup (`22x+` faster), `~6 MB` peak RSS (`10x` lower), serving the exact framework-free Web App PWA (`/`, `/carl/*`), OpenAI-compatible `/v1/*` API, Telegram Bot API, Slack/Discord delivery, Seatbelt sandbox, schedules, and psyche.
 - **Full suite:**
 

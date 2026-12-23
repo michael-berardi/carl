@@ -153,7 +153,8 @@ fn cmd_status(args: Vec<String>) -> i64 {
     let port = util::env_i64("CARL_PORT", 8642);
     let url = format!("http://{}:{}/health", host, port);
     let r = std::http::request("GET", url.clone(), "", "", 1500);
-    let running = r.ok && r.status == 200;
+    // The Node.js gateway wants its API key for every request, also this one: its refusal shows that it runs.
+    let running = r.ok && (r.status == 200 || (r.status == 401 && r.body.contains("wrong bearer key")));
     let pending = approvals::pending_count();
     let scheds = schedules::count();
     let sb = if sandbox::available() { "true" } else { "false" };

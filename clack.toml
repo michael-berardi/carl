@@ -1,5 +1,5 @@
 [package]
 name = "carl"
-version = "1.0.15"
+version = "1.0.16"
 entry = "clack/src/main.cl"
 crate_type = "bin"

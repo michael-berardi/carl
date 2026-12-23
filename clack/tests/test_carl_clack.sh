@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.0.15"
+check "clack.toml version" "$toml_version" "1.0.16"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -527,6 +527,11 @@ out="$(upd)"; check "a new release that does not start replaces nothing" "$?:$ou
 check "CARL_NO_UPDATE_CHECK=1 asks nobody" "$(n=$(wc -l <"$SV/log"); CARL_NO_UPDATE_CHECK=1 upd --check; [ "$n" = "$(wc -l <"$SV/log")" ] && echo "none asked")" "update checks disabled (CARL_NO_UPDATE_CHECK=1)
 none asked"
 
+SV_PORT="${SV_BASE##*:}"
+contains "status: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status)" "gateway:   running"
+contains "status --json: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status --json)" '"gateway_running":true'
+contains "status: nobody there is stopped" "$(CARL_PORT=1 "$BIN" status)" "gateway:   stopped"
+
 sent() { env CARL_SLACK_API_BASE="$SV_BASE/slack" CARL_DISCORD_API_BASE="$SV_BASE/discord" "$@" 2>&1; }
 SLACK=CARL_SLACK_BOT_TOKEN=xoxb-test; DISCORD=CARL_DISCORD_BOT_TOKEN=discord-test
 check "slack: a message arrives" "$(sent $SLACK "$BIN" send -t slack:C1 "hi \"you\""):$(tail -1 "$SV/log" | python3 -c 'import json,sys; print(json.loads(json.loads(sys.stdin.read())["body"])["text"])')" 'sent via slack:hi "you"'
@@ -594,7 +599,7 @@ done
 html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
 contains "GET / serves web portal" "$html" "<!doctype html>"
 st_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
-contains "GET /v1/status returns version" "$st_json" '"version":"1.0.15"'
+contains "GET /v1/status returns version" "$st_json" '"version":"1.0.16"'
 sched_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
 contains "GET /v1/schedules returns array" "$sched_json" '['
 css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
@@ -608,7 +613,7 @@ contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
 sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
 contains "GET /sw.js serves service worker" "$sw" "carl-shell"
 cst="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
-contains "GET /carl/status returns version" "$cst" '"version":"1.0.15"'
+contains "GET /carl/status returns version" "$cst" '"version":"1.0.16"'
 contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
 contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
 cpsy="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"

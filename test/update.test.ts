@@ -379,3 +379,14 @@ test("prune keeps a release a running gateway was started from, and removes noth
     assert.ok(existsSync(join(app, cur)));
   } finally { rmSync(app, { recursive: true, force: true }); }
 });
+
+test("the release script builds and lists every file a gateway's update downloads", () => {
+  const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+  const wanted = [...read("src/update.ts").matchAll(/await get\("([^"]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual(wanted, ["SHA256SUMS", "carl.tar.gz"]);
+  const release = read("scripts/build-release.sh");
+  assert.match(release, /^bash scripts\/build-gateway\.sh "\$OUT"$/m);
+  const sums = release.split("\n").filter((l) => l.includes("> SHA256SUMS"));
+  assert.equal(sums.length, 2);
+  for (const l of sums) assert.match(l, / carl\.tar\.gz /, "releases 1.0.0 to 1.0.15 did not have it, and no gateway could update");
+});

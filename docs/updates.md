@@ -12,7 +12,20 @@ Carl installs a newer release in one step. It never installs on its own unless y
 
 It asks GitHub only when you run `carl update`, with or without `--check`, or press **Check now** in the web app: one anonymous request with `User-Agent: carl-update-check`, and for an update two downloads with `curl`. `CARL_NO_UPDATE_CHECK=1` turns all of it off. Releases 1.0.0 to 1.0.14 cannot update themselves (the request never left the machine); run the [install command](../README.md#install) once.
 
-The rest of this page is about the Node.js gateway.
+## The Node.js gateway
+
+Each release also has the Node.js gateway, `carl.tar.gz`. The rest of this page is about it. To install it beside the native binary (needs Node.js 22.19 or newer):
+
+```sh
+base=https://github.com/michael-berardi/carl/releases/latest/download
+app="$HOME/.carl/app"; new="$app/gateway"
+mkdir -p "$new" && cd "$new"
+curl -fsSLO "$base/carl.tar.gz" && curl -fsSL "$base/SHA256SUMS" | grep ' carl.tar.gz$' | shasum -a 256 -c -
+tar -xzf carl.tar.gz && rm carl.tar.gz && npm ci --omit=dev --ignore-scripts
+ln -sfn "$new" "$app/current" && "$app/current/bin/carl" gateway
+```
+
+The install command of the native binary leaves this link alone. Update the gateway with `~/.carl/app/current/bin/carl update`, or let it update itself (below).
 
 ## The check
 
