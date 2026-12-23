@@ -4,7 +4,9 @@ Carl lets you message your AI agent from your phone and approve risky commands w
 
 [Website](https://paretocybernetics.com/projects/carl/) · [Guides](#guides) · [Releases](https://github.com/michael-berardi/carl/releases) · [Changelog](CHANGELOG.md)
 
-It runs on your own Mac. You write to it in Telegram or on a web page, and it does the work with the AI model you choose. Before anything risky happens, it shows you the command and waits for **Run once** or **Deny**.
+A coding agent usually sits in a terminal, so when you walk away from your desk, you lose touch with it. Carl keeps it within reach. It runs on your own Mac. You write to it in Telegram or on a web page, and it does the work with the AI model you choose.
+
+Before it deletes a folder, pushes code or deploys, it shows you the command and waits for **Run once** or **Deny**.
 
 ## Install
 
