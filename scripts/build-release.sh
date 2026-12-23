@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, verify, codesign (macOS), and package Carl native Clack release assets.
+# Build, verify, codesign (macOS), and package the release assets of Carl: the native binary and the Node.js gateway.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,6 +62,9 @@ cp "$OUT/$TAR_VER" "$OUT/$TAR_CANON"
 # Source tarball for reproducibility / Linux builds
 git archive --format=tar.gz --prefix="carl-${VERSION}/" HEAD -o "$OUT/carl-v${VERSION}.tar.gz"
 
+echo "=== Building the Node.js gateway (carl.tar.gz) ==="
+bash scripts/build-gateway.sh "$OUT"
+
 cp scripts/install.sh "$OUT/install.sh"
 cp scripts/install.ps1 "$OUT/install.ps1"
 chmod 0755 "$OUT/install.sh"
@@ -69,9 +72,9 @@ chmod 0755 "$OUT/install.sh"
 (
   cd "$OUT"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" install.sh install.ps1 > SHA256SUMS
+    sha256sum "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" carl.tar.gz install.sh install.ps1 > SHA256SUMS
   else
-    shasum -a 256 "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" install.sh install.ps1 > SHA256SUMS
+    shasum -a 256 "$TAR_VER" "$TAR_CANON" "carl-v${VERSION}.tar.gz" carl.tar.gz install.sh install.ps1 > SHA256SUMS
   fi
 )
 

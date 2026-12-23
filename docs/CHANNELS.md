@@ -1,5 +1,7 @@
 # Channels, web app and API
 
+Most of this page is about the [Node.js gateway](updates.md#the-nodejs-gateway). The native binary, which the install command gives you, takes text messages in Telegram, has the web app and the API, and can send messages to Slack and Discord. It has no group rules, voice notes or attachments.
+
 One Carl process keeps a separate agent conversation for each chat or thread and serves it on every channel you turn on. Keys and settings: [CONFIGURATION.md](CONFIGURATION.md).
 
 ## Telegram, Slack and Discord

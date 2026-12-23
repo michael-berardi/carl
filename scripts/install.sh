@@ -10,6 +10,9 @@
 #   $CARL_HOME/app/current -> release-<version>
 #   $CARL_BIN_DIR/carl     -> $CARL_HOME/app/current/carl
 #
+# A Node.js gateway installed there keeps running: when `current` is one, that link stays, and the command links to
+# release-<version>/carl directly. The gateway updates itself.
+#
 # Environment:
 #   CARL_HOME         (default ~/.carl)
 #   CARL_BIN_DIR      (default ~/.local/bin)
@@ -143,8 +146,13 @@ main() {
   cp "$BIN" "$STAGE/carl" || die "cannot write to $APP"
   # Same version again: replace the binary with one rename, so a running or starting Carl never misses it.
   if [ -d "$DEST" ]; then mv -f "$STAGE/carl" "$DEST/carl"; else mv "$STAGE" "$DEST"; fi || die "cannot write $DEST"
-  swap_link "$DEST" "$APP/current"
-  swap_link "$APP/current/carl" "$CMD"
+  if [ -f "$APP/current/dist/main.js" ] || [ -f "$APP/current/src/main.ts" ]; then
+    swap_link "$DEST/carl" "$CMD"
+    say "The gateway in $APP/current stays as it is; update it with: $APP/current/bin/carl update"
+  else
+    swap_link "$DEST" "$APP/current"
+    swap_link "$APP/current/carl" "$CMD"
+  fi
 
   got=$("$CMD" --version 2>&1 </dev/null) || die "the installed command does not run: $got"
   say "$got installed ($CMD)."

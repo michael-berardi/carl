@@ -1,38 +1,54 @@
 # Carl
 
-Carl lets you message your AI agents from your phone and approve risky commands with a tap.
+Carl lets you message your AI agent from your phone and approve risky commands with a tap.
 
 [Website](https://paretocybernetics.com/projects/carl/) · [Guides](#guides) · [Releases](https://github.com/michael-berardi/carl/releases) · [Changelog](CHANGELOG.md)
 
-It runs on your own Mac and connects your agents to Telegram, Slack, Discord and a web page. Ask what they are doing, tell them what to do next, and choose **Run once** or **Deny** before anything risky happens.
+It runs on your own Mac. You write to it in Telegram or on a web page, and it does the work with the AI model you choose. Before anything risky happens, it shows you the command and waits for **Run once** or **Deny**.
 
 ## Install
 
-You need macOS 14 or newer on Apple silicon.
+You need macOS 14 or newer on Apple silicon. The first line installs [Gauss](https://github.com/michael-berardi/gauss), the coding agent that Carl puts to work:
 
 ```sh
+curl -fsSL https://github.com/michael-berardi/gauss/releases/latest/download/install.sh | sh
 curl -fsSL https://github.com/michael-berardi/carl/releases/latest/download/install.sh | sh
-carl setup
-carl gateway
 ```
 
-Setup asks which chat app and which model to use, then checks that both work. In Telegram, you message your bot once so that it knows who you are. It answers nobody else unless you allow it.
+If your terminal does not find `carl` afterwards, add `~/.local/bin` to your PATH.
 
 ## First use
 
-Message your bot, or open `http://127.0.0.1:8642` in a browser and enter the key that setup made. Send `/status` to see what Carl is doing, `/stop` to stop it, and `/new` to start over.
+Choose a provider and a model, and check that everything works. This example uses your Claude Code login; put the name of a Claude model in place of MODEL:
+
+```sh
+carl setup --provider claude-code --model MODEL
+carl doctor
+carl gateway
+```
+
+Now open `http://127.0.0.1:8642` in a browser. It asks for a key, which setup saved in `~/.carl/.env`.
+
+To use Telegram, make a bot with [@BotFather](https://t.me/BotFather) and add two lines to that same file:
+
+```sh
+CARL_TELEGRAM_BOT_TOKEN=TOKEN_FROM_BOTFATHER
+CARL_ALLOWED_CHAT_IDS=YOUR_CHAT_NUMBER
+```
+
+Stop Carl with Ctrl-C, start it with `carl gateway --telegram` and write to your bot. Carl answers only the chats you list. If yours is not listed yet, the terminal shows its number.
 
 ## What it does
 
-- **Works in your chats.** Send text, voice notes, photos, files and PDFs. In a team group, Carl answers only when someone addresses it.
-- **Asks first.** Ordinary commands run at once. Deleting folders, pushing code and deploying wait for your tap. The worst commands, such as wiping a disk, never run.
-- **Uses your model.** Sign in with Claude Code or Codex, add an API key, or run a model on your own computer. You can add a second model for when the first one cannot answer.
-- **Works on a schedule.** Carl can run jobs at set times and tells you when one spends money for nothing.
-- **Learns from mistakes.** It keeps notes on what went wrong and suggests lessons. You approve or undo them.
+- **Asks first.** Ordinary commands run at once. Deleting folders, pushing code and deploying wait for your answer. The worst commands, such as wiping a disk, never run.
+- **Uses your model.** Use a login you already have, an API key, or a model on your own computer.
+- **Works on a schedule.** Carl can run a job every few minutes, hours or days. Nobody is there to approve, so an agent on a schedule cannot run risky commands. A command you schedule yourself runs without asking.
+
+An [older Node.js version](docs/updates.md#the-nodejs-gateway) can do more: lessons from its mistakes, voice notes, photos and files, conversations in Slack and Discord, team groups, and a second model for when the first one fails.
 
 ## Before you use it
 
-Approval is a check, not a sandbox. A command that runs has your full permissions, and Carl cannot see what a script does inside. Read [Safety](docs/SAFETY.md) before you give an agent access to important files.
+Approval is a check, not a sandbox. A command that runs has your full permissions, and Carl cannot see what a script does inside. In a Telegram group you allow, any member can approve. Read [Safety](docs/SAFETY.md) before you give an agent access to important files.
 
 ## Principles
 
@@ -44,26 +60,19 @@ Carl is private, free and neutral.
 
 ## Privacy
 
-- No telemetry, analytics or install ID.
-- Messages go only to the chat apps, model providers and tools you connect.
-- Carl looks for a new version when you ask. The older Node.js version also checks once a day; `CARL_NO_UPDATE_CHECK=1` stops that.
-- Everything Carl saves is in one folder, `~/.carl`, that only you can read.
+- No telemetry, analytics or install ID. Messages go only to the services and models you connect.
+- Carl looks for a new version when you ask. The Node.js version also checks once a day; `CARL_NO_UPDATE_CHECK=1` stops that.
+- Settings and conversations are in `~/.carl`, which only you can read. Gauss keeps its own record of each session, and the web page keeps its key in your browser.
 - [PRIVACY.md](PRIVACY.md) lists every request and file.
 
 ## Guides
 
-- [Chat apps and the web page](docs/CHANNELS.md)
-- [Settings and commands](docs/CONFIGURATION.md)
-- [Models](docs/MODELS.md)
-- [Schedules](docs/SCHEDULES.md)
-- [Safety](docs/SAFETY.md)
-- [How Carl learns](docs/PSYCHE.md)
-- [Extensions](docs/MODULES.md)
-- [Social posts](docs/POSTING.md)
-- [Updates](docs/updates.md)
-- [Telegram delivery](docs/TELEGRAM-DELIVERY.md)
-- [Building and contributing](CONTRIBUTING.md)
+[Safety](docs/SAFETY.md) · [Settings](docs/CONFIGURATION.md) · [Models](docs/MODELS.md) · [Schedules](docs/SCHEDULES.md) · [How Carl learns](docs/PSYCHE.md) · [Updates](docs/updates.md)
+
+For the Node.js version: [chat apps](docs/CHANNELS.md) · [extensions](docs/MODULES.md) · [social posts](docs/POSTING.md) · [Telegram delivery](docs/TELEGRAM-DELIVERY.md)
+
+[Build it yourself](clack/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 
-[MIT](LICENSE). Carl runs on [Gauss](https://github.com/michael-berardi/gauss) and is part of [Pareto Cybernetics](https://paretocybernetics.com/projects/carl/).
+[MIT](LICENSE). Carl is part of [Pareto Cybernetics](https://paretocybernetics.com/projects/carl/).

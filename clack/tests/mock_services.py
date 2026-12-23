@@ -28,6 +28,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.note()
+        if self.path == "/health":  # the Node.js gateway refuses a request without its key, this one too
+            return self.answer(401, {"error": {"message": "missing or wrong bearer key", "type": "unauthorized"}})
         if self.path == "/release":
             return self.answer(200, {"tag_name": "v9.9.9"})
         if self.path == "/limited":
