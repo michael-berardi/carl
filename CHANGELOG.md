@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.22 (2026-12-23)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.31**. Update your installed Gauss too, and turns that run on the native binary gain this: a turn limit you set holds on a Claude login and keeps what was said, and a model that leaves its task list as it is gets three reminders, not one after another until the turn limit.
+
 ## 1.0.21 (2026-12-23)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.30**. Update your installed Gauss too, and turns that run on the native binary gain this: with Antigravity, a break of Google's service no longer costs the work done so far and its error text is no longer taken for an answer; with a Claude login, a command of more than five minutes reaches the model.
