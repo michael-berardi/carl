@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.20 (2026-12-23)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.29**, which fixes repeated lines in Gauss's own terminal window. Carl's behavior is the same.
+- Built with Clack 0.6.2.
+
 ## 1.0.19 (2026-12-23)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.27**. Update your installed Gauss too, and the native binary gains this with a Claude login: a login that another program is renewing at that moment is tried once more instead of ending the turn.
