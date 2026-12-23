@@ -9,6 +9,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 - **The install command leaves a Node.js gateway running**: it moved the gateway's own link to the native binary, and the gateway did not start again after its next stop. Now only the `carl` command changes, and the gateway keeps its link and its updates.
 - The README and the updates page say what only the Node.js gateway does.
 - Built with Clack 0.5.3.
+- Align `gauss-harness` dependency with **Gauss v2.1.25**.
 
 ## 1.0.15 (2026-12-22)
 

@@ -49,7 +49,7 @@
     "test:e2e": "CARL_MESSAGE_LOG_DIR=\"$(mktemp -d)/messages\" node --experimental-strip-types --no-warnings test/e2e.ts"
   },
   "dependencies": {
-    "gauss-harness": "https://github.com/michael-berardi/gauss/releases/download/v2.1.24/gauss-v2.1.24.tar.gz"
+    "gauss-harness": "https://github.com/michael-berardi/gauss/releases/download/v2.1.25/gauss-v2.1.25.tar.gz"
   },
   "devDependencies": {
     "@types/node": "22.15.21",
