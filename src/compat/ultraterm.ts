@@ -21,12 +21,17 @@ const MODEL_CONTRACT = "hermes.canonical-model-selection.v1";
  * onto them, so the picker works unchanged: [UltraTerm provider, UltraTerm model, Carl model].
  */
 const PICKER_MAP: [string, string, string][] = [
-  ["claude-subscription-directsdk-experimental", "claude-sonnet-5-5[1m]", "claude-code/claude-sonnet-5-5"],
+  ["claude-subscription-directsdk-experimental", "claude-sonnet-5-6[1m]", "claude-code/claude-sonnet-5-6"],
   ["openai-codex", "gpt-6.1-terra", "openai-codex/gpt-6.1-terra"],
   ["openai-codex", "gpt-6.1-sol", "openai-codex/gpt-6.1-sol"],
 ];
 const toPicker = (ref: string) => PICKER_MAP.find((r) => r[2] === ref);
-const fromPicker = (provider: string, model: string) => PICKER_MAP.find((r) => r[0] === provider && (r[1] === model || (model === "sonnet" && r[1].startsWith("claude-sonnet"))));
+// An UltraTerm updated later than Carl still sends the older route name.
+const PICKER_ALIASES: Record<string, string> = { "claude-sonnet-5-5[1m]": "claude-sonnet-5-6[1m]" };
+export const fromPicker = (provider: string, model: string) => {
+  const name = PICKER_ALIASES[model] ?? model;
+  return PICKER_MAP.find((r) => r[0] === provider && (r[1] === name || (name === "sonnet" && r[1].startsWith("claude-sonnet"))));
+};
 
 export interface UltraTermCompatOptions {
   /** HERMES_HOME UltraTerm reads (custom mode: ~/.hermes). */
@@ -436,7 +441,7 @@ export class UltraTermCompat implements GatewayPlugin {
       const conversation = this.conversationFor(sessionId);
       if (conversation) await this.gw.brain.setModel(conversation, ref).catch(() => {});
     }
-    const receipt = { contract: MODEL_CONTRACT, requestId, sessionId, state: "committed", provider: target[0], model: target[1], persisted: true, resolvedModel: target[1] };
+    const receipt = { contract: MODEL_CONTRACT, requestId, sessionId, state: "committed", provider: target[0], model: String(body.model), persisted: true, resolvedModel: PICKER_ALIASES[String(body.model)] ? String(body.model) : target[1] };
     this.intake.prepare("UPDATE model_selection SET state = 'committed', receipt = ? WHERE request_id = ?").run(JSON.stringify(receipt), requestId);
     this.gw.log.info("model switched from UltraTerm", { model: ref });
     json(res, 200, receipt);

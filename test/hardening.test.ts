@@ -393,7 +393,7 @@ test("Brain.init warns when a configured fallback model has no credentials in ag
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "auth.json"), "{}\n");
   writeFileSync(join(home, "carl.json"), JSON.stringify({
-    model: "claude-code/claude-sonnet-5-5",
+    model: "claude-code/claude-sonnet-5-6",
     fallbackModels: ["openrouter/anthropic/claude-haiku-4.5"],
     agentDir,
   }));

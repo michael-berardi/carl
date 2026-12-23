@@ -24,7 +24,7 @@ await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
 process.env.CARL_CLAUDE_UPSTREAM = `http://127.0.0.1:${(fake.address() as any).port}`;
 
 const home = mkdtempSync(join(process.env.CARL_E2E_DIR ?? tmpdir(), "carl-fallback-"));
-writeFileSync(join(home, "carl.json"), JSON.stringify({ model: "claude-code/claude-sonnet-5-5", fallbackModels: ["openai-codex/gpt-6.1-sol"], agentDir: process.env.CARL_E2E_AGENT_DIR ?? join(homedir(), ".pi", "agent"), thinking: "low", tools: [], telegram: { enabled: false }, api: { enabled: false } }));
+writeFileSync(join(home, "carl.json"), JSON.stringify({ model: "claude-code/claude-sonnet-5-6", fallbackModels: ["openai-codex/gpt-6.1-sol"], agentDir: process.env.CARL_E2E_AGENT_DIR ?? join(homedir(), ".pi", "agent"), thinking: "low", tools: [], telegram: { enabled: false }, api: { enabled: false } }));
 const cfg = loadConfig(home);
 const psyche = new Psyche(home);
 const log = new Log(join(home, "carl.log"));
@@ -40,7 +40,7 @@ const result = await brain.ask("cli:fallback", { text: "Reply with exactly: fall
 console.log(JSON.stringify({ ok: result.ok, model: result.model, text: result.text, error: result.error, hits, fallbacks }, null, 1));
 assert.ok(hits >= 1, "the claude CLI never reached the fake upstream");
 assert.equal(fallbacks.length, 1);
-assert.equal(fallbacks[0].from, "claude-code/claude-sonnet-5-5");
+assert.equal(fallbacks[0].from, "claude-code/claude-sonnet-5-6");
 assert.equal(fallbacks[0].to, "openai-codex/gpt-6.1-sol");
 assert.match(fallbacks[0].reason, /session limit/);
 assert.ok(result.ok, result.error);

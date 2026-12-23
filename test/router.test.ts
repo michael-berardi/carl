@@ -212,14 +212,14 @@ test("router: ended subscription 403 benches all models on that provider and fal
   const models: Record<string, any> = {
     "opencode-go/subq-savant-1.4-free": { provider: "opencode-go", id: "subq-savant-1.4-free" },
     "opencode-go/deepseek-v4.1-flash": { provider: "opencode-go", id: "deepseek-v4.1-flash" },
-    "claude-code/claude-sonnet-5-5": { provider: "claude-code", id: "claude-sonnet-5-5" },
+    "claude-code/claude-sonnet-5-6": { provider: "claude-code", id: "claude-sonnet-5-6" },
     "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto": { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017:exacto" },
   };
   const router = createRouter({
     primary: "opencode-go/subq-savant-1.4-free",
     fallbacks: [
       "opencode-go/deepseek-v4.1-flash",
-      "claude-code/claude-sonnet-5-5",
+      "claude-code/claude-sonnet-5-6",
       "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto",
     ],
     resolve: (r) => models[r],
@@ -234,10 +234,10 @@ test("router: ended subscription 403 benches all models on that provider and fal
     failed: { model: models["opencode-go/subq-savant-1.4-free"], message: { role: "assistant", stopReason: "error", errorMessage: subEnded, content: [] } },
   });
   assert.equal(picked.model.provider, "claude-code");
-  assert.equal(picked.model.id, "claude-sonnet-5-5");
+  assert.equal(picked.model.id, "claude-sonnet-5-6");
   assert.ok((router.exhaustedUntil.get("opencode-go/subq-savant-1.4-free") ?? 0) > Date.now());
   assert.ok((router.exhaustedUntil.get("opencode-go/deepseek-v4.1-flash") ?? 0) > Date.now());
-  assert.equal(router.current(), "claude-code/claude-sonnet-5-5");
+  assert.equal(router.current(), "claude-code/claude-sonnet-5-6");
   // Generic 403 permission denial stays unbenched
   assert.equal(isExhaustion({ stopReason: "error", errorMessage: "HTTP 403 Forbidden: invalid api key" }), false);
 });

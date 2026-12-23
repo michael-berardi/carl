@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.18 (2026-12-23)
+
+- **Claude Sonnet 5.6 and Claude Opus 5.6** can be chosen with a Claude login.
+- Sonnet 5.5, Sonnet 5, Opus 5.5, Opus 5 and Fable 5.1 are no longer offered. A `carl.json` or schedule that still names one keeps working: Carl uses the current model of the same line and logs one line naming both.
+- The UltraTerm model picker uses Sonnet 5.6, and still accepts the older choice from an UltraTerm that has not been updated.
+
 ## 1.0.17 (2026-12-22)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.26**. Update your installed Gauss too, and the native binary gains this with a Claude login: when the login is at its limit, the next one takes over and the work goes on; paid usage credits are never used unless you allow them.

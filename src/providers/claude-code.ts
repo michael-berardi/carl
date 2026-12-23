@@ -13,15 +13,27 @@ export const API = "claude-code-cli";
 
 /** Known Claude Code subscription model routes (plain Carl ids -> CLI ids). */
 export const CLAUDE_MODELS: { id: string; name: string; native: string; contextWindow: number; maxTokens: number }[] = [
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", native: "claude-sonnet-5-5", contextWindow: 1_000_000, maxTokens: 64_000 },
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", native: "claude-opus-5-5", contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", native: "claude-sonnet-5-6", contextWindow: 1_000_000, maxTokens: 64_000 },
+  { id: "claude-opus-5-6", name: "Claude Opus 5.6", native: "claude-opus-5-6", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-fable-5-2", name: "Claude Fable 5.2", native: "claude-fable-5-2", contextWindow: 1_000_000, maxTokens: 64_000 },
-  { id: "claude-fable-5-1", name: "Claude Fable 5.1", native: "claude-fable-5-1", contextWindow: 1_000_000, maxTokens: 64_000 },
-  { id: "claude-sonnet-5", name: "Claude Sonnet 5", native: "claude-sonnet-5", contextWindow: 1_000_000, maxTokens: 64_000 },
-  { id: "claude-opus-5", name: "Claude Opus 5", native: "claude-opus-5", contextWindow: 1_000_000, maxTokens: 64_000 },
   { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", native: "claude-haiku-5-5", contextWindow: 200_000, maxTokens: 32_000 },
   { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", native: "claude-haiku-4-5-20251001", contextWindow: 200_000, maxTokens: 32_000 },
 ];
+
+/** Ids no longer offered, each with the current model of the same line: a config or caller that still names one keeps working. */
+const RETIRED_CLAUDE_MODELS: Record<string, string> = {
+  "claude-sonnet-5-5": "claude-sonnet-5-6",
+  "claude-sonnet-5": "claude-sonnet-5-6",
+  "claude-opus-5-5": "claude-opus-5-6",
+  "claude-opus-5": "claude-opus-5-6",
+  "claude-fable-5-1": "claude-fable-5-2",
+};
+
+/** The ref to use for a "provider/model" ref: a retired Claude Code id becomes its replacement, anything else is unchanged. */
+export function currentClaudeRef(ref: string): string {
+  const id = ref.startsWith(`${PROVIDER}/`) ? ref.slice(PROVIDER.length + 1) : "";
+  return Object.hasOwn(RETIRED_CLAUDE_MODELS, id) ? `${PROVIDER}/${RETIRED_CLAUDE_MODELS[id]}` : ref;
+}
 
 export interface ClaudeCodeOptions {
   command?: string;

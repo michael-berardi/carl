@@ -22,7 +22,7 @@ import { guidanceFor, modelGuidance, withGuidance } from "./model-guidance.ts";
 import { sessionPrograms } from "./post/key.ts";
 import { readOnlyCache, writeReadOnlyCache } from "./post/safety.ts";
 import { adoptTrustedPath, executableChain, installProfile, NO_EXEC, operatorPath, operatorPathDirs, readSandboxed, CREDENTIAL_NAME, sandboxMcpServer, secretEnvNames, sandboxSpawnHook, secretDirs, secretFiles, writablePaths } from "./sandbox.ts";
-import { resolveClaude, claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders } from "./providers/claude-code.ts";
+import { resolveClaude, claudeCodeProviderConfig, closeSpares, PROVIDER as CLAUDE_PROVIDER, sweepCallFolders, currentClaudeRef } from "./providers/claude-code.ts";
 import { agyProviderConfig, closeAgySessions, PROVIDER as AGY_PROVIDER, resolveAgy } from "./providers/agy.ts";
 import { isProviderAccessFailure } from "./provider-failure.ts";
 import { benchModelCooldown, cooldownMs, createRouter, isExhaustion, isTransientFailure, nameLocalCause, providerErrorText } from "./router.ts";
@@ -528,6 +528,11 @@ export class Brain extends EventEmitter {
   }
 
   async init(): Promise<void> {
+    // Refs are compared as strings (router, picker), so the config itself is brought up to date first.
+    this.cfg.model = this.currentRef(this.cfg.model);
+    this.cfg.fallbackModels = [...new Set(this.cfg.fallbackModels.map((r) => this.currentRef(r)))];
+    this.cfg.meteredFallbackModels = this.cfg.meteredFallbackModels.map((r) => this.currentRef(r));
+    if (this.cfg.sideModel) this.cfg.sideModel = this.currentRef(this.cfg.sideModel);
     mkdirSync(this.engineDir, { recursive: true, mode: 0o700 });
     mkdirSync(this.cfg.workspace, { recursive: true, mode: 0o700 });
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
@@ -664,8 +669,21 @@ export class Brain extends EventEmitter {
     this.storageSweeper.unref();
   }
 
+  private readonly retiredSeen = new Set<string>();
+
+  /** A retired model id is replaced by its successor, with one log line per id. */
+  private currentRef(ref: string): string {
+    const next = currentClaudeRef(ref);
+    if (next !== ref && !this.retiredSeen.has(ref)) {
+      this.retiredSeen.add(ref);
+      this.log.warn(`model "${ref}" is retired; using "${next}" instead`);
+    }
+    return next;
+  }
+
   /** Resolve "provider/model" through Carl's Gauss model registry. */
-  model(ref: string): ModelSpec {
+  model(requested: string): ModelSpec {
+    const ref = this.currentRef(requested);
     const at = ref.indexOf("/");
     if (at <= 0 || at === ref.length - 1) {
       throw new Error(`model "${ref}" must be formatted as "provider/model"`);
@@ -1582,8 +1600,9 @@ export class Brain extends EventEmitter {
 
   async setModel(key: string, ref: string): Promise<string> {
     const convo = await this.get(key, "cli");
-    await convo.session.setModel(this.model(ref));
-    return `${ref} for this conversation.`;
+    const spec = this.model(ref);
+    await convo.session.setModel(spec);
+    return `${this.currentRef(ref)} for this conversation.`;
   }
 
   async status(key: string): Promise<Record<string, unknown>> {
@@ -1723,7 +1742,7 @@ export class Brain extends EventEmitter {
 
   /** One-off run in a throwaway in-memory GaussAgent (individuation, titles). Follows the fallback chain. */
   async oneShot(prompt: string, opts: { model?: string; system?: string; tools?: string[] } = {}): Promise<string> {
-    let ref = opts.model ?? this.cfg.sideModel ?? this.effectivePrimary();
+    let ref = this.currentRef(opts.model ?? this.cfg.sideModel ?? this.effectivePrimary());
     this.model(ref);
     const chain = [this.effectivePrimary(), ...this.fallbackRefs];
     if (this.routerReady && chain.includes(ref) && ((this.routerState.get(ref) ?? 0) > Date.now() || !this.usableModel(ref))) {

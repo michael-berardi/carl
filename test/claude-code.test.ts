@@ -7,6 +7,7 @@ import {
   CLAUDE_MODELS,
   ClaudeCodeError,
   claudeCodeProviderConfig,
+  currentClaudeRef,
   isAccountRefusal,
   resolveClaude,
   sweepCallFolders,
@@ -63,4 +64,21 @@ test("resolveClaude finds an explicit executable path and rejects missing ones",
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a retired Claude id maps to the current model of its line, and no retired id is offered", () => {
+  const cases = [["sonnet-5-5", "sonnet-5-6"], ["sonnet-5", "sonnet-5-6"], ["opus-5-5", "opus-5-6"], ["opus-5", "opus-5-6"], ["fable-5-1", "fable-5-2"]];
+  const offered = CLAUDE_MODELS.map((m) => m.id);
+  for (const [old, next] of cases) {
+    assert.equal(currentClaudeRef(`claude-code/claude-${old}`), `claude-code/claude-${next}`);
+    assert.ok(!offered.includes(`claude-${old}`));
+    assert.ok(offered.includes(`claude-${next}`));
+  }
+  for (const ref of ["claude-code/claude-sonnet-5-6", "other/claude-sonnet-5-5", "carl/auto", "claude-code/constructor"]) assert.equal(currentClaudeRef(ref), ref);
+});
+
+test("the UltraTerm picker accepts the current and the older Sonnet route", async () => {
+  const { fromPicker } = await import("../src/compat/ultraterm.ts");
+  for (const model of ["claude-sonnet-5-6[1m]", "claude-sonnet-5-5[1m]", "sonnet"])
+    assert.equal(fromPicker("claude-subscription-directsdk-experimental", model)?.[2], "claude-code/claude-sonnet-5-6");
 });
