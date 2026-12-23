@@ -530,7 +530,7 @@ none asked"
 SV_PORT="${SV_BASE##*:}"
 contains "status: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status)" "gateway:   running"
 contains "status --json: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status --json)" '"gateway_running":true'
-mkdir "$SV/other"; echo "all is well" >"$SV/other/health"
+mkdir "$SV/other"; echo "{\"status\":\"ok\",\"version\":\"3.1\"}" >"$SV/other/health"
 python3 -u -m http.server -b 127.0.0.1 -d "$SV/other" 0 >"$SV/other.log" 2>&1 & other_pid=$!
 for _ in $(seq 1 100); do grep -q 'port [0-9]' "$SV/other.log" && break; sleep 0.05; done
 contains "status: another program on that port is not the gateway" "$(CARL_PORT="$(sed -n 's/.* port \([0-9]*\).*/\1/p' "$SV/other.log")" "$BIN" status)" "gateway:   stopped"
@@ -594,7 +594,8 @@ CARL_HOME="$V1_HOME" CARL_STATE_DIR="$TMP/poststate" "$BIN" post approve missing
 
 # Web portal & /v1/status on live loopback gateway
 PORTAL_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-CARL_HOME="$V1_HOME" CARL_STATE_DIR="$TMP/v1state" CARL_API_TOKEN="portal-tok" CARL_GAUSS_BIN="$CARL_GAUSS_BIN" \
+PORTAL_TOK="portal-$RANDOM$RANDOM"
+CARL_HOME="$V1_HOME" CARL_STATE_DIR="$TMP/v1state" CARL_API_TOKEN="$PORTAL_TOK" CARL_GAUSS_BIN="$CARL_GAUSS_BIN" \
   "$BIN" gateway --host 127.0.0.1 --port "$PORTAL_PORT" >"$TMP/portal.log" 2>&1 &
 PORTAL_PID=$!
 for _ in $(seq 1 40); do
@@ -603,9 +604,9 @@ for _ in $(seq 1 40); do
 done
 html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
 contains "GET / serves web portal" "$html" "<!doctype html>"
-st_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
+st_json="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
 contains "GET /v1/status returns version" "$st_json" '"version":"1.0.16"'
-sched_json="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
+sched_json="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
 contains "GET /v1/schedules returns array" "$sched_json" '['
 css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
 contains "GET /app.css serves real Carl CSS" "$css" "--accent"
@@ -617,19 +618,19 @@ mf="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/manifest.webmanifest")"
 contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
 sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
 contains "GET /sw.js serves service worker" "$sw" "carl-shell"
-cst="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
+cst="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
 contains "GET /carl/status returns version" "$cst" '"version":"1.0.16"'
 contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
 contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
-cpsy="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"
+cpsy="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"
 contains "GET /carl/psyche returns self & persona" "$cpsy" '"self":'
-csch="$(curl -fsS -H "Authorization: Bearer portal-tok" -X POST -H "Content-Type: application/json" -d '{"name":"webcheck","when":"every 15m","prompt":"check health","deliver":"home"}' "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
+csch="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST -H "Content-Type: application/json" -d '{"name":"webcheck","when":"every 15m","prompt":"check health","deliver":"home"}' "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
 contains "POST /carl/schedules adds job" "$csch" '"name":"webcheck"'
-cschl="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
+cschl="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
 contains "GET /carl/schedules lists job" "$cschl" '"webcheck"'
-cmsg="$(curl -fsS -H "Authorization: Bearer portal-tok" -X POST -H "Content-Type: application/json" -d '{"text":"hello portal","delta":true}' "http://127.0.0.1:$PORTAL_PORT/carl/conversations/web%3Amain/messages")"
+cmsg="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST -H "Content-Type: application/json" -d '{"text":"hello portal","delta":true}' "http://127.0.0.1:$PORTAL_PORT/carl/conversations/web%3Amain/messages")"
 contains "POST /carl/conversations/:key/messages streams SSE" "$cmsg" "event: done"
-clogs="$(curl -fsS -H "Authorization: Bearer portal-tok" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
+clogs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
 contains "GET /carl/logs returns log data" "$clogs" '"data":['
 kill "$PORTAL_PID" >/dev/null 2>&1 || true
 wait "$PORTAL_PID" >/dev/null 2>&1 || true

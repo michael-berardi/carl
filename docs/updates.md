@@ -22,7 +22,7 @@ mkdir -p "$app/gateway" && cd "$app/gateway" && curl -fsSLO "$base/carl.tar.gz" 
   curl -fsSL "$base/SHA256SUMS" | grep ' carl.tar.gz$' | shasum -a 256 -c - &&
   tar -xzf carl.tar.gz && rm carl.tar.gz && npm ci --omit=dev --ignore-scripts &&
   new="$app/release-$(node -p 'require("./package.json").version')-$(cut -c1-12 COMMIT)" &&
-  cd "$app" && mv gateway "$new" && ln -sfn "$new" current
+  cd "$app" && rm -rf "$new" && mv gateway "$new" && ln -sfn "$new" current
 ```
 
 If you have the native binary, now run its [install command](../README.md#install) again: it links `carl` past the gateway. Start the gateway with `~/.carl/app/current/bin/carl gateway`.
