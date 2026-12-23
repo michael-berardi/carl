@@ -6,6 +6,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 - **The gateway waits for the network at the start.** After a reboot it exited when Telegram or Slack could not be reached yet. Now it stays up, says that it is waiting, and connects when they answer. A bad token still stops it at once. (The same change as in 1.0.14; 0.30.17 is a different branch.)
 - **It installs again.** The Gauss 0.11.12 download was replaced with one that has the same program and two changed test files, so its checksum in `package-lock.json` was out of date.
+- **No false overlap warning after a schedule was moved.** A run at the old time on the same day no longer counts as one that overlaps the next slot.
 
 ## 0.30.16 (2026-12-19)
 
