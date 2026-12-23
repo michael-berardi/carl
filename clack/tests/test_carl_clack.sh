@@ -530,6 +530,11 @@ none asked"
 SV_PORT="${SV_BASE##*:}"
 contains "status: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status)" "gateway:   running"
 contains "status --json: a gateway that wants its key is running" "$(CARL_PORT="$SV_PORT" "$BIN" status --json)" '"gateway_running":true'
+mkdir "$SV/other"; echo "all is well" >"$SV/other/health"
+python3 -u -m http.server -b 127.0.0.1 -d "$SV/other" 0 >"$SV/other.log" 2>&1 & other_pid=$!
+for _ in $(seq 1 100); do grep -q 'port [0-9]' "$SV/other.log" && break; sleep 0.05; done
+contains "status: another program on that port is not the gateway" "$(CARL_PORT="$(sed -n 's/.* port \([0-9]*\).*/\1/p' "$SV/other.log")" "$BIN" status)" "gateway:   stopped"
+kill $other_pid; wait $other_pid 2>/dev/null
 contains "status: nobody there is stopped" "$(CARL_PORT=1 "$BIN" status)" "gateway:   stopped"
 
 sent() { env CARL_SLACK_API_BASE="$SV_BASE/slack" CARL_DISCORD_API_BASE="$SV_BASE/discord" "$@" 2>&1; }

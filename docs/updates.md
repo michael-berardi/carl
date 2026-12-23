@@ -17,13 +17,15 @@ It asks GitHub only when you run `carl update`, with or without `--check`, or pr
 Each release also has the Node.js gateway, `carl.tar.gz`. The rest of this page is about it. To install it beside the native binary (needs Node.js 22.19 or newer):
 
 ```sh
-base=https://github.com/michael-berardi/carl/releases/latest/download
-app="$HOME/.carl/app"; new="$app/gateway"
-mkdir -p "$new" && cd "$new"
-curl -fsSLO "$base/carl.tar.gz" && curl -fsSL "$base/SHA256SUMS" | grep ' carl.tar.gz$' | shasum -a 256 -c -
-tar -xzf carl.tar.gz && rm carl.tar.gz && npm ci --omit=dev --ignore-scripts
-ln -sfn "$new" "$app/current" && "$app/current/bin/carl" gateway
+base=https://github.com/michael-berardi/carl/releases/latest/download app="$HOME/.carl/app"
+mkdir -p "$app/gateway" && cd "$app/gateway" && curl -fsSLO "$base/carl.tar.gz" &&
+  curl -fsSL "$base/SHA256SUMS" | grep ' carl.tar.gz$' | shasum -a 256 -c - &&
+  tar -xzf carl.tar.gz && rm carl.tar.gz && npm ci --omit=dev --ignore-scripts &&
+  new="$app/release-$(node -p 'require("./package.json").version')-$(cut -c1-12 COMMIT)" &&
+  cd "$app" && mv gateway "$new" && ln -sfn "$new" current
 ```
+
+If you have the native binary, now run its [install command](../README.md#install) again: it links `carl` past the gateway. Start the gateway with `~/.carl/app/current/bin/carl gateway`.
 
 The install command of the native binary leaves this link alone. Update the gateway with `~/.carl/app/current/bin/carl update`, or let it update itself (below).
 

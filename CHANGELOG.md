@@ -5,7 +5,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 ## 1.0.16 (2026-12-22)
 
 - **The Node.js gateway updates again**: releases 1.0.0 to 1.0.15 did not include the file it downloads, `carl.tar.gz`, so `carl update` and automatic updates stopped with `SHA256SUMS of v1.0.15 has no carl.tar.gz entry` and the gateway stayed on 0.30. The file is back, and a release cannot be built without it. A 0.30 gateway updates straight to this release.
-- **`carl status` sees a running Node.js gateway**: the native binary called it stopped, because that gateway wants its API key for every request.
+- **`carl status` sees a running Node.js gateway**: the native binary called it stopped, because that gateway wants its API key for every request. Another program on that port no longer counts as the gateway.
 - **The install command leaves a Node.js gateway running**: it moved the gateway's own link to the native binary, and the gateway did not start again after its next stop. Now only the `carl` command changes, and the gateway keeps its link and its updates.
 - The README and the updates page say what only the Node.js gateway does.
 - Built with Clack 0.5.3.
