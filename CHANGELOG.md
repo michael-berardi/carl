@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.17 (2026-12-22)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.26**. Update your installed Gauss too, and the native binary gains this with a Claude login: when the login is at its limit, the next one takes over and the work goes on; paid usage credits are never used unless you allow them.
+- The README is short and plain.
+
 ## 1.0.16 (2026-12-22)
 
 - **The Node.js gateway updates again**: releases 1.0.0 to 1.0.15 did not include the file it downloads, `carl.tar.gz`, so `carl update` and automatic updates stopped with `SHA256SUMS of v1.0.15 has no carl.tar.gz entry` and the gateway stayed on 0.30. The file is back, and a release cannot be built without it. A 0.30 gateway updates straight to this release.
