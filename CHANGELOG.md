@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.25 (2026-12-24)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.34**, which changes the native Gauss program only. Carl's behavior is the same.
+
 ## 1.0.24 (2026-12-23)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.33**, which keeps the keyboard in Gauss's own terminal window after a command took it. Carl's behavior is the same.
