@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
-import { adoptTrustedPath, cleanEnv, operatorPathDirs, operatorPathFrom } from "../src/sandbox.ts";
+import { adoptTrustedPath, cleanEnv, operatorJobEnv, operatorPathDirs, operatorPathFrom } from "../src/sandbox.ts";
 import { runCommand } from "../src/scheduler.ts";
 
 test("Carl's own children get a PATH of links resolved once; the agent keeps the operator's PATH", (t) => {
@@ -53,4 +53,13 @@ test("a restart in place keeps every program reachable: links never point at the
   adoptTrustedPath(stateBin, { claude: join(stateBin, "claude") });
   assert.notEqual(readlinkSync(join(stateBin, "claude")), join(stateBin, "claude"));
   assert.equal(realpathSync(join(stateBin, "claude")), realpathSync(join(userBin, "claude")));
+});
+
+test("a job the operator runs outside the sandbox keeps the clean environment without the agent's package caches", () => {
+  const cfg = loadConfig(mkdtempSync(join(tmpdir(), "carl-opjob-")));
+  const agent = cleanEnv(cfg), job = operatorJobEnv(cfg, { HOME: "/h", SOME_API_KEY: "secret", npm_config_cache: "/inherited" });
+  assert.ok(agent.npm_config_cache && agent.PIP_CACHE_DIR && agent.XDG_CACHE_HOME);
+  assert.deepEqual(Object.keys(job).filter((k) => /^npm_config_|CACHE|KEY/i.test(k)), []);
+  assert.equal(job.TMPDIR, agent.TMPDIR);
+  assert.equal(job.HOME, "/h");
 });

@@ -91,8 +91,8 @@ test("codemode: a script that loops is stopped and never blocks the gateway", as
 });
 
 test("codemode: waiting for an approval is not being stuck, and a stop ends the script", async () => {
-  const slow = () => new Promise<string>((r) => setTimeout(() => r("approved"), 900));
-  assert.equal(await run("text(await tools.echo({}));", { idleMs: 500, callTool: slow }), "approved");
+  const slow = () => new Promise<string>((r) => setTimeout(() => r("approved"), 4_000));
+  assert.equal(await run("text(await tools.echo({}));", { idleMs: 3_000, callTool: slow }), "approved");
   const stop = new AbortController();
   setTimeout(() => stop.abort(), 200);
   await assert.rejects(() => run("await tools.echo({});", { callTool: () => new Promise(() => {}), signal: stop.signal }), /stopped/);

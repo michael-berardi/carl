@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { nextRun, parseSchedule } from "./cron.ts";
 import type { Log } from "./log.ts";
 import { isSilentReply } from "./reply-text.ts";
-import { analyzeWaste, blockerText, exitCodeOf, outputHash, RunHistory, WasteJournal, wasteSettingsProblem, type RunRecord, type RunResult, type RunUsage, type ScheduleWasteSettings, type WasteFinding, type WasteReport } from "./schedule-waste.ts";
+import { analyzeWaste, blockerText, errorSignature, exitCodeOf, outputHash, RunHistory, WasteJournal, wasteSettingsProblem, type RunRecord, type RunResult, type RunUsage, type ScheduleWasteSettings, type WasteFinding, type WasteReport } from "./schedule-waste.ts";
 
 export { isSilentReply };
 
@@ -220,14 +220,14 @@ export class Scheduler {
     notify?: (text: string) => Promise<void>;
     /** Returns true once UltraBot/gateway is healthy enough to retry failed schedules. */
     isHealthy?: () => boolean;
-    commandSandbox?: () => { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string };
+    commandSandbox?: () => CommandSandbox;
   };
   constructor(home: string, log: Log, runners: {
     prompt: JobRunner; builtin: Record<string, JobRunner>; deliver: (job: Job, text: string) => Promise<void>;
     notify?: (text: string) => Promise<void>;
     isHealthy?: () => boolean;
     /** How command jobs run: wrap the argv (the shell sandbox) and the environment they get. */
-    commandSandbox?: () => { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string };
+    commandSandbox?: () => CommandSandbox;
   }, opts: { passive?: boolean } = {}) {
     this.passive = !!opts.passive;
     this.log = log;
@@ -844,7 +844,7 @@ export class Scheduler {
           this.log.warn("schedule stop grace clamped", { id: job.id, asked: rawGrace, applied: Scheduler.MAX_STOP_GRACE_SECONDS });
         }
         output = await runCommand(job.command, minutes * 60_000, this.children,
-          sandbox && job.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox,
+          sandbox && job.unsandboxed === true ? outsideSandbox(sandbox) : sandbox,
           (pid) => this.childGrace.set(pid, { id: job.id, name: job.name, graceMs: stopGraceMs }));
       } else if (job.prompt) {
         const gate = force ? undefined : await this.checkGate(job);
@@ -981,7 +981,9 @@ export class Scheduler {
         }
         // Housekeeping built-ins (not scheduled posts, whose failure the operator must see): a failure stays in the log, lastStatus and lastError for status, /schedules
         // and doctor, but it is never pushed into the operator's chat. A built-in's successful output is unchanged.
-        output = job.builtin && !job.post ? "" : `Schedule "${job.name}" failed: ${job.lastError}`;
+        // An automatic retry that fails for the same cause has nothing new to say: the first run already reported it.
+        const known = wasErrorRetry && errorSignature(prevError, 500) === errorSignature(job.lastError, 500);
+        output = (job.builtin && !job.post) || known ? "" : `Schedule "${job.name}" failed: ${job.lastError}`;
         this.log.error("schedule failed", {
           id: job.id,
           name: job.name,
@@ -1019,8 +1021,12 @@ export class Scheduler {
     const silent = isSilentReply(output);
     const skip = job.deliver === "none" || silent || (job.onlyIfOutput && job.lastStatus === "ok" && !output.trim());
     if (silent && job.lastStatus === "ok") this.log.info("schedule finished silently", { id: job.id, name: job.name });
-    if (!skip && output.trim()) {
-      await this.runners.deliver(job, output).catch((e) => {
+    // The failure was reported, so a retry that works and has nothing to say itself still closes it.
+    const recovered = wasErrorRetry && job.lastStatus === "ok" && !job.builtin && !skipped && !skippedActiveOwner && job.deliver !== "none"
+      && (skip || !output.trim());
+    const message = recovered ? `Schedule "${job.name}" worked on its automatic retry.` : skip ? "" : output;
+    if (message.trim()) {
+      await this.runners.deliver(job, message).catch((e) => {
         const deliveryMsg = formatFailureMessage(e);
         job.lastDeliveryError = deliveryMsg.slice(0, 500);
         job.lastError = `ran, but delivery failed: ${deliveryMsg}`.slice(0, 500);
@@ -1171,7 +1177,7 @@ export class Scheduler {
     let printed: string;
     try {
       printed = await runCommand(gate.command, Scheduler.GATE_TIMEOUT_MS, this.children,
-        sandbox && gate.unsandboxed === true ? { ...sandbox, wrap: (argv) => argv } : sandbox);
+        sandbox && gate.unsandboxed === true ? outsideSandbox(sandbox) : sandbox);
     } catch (e) {
       this.log.warn("schedule gate failed; running the job", { id: job.id, error: (e as Error).message.slice(0, 300) });
       return undefined;
@@ -1319,6 +1325,10 @@ export class CommandFailureError extends Error {
     this.stderr = details.stderr;
   }
 }
+
+/** How a command schedule runs: inside the agent's shell sandbox, or (`operatorEnv`) outside it when the operator said so. */
+export interface CommandSandbox { wrap: (argv: string[]) => string[]; env: Record<string, string>; operatorEnv?: Record<string, string>; cwd?: string }
+const outsideSandbox = (s: CommandSandbox): CommandSandbox => ({ ...s, wrap: (argv) => argv, env: s.operatorEnv ?? s.env });
 
 export function runCommand(command: string, timeoutMs: number, groups?: Set<number>, sandbox?: { wrap: (argv: string[]) => string[]; env: Record<string, string>; cwd?: string }, onSpawn?: (pid: number) => void): Promise<string> {
   return new Promise((resolve, reject) => {

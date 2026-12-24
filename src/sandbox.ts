@@ -209,6 +209,19 @@ export function operatorPathDirs(): string[] {
 
 /** The environment for anything the agent can influence: allowlisted names only, so no key reaches it by accident. */
 export function cleanEnv(cfg: CarlConfig, env: NodeJS.ProcessEnv = process.env, keep: Record<string, string> = {}): Record<string, string> {
+  return { ...allowedEnv(cfg, env), ...agentScratchEnv(cfg), ...keep };
+}
+
+/**
+ * The environment of a command schedule the operator runs outside the sandbox: the same allowlist, without the agent's own
+ * package caches. The redirects exist because the sandbox closes the shared caches. Outside it they only change how the
+ * operator's tools behave (a deploy script refused an inherited npm_config_cache) and hand them a cache the agent can write.
+ */
+export function operatorJobEnv(cfg: CarlConfig, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return { ...allowedEnv(cfg, env), TMPDIR: agentScratchEnv(cfg).TMPDIR };
+}
+
+function allowedEnv(cfg: CarlConfig, env: NodeJS.ProcessEnv): Record<string, string> {
   const secret = new Set(secretEnvNames(cfg));
   const extra = new Set(cfg.shellEnv);
   const out: Record<string, string> = {};
@@ -219,7 +232,7 @@ export function cleanEnv(cfg: CarlConfig, env: NodeJS.ProcessEnv = process.env, 
   // Names the operator chose to hand the agent may live in the env files rather than Carl's environment.
   for (const k of extra) if (out[k] === undefined && !secret.has(k)) { const v = secret_(cfg.home, k, cfg.envFiles); if (v !== undefined) out[k] = v; }
   out.PATH = operatorPath();
-  return { ...out, ...agentScratchEnv(cfg), ...keep };
+  return out;
 }
 
 /** Read a file Carl did not create safely: refuses a symlink at the last step and anything but a plain file. */

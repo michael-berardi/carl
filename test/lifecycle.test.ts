@@ -61,10 +61,10 @@ test("an operator's unsandboxed command schedule skips the shell sandbox but kee
   const delivered = new Map<string, string>();
   const runners = {
     prompt: async () => "", builtin: {}, deliver: async (job: { name: string }, text: string) => { delivered.set(job.name, text); },
-    commandSandbox: () => ({ wrap: (argv: string[]) => ["/usr/bin/env", "WRAPPED=1", ...argv], env: { PATH: "/usr/bin:/bin", ONLY: "clean", HOME: home } }),
+    commandSandbox: () => ({ wrap: (argv: string[]) => ["/usr/bin/env", "WRAPPED=1", ...argv], env: { PATH: "/usr/bin:/bin", ONLY: "clean", HOME: home, npm_config_cache: "/agent" }, operatorEnv: { PATH: "/usr/bin:/bin", ONLY: "clean", HOME: home } }),
   };
   const s = new Scheduler(home, new Log(join(home, "log")), runners as never);
-  const cmd = 'echo "wrapped=${WRAPPED:-0} only=${ONLY:-}"';
+  const cmd = 'echo "wrapped=${WRAPPED:-0} only=${ONLY:-} cache=${npm_config_cache:-own}"';
   const plain = s.add({ name: "plain", when: "@daily", command: cmd, deliver: "home" });
   const operator = s.add({ name: "operator", when: "@daily", command: cmd, deliver: "home" });
   // Only the operator sets the flag (schedules.json or the portal); add() has no way to.
@@ -75,7 +75,7 @@ test("an operator's unsandboxed command schedule skips the shell sandbox but kee
   const again = new Scheduler(home, new Log(join(home, "log")), runners as never);
   await again.runNow(plain.id);
   await again.runNow(operator.id);
-  assert.equal(delivered.get("plain"), "wrapped=1 only=clean");
-  assert.equal(delivered.get("operator"), "wrapped=0 only=clean");
+  assert.equal(delivered.get("plain"), "wrapped=1 only=clean cache=/agent");
+  assert.equal(delivered.get("operator"), "wrapped=0 only=clean cache=own");
   assert.equal(again.get(operator.id).lastStatus, "ok");
 });

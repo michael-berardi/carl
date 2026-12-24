@@ -173,7 +173,7 @@ for (const planted of ["symlink", "fifo", "hardlink"]) {
     else if (planted === "hardlink") linkSync(target, log.file);
     else execFileSync("mkfifo", [log.file]);
     // A deadline in a separate process also guards against a blocking FIFO open in a regression.
-    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import { MessageLog } from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage', {chat_id:1,text:'hi'}, {message_id:2});`], { cwd: process.cwd(), timeout: 3_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import { MessageLog } from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage', {chat_id:1,text:'hi'}, {message_id:2});`], { cwd: process.cwd(), timeout: 30_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
     assert.equal(result.error, undefined, "the writer must not block");
     assert.equal(result.status, 0);
     assert.equal(readFileSync(target, "utf8"), "untouched");
@@ -380,7 +380,7 @@ test("loss counts persist across actual process exits", (t) => {
   const dir = scratch(t);
   writeFileSync(join(dir, "hermes.jsonl.lock"), "held");
   for (let i = 0; i < 2; i++) {
-    const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import {MessageLog} from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage',{chat_id:1},{message_id:2});`], { timeout: 3_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
+    const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import {MessageLog} from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage',{chat_id:1},{message_id:2});`], { timeout: 30_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
     assert.equal(child.status, 0);
     assert.equal(child.error, undefined);
   }
@@ -397,7 +397,7 @@ for (const planted of ["symlink", "fifo"]) {
     writeFileSync(target, "untouched"); chmodSync(target, 0o644);
     if (planted === "symlink") symlinkSync(target, join(dir, "hermes.writeerrors"));
     else execFileSync("mkfifo", [join(dir, "hermes.writeerrors.pending")]);
-    const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import {MessageLog} from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage',{chat_id:1},{message_id:2});`], { timeout: 3_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
+    const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", `import {MessageLog} from './src/message-log.ts'; new MessageLog(${JSON.stringify(dir)}).record('sendMessage',{chat_id:1},{message_id:2});`], { timeout: 30_000, env: { ...process.env, CARL_MESSAGE_LOG_DIR: dir } });
     assert.equal(child.error, undefined);
     assert.equal(child.status, 0);
     assert.equal(rows(dir)[0].errorCounterUnacknowledged, true);

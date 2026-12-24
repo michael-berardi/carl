@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.26 (2026-12-24)
+
+- A command schedule you run outside the sandbox (`"unsandboxed": true`) uses your own npm, pip and other caches. It was handed the agent's, and a deploy script that refuses inherited npm settings failed every time it ran from a schedule.
+- A failed schedule is reported once. Its automatic retries write to you again only when the cause is different, and one line says when a retry worked.
+
 ## 1.0.25 (2026-12-24)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.34**, which changes the native Gauss program only. Carl's behavior is the same.

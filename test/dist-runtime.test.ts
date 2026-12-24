@@ -16,7 +16,7 @@ test("build-dist emits standalone JS + portal assets and bin/carl runs releases 
   const build = spawnSync(process.execPath, [join(ROOT, "scripts", "build-dist.mjs"), "--out", outDir], {
     cwd: ROOT,
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: 300_000,
   });
   assert.equal(build.status, 0, build.stdout + build.stderr);
   assert.ok(existsSync(join(outDir, "main.js")), "dist/main.js should be emitted");

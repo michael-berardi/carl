@@ -60,7 +60,7 @@ export function outputHash(text: string): string {
 }
 
 /** A failure's cause with the variable parts blanked, so repeats of the same cause group together. */
-export function errorSignature(error: string | undefined): string | undefined {
+export function errorSignature(error: string | undefined, maxLength = 120): string | undefined {
   if (!error?.trim()) return undefined;
   const s = error.trim().toLowerCase()
     .replace(/\d{4}-\d{2}-\d{2}[t ][\d:.]+z?/g, "<time>")
@@ -69,7 +69,7 @@ export function errorSignature(error: string | undefined): string | undefined {
     .replace(/\b\d+(?:\.\d+)?\b/g, "<n>")
     .replace(/\s+/g, " ")
     .trim();
-  return s.slice(0, 120) || undefined;
+  return s.slice(0, maxLength) || undefined;
 }
 
 /** A command job's exit code from its error text ("exit 3: ..."), as runCommand words it. */

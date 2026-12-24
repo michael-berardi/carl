@@ -77,3 +77,30 @@ test("failed schedule retries are bounded by ERROR_RETRIES", async () => {
   assert.ok(state.nextRunAt! - before > Scheduler.ERROR_RETRY_MS * 3, "falls back to next normal cron slot");
   await s.stop("test");
 });
+
+/** Runs one command schedule as: first run, then automatic retries, with the given outputs. */
+async function deliveries(errors: (string | undefined)[], onlyIfOutput = true) {
+  const home = mkdtempSync(join(tmpdir(), "carl-err-say-"));
+  const sent: string[] = [];
+  let run = 0;
+  const s = new Scheduler(home, quiet, {
+    prompt: async () => { const e = errors[run++]; if (e) throw new Error(e); return ""; },
+    builtin: {}, deliver: async (_job, text) => { sent.push(text); }, isHealthy: () => true,
+  });
+  const job = s.add({ name: "release", when: "@daily", prompt: "x", deliver: "home", onlyIfOutput });
+  for (let i = 0; i < errors.length; i++) await s.runNow(job.id, { manual: false });
+  await s.stop("test");
+  return sent;
+}
+
+test("an automatic retry that fails for the same cause is not reported again; a new cause is", async () => {
+  const shared = "[queue] Acquired build lock for 'site'. Running the deploy command of this project now, which takes a while on this machine.";
+  assert.deepEqual(await deliveries([`${shared} refused: cache set, pid=32093`, `${shared} refused: cache set, pid=34515`]),
+    [`Schedule "release" failed: ${shared} refused: cache set, pid=32093`]);
+  assert.equal((await deliveries([`${shared} refused: cache set`, `${shared} refused: no login`])).length, 2, "a cause that differs only at the end is new");
+});
+
+test("a retry that works closes the reported failure with one line, and an ordinary quiet run stays quiet", async () => {
+  assert.deepEqual(await deliveries(["boom", undefined, undefined]), ['Schedule "release" failed: boom', 'Schedule "release" worked on its automatic retry.']);
+  assert.deepEqual(await deliveries([undefined]), []);
+});

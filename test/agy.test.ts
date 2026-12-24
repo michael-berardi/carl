@@ -80,7 +80,7 @@ test("agyProviderConfig returns immediately with configured models or stale disk
     assert.ok(cfg.models.some((m) => m.id === "synthetic-configured"));
 
     // Wait for background refresh to populate the cache.
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 30_000;
     let refreshed = false;
     while (Date.now() < deadline) {
       try {

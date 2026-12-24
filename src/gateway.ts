@@ -16,7 +16,7 @@ import { adoptionReport, individuationPrompt, parseIndividuation, Psyche, readJs
 import { isSilentReply } from "./reply-text.ts";
 import { type Job, Scheduler } from "./scheduler.ts";
 import type { RunResult } from "./schedule-waste.ts";
-import { cleanEnv, sandboxArgv } from "./sandbox.ts";
+import { cleanEnv, operatorJobEnv, sandboxArgv } from "./sandbox.ts";
 import { ApiServer, json } from "./server.ts";
 import { carlTools, type FileOutput, type Outbox } from "./tools.ts";
 import { GroupArchive, groupHistoryTool } from "./group-archive.ts";
@@ -125,7 +125,7 @@ export class Gateway {
       // Health gate for automatic retry of failed schedules: wait until both this gateway and UltraBot are healthy.
       isHealthy: () => this.isHealthyForScheduleRetry(),
       // Command jobs run under the shell sandbox too: the scripts and tools they call are ones the agent can change.
-      commandSandbox: () => ({ wrap: (argv) => sandboxArgv(this.brain.shellSandbox, argv), env: cleanEnv(cfg), cwd: cfg.workspace }),
+      commandSandbox: () => ({ wrap: (argv) => sandboxArgv(this.brain.shellSandbox, argv), env: cleanEnv(cfg), operatorEnv: operatorJobEnv(cfg), cwd: cfg.workspace }),
     });
     this.post = new PostService({
       home: cfg.home, config: cfg.post, run: realRunner, registry: defaultRegistry(), scheduler: this.scheduler,
