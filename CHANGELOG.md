@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.24 (2026-12-23)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.33**, which keeps the keyboard in Gauss's own terminal window after a command took it. Carl's behavior is the same.
+
 ## 1.0.23 (2026-12-23)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.32**. A task marked blocked because a quota or a rate limit ends at a stated time no longer draws reminders, in Carl itself and, once your installed Gauss is updated too, in turns that run on the native binary.
