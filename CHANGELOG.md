@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.28 (2026-12-24)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.35** (finish-guard confirmation/limit-reset wording and session timestamp sorting in the Node package; worker lifecycle and feeder fixes in native Gauss).
+
 ## 1.0.27 (2026-12-24)
 
 - Schedules can now set `"deferUnless": {"command": "...", "retryMinutes": 20, "unsandboxed": false}` to defer starting (across ticks, restart resumes, retries, and non-forced runs) whenever a pre-flight gate command exits non-zero, leaving status and failure streaks untouched. Forced portal runs bypass it.

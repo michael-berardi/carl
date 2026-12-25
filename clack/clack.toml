@@ -1,5 +1,5 @@
 [package]
 name = "carl"
-version = "1.0.27"
+version = "1.0.28"
 entry = "src/main.cl"
 crate_type = "bin"
