@@ -2,6 +2,12 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.27 (2026-12-24)
+
+- Schedules can now set `"deferUnless": {"command": "...", "retryMinutes": 20, "unsandboxed": false}` to defer starting (across ticks, restart resumes, retries, and non-forced runs) whenever a pre-flight gate command exits non-zero, leaving status and failure streaks untouched. Forced portal runs bypass it.
+- Command schedules that exit `75` (`EX_TEMPFAIL`) mid-run are treated as clean deferrals (recorded without failure, alert, or waste finding) and postponed by `retryMinutes` (or the next cron slot if sooner).
+- `"adaptiveQuiet"` metadata in `schedules.json` is recognized without unknown-field warnings, and `schedule started` logs now record the run source (`tick`, `resume`, `defer-retry`, `manual`, `portal`, `compat`, `tool`).
+
 ## 1.0.26 (2026-12-24)
 
 - A command schedule you run outside the sandbox (`"unsandboxed": true`) uses your own npm, pip and other caches. It was handed the agent's, and a deploy script that refuses inherited npm settings failed every time it ran from a schedule.

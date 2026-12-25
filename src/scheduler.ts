@@ -9,6 +9,9 @@ import { analyzeWaste, blockerText, errorSignature, exitCodeOf, outputHash, RunH
 
 export { isSilentReply };
 
+/** An operator's "not now" check: the job runs only when `command` exits 0 (see Job.deferUnless). */
+export type ScheduleDeferGate = { command: string; retryMinutes?: number; unsandboxed?: boolean };
+
 export interface Job {
   id: string;
   name: string;
@@ -61,6 +64,16 @@ export interface Job {
    * usual when the gate fails or prints nothing, so a broken gate never silences the job.
    */
   skipUnless?: { command: string; maxSkipMinutes?: number; unsandboxed?: boolean };
+  /**
+   * Operator-set (schedules.json; the agent's schedule tool cannot set it): a check that runs before every run that is not
+   * forced. Exit 0 runs the job; anything else (a failing, missing or slow check included) defers it by `retryMinutes`
+   * (default 20) or to its next slot when that is sooner. A deferral is not a failure and delivers nothing.
+   */
+  deferUnless?: ScheduleDeferGate;
+  /** Opaque metadata of the operator or an external tool; kept as written, never interpreted here. */
+  adaptiveQuiet?: Record<string, unknown>;
+  /** Run state: when a deferred job is tried again (epoch ms). */
+  deferRetryAt?: number;
   /** Run state: the gate's fingerprint at the last real run, and when that run started. */
   gateFingerprint?: string;
   gateRunAt?: number;
@@ -167,15 +180,24 @@ export class Scheduler {
   /** Jobs whose next start is a restart rerun scheduled by `load()` (so `run()` keeps their resumeCount). */
   private readonly pendingResume = new Set<string>();
   private stopping = false;
+  /** Jobs whose deferUnless check is in flight: not running yet (a stop leaves their state alone), never started twice. */
+  private readonly probing = new Set<string>();
+  /** Probing jobs a forced run has since taken over: their check's answer is dropped. */
+  private readonly superseded = new Set<string>();
   private stopSignal = "restart";
   static readonly POST_ATTEMPTS = 5;
   /** Longest a command job may run (12 h); a larger timeoutMinutes is clamped and logged, never silently cut. */
   static readonly MAX_COMMAND_MINUTES = 720;
   /** Definition fields an operator edits in schedules.json; the running gateway takes them from the file (never run state, approvals or post fields). */
-  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless"] as const;
+  static readonly OPERATOR_FIELDS = ["name", "when", "prompt", "command", "deliver", "onlyIfOutput", "model", "timeoutMinutes", "stopGraceSeconds", "maxResumes", "unsandboxed", "waste", "skipUnless", "deferUnless", "adaptiveQuiet"] as const;
   /** Every Job field this release reads or writes. Others in schedules.json belong to a newer release or the operator and are preserved. */
   static readonly KNOWN_FIELDS: ReadonlySet<string> = new Set([...Scheduler.OPERATOR_FIELDS, "id", "builtin", "pausedBy", "enabled", "post", "attempts",
-    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lockRetries", "lockRetryAt", "failureStreak", "activeRetry", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt"]);
+    "noRetry", "createdAt", "lastRunAt", "lastStatus", "resumed", "resumeCount", "plannedResumes", "netRetries", "netRetryAt", "errorRetries", "errorRetryAt", "lockRetries", "lockRetryAt", "failureStreak", "activeRetry", "lastError", "lastDeliveryError", "nextRunAt", "gateFingerprint", "gateRunAt", "deferRetryAt"]);
+  /** A command job exiting with this code (EX_TEMPFAIL) asks to be run again later: a deferral, not a failure. */
+  static readonly DEFER_EXIT_CODE = 75;
+  static readonly DEFAULT_DEFER_RETRY_MINUTES = 20;
+  /** A `deferUnless` check must answer within this long; a slower one defers the job. */
+  static readonly DEFER_PROBE_TIMEOUT_MS = 15_000;
   static readonly POST_RETRY_MS = 60_000;
   /** A run lost to the network is retried this soon, up to NET_RETRIES times in a row, before it is reported as failed. */
   static readonly NET_RETRY_MS = 2 * 60_000;
@@ -262,7 +284,10 @@ export class Scheduler {
       let rerun = false;
       // A quiet network retry waiting for its slot is not a restart's cut: it keeps its retry time and resume budget.
       const netRetryWait = !wasRunning && job.enabled && job.lastStatus === "interrupted" && typeof job.netRetryAt === "number";
-      if (!job.post && !netRetryWait && (wasRunning || job.lastStatus === "interrupted")) {
+      // A deferred job waiting for its next try keeps that time; a deferred rerun keeps its resume budget too.
+      const deferRetryWait = !wasRunning && job.enabled && typeof job.deferRetryAt === "number";
+      if (deferRetryWait && !job.post && job.lastStatus === "interrupted" && typeof job.netRetryAt !== "number") this.pendingResume.add(job.id);
+      if (!job.post && !netRetryWait && !deferRetryWait && (wasRunning || job.lastStatus === "interrupted")) {
         // A restart (or a hard kill) is not the job's failure: rerun now while within RESUME_WINDOW_MS and below the
         // job's resume budget (default 1; operator-set `maxResumes` up to MAX_RESUMES for checkpointed long jobs).
         // Once exhausted, keep `resumeCount` and `resumed` intact instead of clearing them, so a subsequent restart
@@ -310,6 +335,7 @@ export class Scheduler {
       }
       try {
         if (rerun) job.nextRunAt = Date.now();
+        else if (deferRetryWait) job.nextRunAt = job.deferRetryAt;
         // An interrupted run waits for its next slot instead of firing again the moment Carl starts.
         else if (netRetryWait) job.nextRunAt = job.netRetryAt;
         else if (lockRetryWait) job.nextRunAt = job.lockRetryAt;
@@ -371,6 +397,18 @@ export class Scheduler {
         const extra = Object.keys(v).filter((k) => !["command", "maxSkipMinutes", "unsandboxed"].includes(k));
         return extra.length ? { ok: false, cause: `unknown keys: ${extra.join(", ")}` } : { ok: true };
       }
+      case "deferUnless": {
+        if (value === undefined) return { ok: true };
+        const v = value as Record<string, unknown>;
+        if (!v || typeof v !== "object" || Array.isArray(v)) return { ok: false, cause: "must be an object {command, retryMinutes?, unsandboxed?}" };
+        if (typeof v.command !== "string" || !v.command.trim()) return { ok: false, cause: "command must be a non-empty string" };
+        if (v.retryMinutes !== undefined && !(typeof v.retryMinutes === "number" && Number.isFinite(v.retryMinutes) && v.retryMinutes >= 1 && v.retryMinutes <= 720)) return { ok: false, cause: "retryMinutes must be a number from 1 to 720" };
+        if (v.unsandboxed !== undefined && typeof v.unsandboxed !== "boolean") return { ok: false, cause: "unsandboxed must be a boolean" };
+        const extra = Object.keys(v).filter((k) => !["command", "retryMinutes", "unsandboxed"].includes(k));
+        return extra.length ? { ok: false, cause: `unknown keys: ${extra.join(", ")}` } : { ok: true };
+      }
+      case "adaptiveQuiet":
+        return value === undefined || (!!value && typeof value === "object" && !Array.isArray(value)) ? { ok: true } : { ok: false, cause: "must be an object" };
       case "waste": {
         const problem = wasteSettingsProblem(value);
         return problem ? { ok: false, cause: problem } : { ok: true };
@@ -434,7 +472,7 @@ export class Scheduler {
       }
       this.seen.set(job.id, this.snapshotJob(f));
       if (!changed.length) continue;
-      if (whenChanged) job.nextRunAt = nextRunAt;
+      if (whenChanged) { job.nextRunAt = nextRunAt; delete job.deferRetryAt; }
       mutated = true;
       this.log.info("schedule edited in schedules.json: taking the new definition", { id: job.id, fields: changed.join(",") });
     }
@@ -598,7 +636,7 @@ export class Scheduler {
     for (const j of this.jobs) {
       if (j.builtin !== builtin || !j.enabled) continue;
       // A paused job's last failure is no longer actionable; UltraTerm would keep showing it as a failed schedule.
-      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; delete j.lockRetries; delete j.lockRetryAt; delete j.activeRetry; changed = true;
+      j.enabled = false; j.pausedBy = by; delete j.lastError; delete j.lastDeliveryError; delete j.failureStreak; delete j.lastStatus; delete j.netRetries; delete j.netRetryAt; delete j.errorRetries; delete j.errorRetryAt; delete j.lockRetries; delete j.lockRetryAt; delete j.activeRetry; delete j.deferRetryAt; changed = true;
     }
     if (changed) this.save();
   }
@@ -645,6 +683,7 @@ export class Scheduler {
     job.lockRetries = undefined;
     job.lockRetryAt = undefined;
     job.activeRetry = undefined;
+    job.deferRetryAt = undefined;
     if (enabled) job.nextRunAt = this.next(job, Date.now());
     this.save();
   }
@@ -675,8 +714,8 @@ export class Scheduler {
    * Run a job now. `force` (the operator's portal, never the agent) lets a post job run before its slot.
    * Manual runs (`manual`, default true) start clean by clearing stale failureStreak / errorRetries / lockRetries.
    */
-  async runNow(id: string, opts: { force?: boolean; manual?: boolean } = {}): Promise<void> {
-    await this.execute(this.find(id), { force: opts.force, manual: opts.manual ?? true });
+  async runNow(id: string, opts: { force?: boolean; manual?: boolean; source?: string } = {}): Promise<void> {
+    await this.execute(this.find(id), { force: opts.force, manual: opts.manual ?? true, source: opts.source ?? "manual" });
   }
 
   /** Called when the gateway/UltraBot transitions to healthy: wakes any failed schedule waiting on health. */
@@ -707,6 +746,7 @@ export class Scheduler {
     for (const job of this.jobs) {
       if (!job.enabled || job.nextRunAt === undefined || job.nextRunAt > now) continue;
       if (this.draining && !this.running.has(job.id)) continue; // a pending update restart: start nothing new
+      if (this.probing.has(job.id)) continue; // its deferUnless check is still answering
       if (typeof job.errorRetryAt === "number" && !this.running.has(job.id) && this.runners.isHealthy && !this.runners.isHealthy()) {
         // Hold automatic recovery retries until UltraBot/gateway is healthy, without burning retry attempts.
         const withinWindow = typeof job.lastRunAt !== "number" || now - job.lastRunAt < Scheduler.RESUME_WINDOW_MS;
@@ -730,15 +770,23 @@ export class Scheduler {
         try { job.nextRunAt = this.next(job, now); moved = true; } catch { /* recomputed when the run ends */ }
         continue;
       }
-      void this.execute(job);
+      const source = typeof job.deferRetryAt === "number" ? "defer-retry"
+        : this.pendingResume.has(job.id) ? "resume"
+        : typeof job.netRetryAt === "number" ? "net-retry"
+        : typeof job.errorRetryAt === "number" ? "error-retry"
+        : typeof job.lockRetryAt === "number" ? "lock-retry"
+        : "tick";
+      void this.execute(job, { source });
     }
     if (moved) { try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); } }
   }
 
-  private async execute(job: Job, opts: { force?: boolean; manual?: boolean } = {}): Promise<void> {
+  private async execute(job: Job, opts: { force?: boolean; manual?: boolean; source?: string } = {}): Promise<void> {
     const force = !!opts.force;
     const manual = !!opts.manual;
-    if (this.running.has(job.id)) return;
+    const source = opts.source ?? "tick";
+    // A forced run skips the check, so it does not wait for one already in flight either.
+    if (this.running.has(job.id) || (this.probing.has(job.id) && !force)) return;
     if (this.draining && !force) { this.log.info("schedule held: a restart for an update is pending", { id: job.id, name: job.name }); return; }
     if (job.post) {
       // The CLI may have removed or rescheduled this job since the last tick: look before a post can go out.
@@ -750,6 +798,10 @@ export class Scheduler {
       const slot = Date.parse(job.when.replace(/^once\s+/i, ""));
       if (!Number.isNaN(slot) && Date.now() < slot) { this.log.info("post job not run: its slot has not arrived", { id: job.id }); return; }
     }
+    // Before any run state changes: a deferred run must leave the last result, retry budgets and last run time as they were.
+    // Jobs without a check never await here, so they are marked running at once.
+    if (job.deferUnless && !force && !(await this.passesDeferGate(job, source, manual))) return;
+    if (this.probing.has(job.id)) this.superseded.add(job.id);
     this.signaledOnStop.delete(job.id);
     this.running.add(job.id);
     const startedAt = Date.now();
@@ -763,6 +815,7 @@ export class Scheduler {
     let output = "";
     let skipped = false;
     let skippedActiveOwner = false;
+    let deferred = false;
     let netRetryAt: number | undefined;
     let errorRetryAt: number | undefined;
     let lockRetryAt: number | undefined;
@@ -788,6 +841,7 @@ export class Scheduler {
       job.netRetryAt = undefined; // this run is the retry (or a normal run): no longer waiting
       job.errorRetryAt = undefined;
       job.lockRetryAt = undefined;
+      job.deferRetryAt = undefined;
       if (manual && !job.post) {
         // An operator-triggered recovery run starts clean instead of inheriting stale failure/retry counters.
         job.failureStreak = undefined;
@@ -807,7 +861,7 @@ export class Scheduler {
       if (!job.post) { try { job.nextRunAt = this.next(job, job.lastRunAt); } catch { /* recomputed when the run ends */ } }
       if (job.post) job.attempts = (job.attempts ?? 0) + 1;
       this.save();
-      this.log.info("schedule started", { id: job.id, name: job.name });
+      this.log.info("schedule started", { id: job.id, name: job.name, source });
       const timed = <T>(p: Promise<T>) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
@@ -924,6 +978,30 @@ export class Scheduler {
         job.netRetryAt = netRetryAt;
         output = "";
         this.log.warn("schedule lost the network; retrying soon", { id: job.id, name: job.name, attempt: job.netRetries, error: (e as Error).message.slice(0, 200) });
+      } else if (!job.post && job.command && exitCodeOf((e as Error).message) === Scheduler.DEFER_EXIT_CODE) {
+        // The command stopped itself to yield: not a failure, nothing delivered, tried again later. An earlier failure
+        // stays on record until a run really succeeds.
+        deferred = true;
+        output = "";
+        if (prevStatus === "error" || (prevFailureStreak ?? 0) > 0 || prevError || prevDeliveryError) {
+          job.lastStatus = prevStatus === "error" ? "error" : "ok";
+          job.lastError = prevError;
+          job.lastDeliveryError = prevDeliveryError;
+          job.failureStreak = prevFailureStreak;
+        } else {
+          job.lastStatus = "ok";
+          job.lastError = undefined;
+        }
+        job.resumed = undefined;
+        job.resumeCount = undefined;
+        job.plannedResumes = undefined;
+        job.netRetries = undefined;
+        job.errorRetries = undefined;
+        job.errorRetryAt = undefined;
+        job.lockRetries = undefined;
+        job.lockRetryAt = undefined;
+        this.scheduleDefer(job, Date.now());
+        this.log.info("schedule deferred (exit 75)", { id: job.id, name: job.name, retryAt: new Date(job.deferRetryAt!).toISOString() });
       } else if (job.command && progressExit(job, (e as Error).message)) {
         job.lockRetries = undefined;
     job.lockRetryAt = undefined;
@@ -1012,6 +1090,7 @@ export class Scheduler {
       if (lockRetryAt !== undefined) job.lockRetryAt = job.nextRunAt;
       if (errorRetryAt !== undefined && (job.nextRunAt === undefined || errorRetryAt < job.nextRunAt)) job.nextRunAt = errorRetryAt;
       if (errorRetryAt !== undefined) job.errorRetryAt = job.nextRunAt;
+      if (deferred) job.nextRunAt = job.deferRetryAt;
       if (/^once\s/i.test(job.when) && job.nextRunAt === undefined && job.lastStatus !== "interrupted") job.enabled = false;
       if (job.post && job.lastStatus === "error" && job.nextRunAt !== undefined) output += ` It will retry in ${Scheduler.POST_RETRY_MS / 60_000} min, resuming from the profile check; a part already live is not posted again.`;
       try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); }
@@ -1022,7 +1101,7 @@ export class Scheduler {
     const skip = job.deliver === "none" || silent || (job.onlyIfOutput && job.lastStatus === "ok" && !output.trim());
     if (silent && job.lastStatus === "ok") this.log.info("schedule finished silently", { id: job.id, name: job.name });
     // The failure was reported, so a retry that works and has nothing to say itself still closes it.
-    const recovered = wasErrorRetry && job.lastStatus === "ok" && !job.builtin && !skipped && !skippedActiveOwner && job.deliver !== "none"
+    const recovered = wasErrorRetry && job.lastStatus === "ok" && !job.builtin && !skipped && !skippedActiveOwner && !deferred && job.deliver !== "none"
       && (skip || !output.trim());
     const message = recovered ? `Schedule "${job.name}" worked on its automatic retry.` : skip ? "" : output;
     if (message.trim()) {
@@ -1049,7 +1128,8 @@ export class Scheduler {
         try { this.save(); } catch {}
       });
     }
-    if (skipped) { this.recordGateSkip(job, startedAt); return; }
+    // A yield (exit 75) is recorded as a gate skip: never a failure or waste, and it claims the run's log line.
+    if (skipped || deferred) { this.recordGateSkip(job, startedAt); return; }
     if (skippedActiveOwner) { this.recordActiveOwnerSkip(job, startedAt); return; }
     this.recordRun(job, {
       startedAt,
@@ -1164,6 +1244,49 @@ export class Scheduler {
     } catch (e) {
       this.log.warn("cannot record schedule run history", { id: job.id, error: (e as Error).message });
     }
+  }
+
+  /** Sets when a deferred job is tried again: after its retry delay, or at its next slot when that is sooner. */
+  private scheduleDefer(job: Job, now: number): void {
+    const asked = job.deferUnless?.retryMinutes;
+    const minutes = typeof asked === "number" && Number.isFinite(asked) ? asked : Scheduler.DEFAULT_DEFER_RETRY_MINUTES;
+    let at = now + Math.round(Math.min(Math.max(minutes, 1), 720) * 60_000);
+    try {
+      const slot = this.next(job, now);
+      if (slot !== undefined && slot > now && slot < at) at = slot; // a passed one-off time is not a slot
+    } catch { /* bad timing: the retry delay alone applies */ }
+    job.deferRetryAt = at;
+    job.nextRunAt = at;
+  }
+
+  /**
+   * The schedule's `deferUnless` check: true lets the run start. Fails closed: any other exit, a timeout or a check that
+   * cannot start defers the job and changes nothing but its next try.
+   */
+  private async passesDeferGate(job: Job, source: string, manual: boolean): Promise<boolean> {
+    const gate = job.deferUnless!;
+    let detail: string | undefined;
+    this.probing.add(job.id);
+    try {
+      if (typeof gate.command !== "string" || !gate.command.trim()) throw new Error("deferUnless.command must be a non-empty string");
+      const sandbox = this.runners.commandSandbox?.();
+      await runCommand(gate.command, Scheduler.DEFER_PROBE_TIMEOUT_MS, this.children,
+        sandbox && gate.unsandboxed === true ? outsideSandbox(sandbox) : sandbox);
+    } catch (e) {
+      detail = (e as Error).message.slice(0, 300);
+    } finally {
+      this.probing.delete(job.id);
+    }
+    const takenOver = this.superseded.delete(job.id);
+    // Stopped, draining or removed while the check ran: the job stays due as it was.
+    if (this.stopping || this.draining || !this.jobs.includes(job)) return false;
+    // A forced run took over, or the schedule was paused meanwhile (a manual run still goes): change nothing.
+    if (takenOver || this.running.has(job.id) || (!job.enabled && !manual)) return false;
+    if (detail === undefined) { job.deferRetryAt = undefined; return true; }
+    this.scheduleDefer(job, Date.now());
+    this.log.info("schedule deferred by gate", { id: job.id, name: job.name, source, retryAt: new Date(job.deferRetryAt!).toISOString(), detail });
+    try { this.save(); } catch (e) { this.log.error("cannot save schedules", { error: (e as Error).message }); }
+    return false;
   }
 
   /**

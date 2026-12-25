@@ -91,6 +91,8 @@ test("malformed operator-field edits keep the previous valid value, log a warnin
     maxResumes: 51,
     waste: { progressExitCodes: ["3"] },
     skipUnless: { command: "" },
+    deferUnless: { command: "true", retryMinutes: 0 },
+    adaptiveQuiet: ["no"],
   });
   assert.equal((gw as any).adoptExternal(), false);
 
