@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.29 (2026-12-25)
+
+- Align `gauss-harness` dependency with **Gauss v2.1.36** (native Gauss: a crashed command or a full disk no longer prints the command over the screen; the Node package is unchanged).
+
 ## 1.0.28 (2026-12-24)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.35** (finish-guard confirmation/limit-reset wording and session timestamp sorting in the Node package; worker lifecycle and feeder fixes in native Gauss).
