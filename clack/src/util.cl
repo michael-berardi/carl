@@ -2,7 +2,7 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "1.0.30"
+    "1.0.31"
 }
 
 // The spaces a shell knows: space and \t..\r. `trim()` also takes U+00A0, U+3000 and their like, which a shell reads as
