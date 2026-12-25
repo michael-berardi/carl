@@ -61,7 +61,7 @@ pub fn send_to(spec: String, text: String) -> String {
     if colon <= 0 {
         return "{\"ok\":false,\"error\":\"target must be <channel>:<id> (telegram:, slack:, discord:)\"}";
     }
-    let chan = spec.slice(0, colon).to_lowercase();
+    let chan = spec.slice(0, colon).to_lower();
     let target = spec.slice(colon + 1, spec.len());
     if target.is_empty() {
         return "{\"ok\":false,\"error\":\"missing channel target id\"}";

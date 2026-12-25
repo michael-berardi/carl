@@ -85,7 +85,7 @@ pub fn list_json() -> String {
         if std::fs::is_file(kf.clone()) {
             let kr = std::fs::read_to_string(kf);
             if kr.is_ok() {
-                let kt = kr.unwrap().trim();
+                let kt = util::trim(kr.unwrap());
                 if !kt.is_empty() { key = kt; }
             }
         }
@@ -93,7 +93,7 @@ pub fn list_json() -> String {
         let uf = std::path::join(full, "updatedAt");
         if std::fs::is_file(uf.clone()) {
             let ur = std::fs::read_to_string(uf);
-            if ur.is_ok() { updated = ur.unwrap().trim(); }
+            if ur.is_ok() { updated = util::trim(ur.unwrap()); }
         }
         if !first { out = format!("{},", out); }
         let up_field = if updated.is_empty() { "null" } else { util::jq(updated) };
@@ -141,7 +141,7 @@ pub fn messages_json(key: String, limit: i64) -> String {
     if r.is_err() {
         return format!("{{\"key\":{},\"data\":[]}}", util::jq(key));
     }
-    let raw = r.unwrap().trim();
+    let raw = util::trim(r.unwrap());
     let arr = if raw.starts_with("[") { raw } else { util::jsub(raw, "messages") };
     let total = util::jarr_len(arr.clone());
     if total <= 0 {
@@ -182,7 +182,7 @@ pub fn record_turn(key: String, user_text: String, assistant_text: String, model
     if std::fs::is_file(p.clone()) {
         let r = std::fs::read_to_string(p.clone());
         if r.is_ok() {
-            let txt = r.unwrap().trim();
+            let txt = util::trim(r.unwrap());
             if txt.starts_with("[") && util::jarr_len(txt.clone()) >= 0 {
                 items = txt;
             }

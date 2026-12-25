@@ -51,7 +51,7 @@ pub fn lesson_count() -> i64 {
     let txt = read_layer("integrated.md", "LESSONS.md");
     let mut n: i64 = 0;
     for l in txt.split("\n") {
-        if l.trim().starts_with("-") {
+        if util::trim(l.clone()).starts_with("-") {
             n = n + 1;
         }
     }
@@ -69,7 +69,7 @@ fn read_jsonl_reversed(filename: String, limit: i64) -> String {
     }
     let mut rows: Vec<String> = Vec::new();
     for raw in r.unwrap().split("\n") {
-        let t = raw.trim();
+        let t = util::trim(raw.clone());
         if t.starts_with("{") && t.ends_with("}") {
             let parsed = std::json::parse(t.clone());
             if parsed.is_ok() && parsed.unwrap().is_object() {
@@ -99,7 +99,7 @@ pub fn last_individuation_json() -> String {
     if std::fs::is_file(p.clone()) {
         let r = std::fs::read_to_string(p);
         if r.is_ok() {
-            let t = r.unwrap().trim();
+            let t = util::trim(r.unwrap());
             if !t.is_empty() {
                 return util::jq(t);
             }
@@ -128,20 +128,20 @@ pub fn portal_psyche_json() -> String {
 
 pub fn assemble_prompt() -> String {
     let mut out = "You are Carl, a private, neutral agent gateway running locally on the operator's machine.\n\n";
-    let s = read_layer("self.md", "SELF.md").trim();
+    let s = util::trim(read_layer("self.md", "SELF.md"));
     if !s.is_empty() { out = format!("{}{}\n\n", out, s); }
-    let p = read_layer("persona.md", "PERSONA.md").trim();
+    let p = util::trim(read_layer("persona.md", "PERSONA.md"));
     if !p.is_empty() { out = format!("{}{}\n\n", out, p); }
-    let l = read_layer("integrated.md", "LESSONS.md").trim();
+    let l = util::trim(read_layer("integrated.md", "LESSONS.md"));
     if !l.is_empty() { out = format!("{}{}\n\n", out, l); }
     out
 }
 
 pub fn active_sections() -> String {
     let mut secs = "preamble";
-    if !read_layer("self.md", "SELF.md").trim().is_empty() { secs = format!("{}, self", secs); }
-    if !read_layer("persona.md", "PERSONA.md").trim().is_empty() { secs = format!("{}, persona", secs); }
-    if !read_layer("integrated.md", "LESSONS.md").trim().is_empty() { secs = format!("{}, lessons", secs); }
+    if !util::trim(read_layer("self.md", "SELF.md")).is_empty() { secs = format!("{}, self", secs); }
+    if !util::trim(read_layer("persona.md", "PERSONA.md")).is_empty() { secs = format!("{}, persona", secs); }
+    if !util::trim(read_layer("integrated.md", "LESSONS.md")).is_empty() { secs = format!("{}, lessons", secs); }
     secs
 }
 
@@ -186,7 +186,7 @@ fn load_pending() -> String {
     if r.is_err() {
         return "[]";
     }
-    let txt = r.unwrap().trim();
+    let txt = util::trim(r.unwrap());
     if txt.is_empty() { "[]" } else { txt }
 }
 
@@ -262,7 +262,7 @@ pub fn cmd_reflect(args: Vec<String>) -> i64 {
         let _ = save_pending(kept);
         let lp = std::path::join(config::psyche_dir(), "integrated.md");
         let prev = read_layer("integrated.md", "LESSONS.md");
-        let next = format!("{}\n- [{}] {}\n", prev.trim(), id, approved_text);
+        let next = format!("{}\n- [{}] {}\n", util::trim(prev.clone()), id, approved_text);
         let _ = util::write_private(lp, next);
         println!("Approved lesson '{}' into integrated.md.", id);
         return 0;

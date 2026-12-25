@@ -3,7 +3,7 @@
 use crate::util;
 
 fn strip_v(tag: String) -> String {
-    let t = tag.trim();
+    let t = util::trim(tag.clone());
     if t.starts_with("v") || t.starts_with("V") {
         return t.slice(1, t.len());
     }
@@ -56,9 +56,9 @@ fn sh_run(script: String, a1: String, a2: String, a3: String) -> String {
     args.push(a3);
     let o = std::process::run_timeout("/bin/sh", args, "", 600000);
     if o.ok && o.exit_code == 0 {
-        return format!("OK:{}", o.stdout_str.trim());
+        return format!("OK:{}", util::trim(o.stdout_str));
     }
-    let msg = if !o.stderr_str.is_empty() { o.stderr_str.trim() } else { o.stdout_str.trim() };
+    let msg = if !o.stderr_str.is_empty() { util::trim(o.stderr_str) } else { util::trim(o.stdout_str) };
     format!("ERR:{}", msg)
 }
 

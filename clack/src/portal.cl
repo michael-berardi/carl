@@ -176,7 +176,7 @@ fn handle_approvals(fd: i64, method: String, key: String, body: String) {
 }
 
 fn handle_post_message(fd: i64, key: String, body: String) {
-    let text = util::js(body, "text").trim();
+    let text = util::trim(util::js(body, "text"));
     if text.is_empty() {
         send_err(fd, 400, "text is required");
         return;
@@ -268,11 +268,11 @@ fn handle_schedules(fd: i64, method: String, path: String, body: String) {
             return;
         }
         if method == "POST" {
-            let name = util::js(body.clone(), "name").trim();
-            let when = util::js(body.clone(), "when").trim();
-            let prompt = util::js(body.clone(), "prompt").trim();
-            let command = util::js(body.clone(), "command").trim();
-            let deliver = util::js(body, "deliver").trim();
+            let name = util::trim(util::js(body.clone(), "name"));
+            let when = util::trim(util::js(body.clone(), "when"));
+            let prompt = util::trim(util::js(body.clone(), "prompt"));
+            let command = util::trim(util::js(body.clone(), "command"));
+            let deliver = util::trim(util::js(body, "deliver"));
             if name.is_empty() || when.is_empty() {
                 send_err(fd, 400, "name and when are required");
                 return;
@@ -334,7 +334,7 @@ fn handle_psyche(fd: i64, method: String, path: String, body: String) {
     if path == "/carl/psyche/self" || path == "/carl/psyche/persona" {
         if method != "PUT" { send_err(fd, 405, "use PUT"); return; }
         let txt = util::js(body, "text");
-        if txt.trim().is_empty() {
+        if util::trim(txt.clone()).is_empty() {
             send_err(fd, 400, "text is required");
             return;
         }

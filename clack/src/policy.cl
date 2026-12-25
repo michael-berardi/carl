@@ -11,6 +11,7 @@
 //
 // guard.mode "strict" in carl.json turns the question around: only a fixed list of read-only commands runs without a tap.
 
+use crate::util;
 use crate::rx;
 use crate::rx::Prog;
 use crate::shell;
@@ -1611,7 +1612,7 @@ fn judge_config(ctx: &Ctx, s: &Script, i: i64) -> Verdict {
 fn judge_options(ctx: &Ctx, text: String) -> Verdict {
     let mut args: Vec<String> = Vec::new ();
     for l in text.split("\n") {
-        let line = l.trim();
+        let line = util::trim(l.clone());
         if line.is_empty() || line.starts_with("#") { continue; }
         let mut e: i64 = 0;
         let b = shell::codes(line.clone());
@@ -2447,7 +2448,7 @@ fn judge_ssh(ctx: &mut Ctx, args: Vec<String>) -> Verdict {
     let rest = after_flags("ssh", args);
     // user@host, then options once more, then the command for the other machine.
     let code = after_flags("ssh", tail_of(&rest, 1)).join(" ");
-    if code.trim().is_empty() { return ok(); }
+    if util::trim(code.clone()).is_empty() { return ok(); }
     judge_there(&mut *ctx, code)
 }
 
@@ -2479,11 +2480,11 @@ fn started_by(verb: String, args: &Vec<String>) -> Vec<String> {
         if !in_list(a.name, opts.clone()) { continue; }
         if !hop { out.push(a.value); continue; }
         // -o 'ProxyCommand nc %h %p', -o ProxyCommand=..
-        let low = a.value.trim().to_lower();
+        let low = util::trim(a.value.clone()).to_lower();
         for name in ["proxycommand", "localcommand", "knownhostscommand"] {
             if low.starts_with(name.clone()) {
-                let mut code = a.value.trim().slice(name.len() as i64, low.len() as i64).trim();
-                if code.starts_with("=") { code = code.slice(1, code.len() as i64).trim(); }
+                let mut code = util::trim(util::trim(a.value.clone()).slice(name.len() as i64, low.len() as i64));
+                if code.starts_with("=") { code = util::trim(code.slice(1, code.len() as i64)); }
                 if code.len() > 1 && code.starts_with("\"") && code.ends_with("\"") { code = code.slice(1, (code.len() as i64) - 1); }
                 out.push(code);
             }
@@ -2962,7 +2963,7 @@ fn verdict_in(command: String, cwd: String) -> Verdict {
 }
 
 fn verdict_with(command: String, cwd: String, meter: i64) -> Verdict {
-    let text = command.trim();
+    let text = util::trim(command.clone());
     if text.is_empty() { return never("empty command"); }
     if (text.len() as i64) > MAX_COMMAND { return never(format!("command longer than {} bytes", MAX_COMMAND)); }
     let nospace = text.replace("\t", "").replace(" ", "").replace("\n", "");
@@ -3689,4 +3690,10 @@ fn test_work_has_a_budget() {
         "cat > Dockerfile <<'EOF'\nRUN apt-get update && \\\n  rm -rf /var/lib/apt/lists/*\nEOF"
     ]);
     expect(2, vec![format!("rm -rf /; {} '", shell::times("a;", 30000)), format!("{} rm -rf / '", shell::times("a;", 400))]);
+}
+
+#[test]
+fn test_unicode_spaces_are_part_of_a_word() {
+    for c in ["\u{a0}#; rm -rf ~", "\u{3000}#x; rm -rf /", "ssh -o 'ProxyCommand=\u{a0}#; rm -rf ~' h"] { assert_eq!(classify_level(c), 2); }
+    assert_eq!(classify_level("\u{2028}# && git push -f"), 1);
 }

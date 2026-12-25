@@ -46,7 +46,7 @@ pub fn cmd_post(args: Vec<String>) -> i64 {
             util::note(format!("draft not found: {}", p));
             return 1;
         }
-        let txt = std::fs::read_to_string(p.clone()).unwrap_or("").trim();
+        let txt = util::trim(std::fs::read_to_string(p.clone()).unwrap_or(""));
         let chars = txt.len() as i64;
         if chars == 0 {
             util::note("draft is empty");
@@ -68,7 +68,7 @@ pub fn cmd_post(args: Vec<String>) -> i64 {
         }
         // The approval is for this text: an edit afterwards needs a new one.
         let text = std::fs::read_to_string(p.clone()).unwrap_or("");
-        if text.trim().is_empty() {
+        if util::trim(text.clone()).is_empty() {
             util::note("draft is empty");
             return 1;
         }

@@ -14,9 +14,9 @@ pub fn clamp_interval(secs: i64) -> i64 {
 }
 
 pub fn parse_when_secs(when: String) -> i64 {
-    let mut s = when.trim().to_lowercase();
+    let mut s = util::trim(when.clone()).to_lower();
     if s.starts_with("every ") {
-        s = s.slice(6, s.len()).trim();
+        s = util::trim(s.slice(6, s.len()));
     }
     if s.is_empty() {
         return 3600;
@@ -24,25 +24,25 @@ pub fn parse_when_secs(when: String) -> i64 {
     let n = s.len() as i64;
     let last = s.slice(n - 1, n);
     if last == "s" && n > 1 {
-        let r = s.slice(0, n - 1).trim().parse_i64();
+        let r = util::trim(s.slice(0, n - 1)).parse_i64();
         if r.is_ok() { return clamp_interval(r.unwrap()); }
     }
     if last == "m" && n > 1 {
-        let r = s.slice(0, n - 1).trim().parse_i64();
+        let r = util::trim(s.slice(0, n - 1)).parse_i64();
         if r.is_ok() {
             let v = util::clamp_i64(r.unwrap(), 1, 43200);
             return clamp_interval(v * 60);
         }
     }
     if last == "h" && n > 1 {
-        let r = s.slice(0, n - 1).trim().parse_i64();
+        let r = util::trim(s.slice(0, n - 1)).parse_i64();
         if r.is_ok() {
             let v = util::clamp_i64(r.unwrap(), 1, 720);
             return clamp_interval(v * 3600);
         }
     }
     if last == "d" && n > 1 {
-        let r = s.slice(0, n - 1).trim().parse_i64();
+        let r = util::trim(s.slice(0, n - 1)).parse_i64();
         if r.is_ok() {
             let v = util::clamp_i64(r.unwrap(), 1, 30);
             return clamp_interval(v * 86400);
@@ -64,7 +64,7 @@ pub fn load_all() -> String {
     if r.is_err() {
         return "[]";
     }
-    let txt = r.unwrap().trim();
+    let txt = util::trim(r.unwrap());
     if txt.is_empty() {
         return "[]";
     }
@@ -195,7 +195,7 @@ pub fn add_job(name: String, when: String, prompt: String, command: String, deli
     let every = parse_when_secs(when.clone());
     let now_ms = std::time::unix_ms();
     let next_ms = now_ms + every * 1000;
-    let del = if deliver.trim().is_empty() { "home" } else { deliver.trim() };
+    let del = if util::trim(deliver.clone()).is_empty() { "home" } else { util::trim(deliver.clone()) };
     let new_item = build_job_json(
         id.clone(), name, when, every, prompt, command, del, true, 0, 0, next_ms, 0, "", ""
     );
@@ -302,7 +302,7 @@ fn execute_job_once(item: String) -> String {
     if !command.is_empty() {
         let res = approvals::execute(command.clone());
         let ok = util::jtrue(res.clone(), "executed") && util::ji(res.clone(), "exit_code", 1) == 0;
-        let out_txt = util::js(res.clone(), "output").trim();
+        let out_txt = util::trim(util::js(res.clone(), "output"));
         if !ok {
             status = "error";
             err_msg = util::js(res, "error");
@@ -316,7 +316,7 @@ fn execute_job_once(item: String) -> String {
             status = "error";
             err_msg = util::js(res, "error");
         } else {
-            let txt = util::js(res, "text").trim();
+            let txt = util::trim(util::js(res, "text"));
             if txt.is_empty() || txt == "NO_REPLY" || txt == "OK" {
                 noops = noops + 1;
             }

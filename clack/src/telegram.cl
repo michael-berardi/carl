@@ -1,3 +1,4 @@
+use crate::util;
 use crate::schedules;
 use crate::gate;
 // Native Telegram Bot API client and tap-to-approve chat flow.
@@ -21,7 +22,7 @@ pub fn api_base() -> String {
 pub fn allowed_count() -> i64 {
     let mut n: i64 = 0;
     for part in util::env_or("CARL_ALLOWED_CHAT_IDS", "").split(",") {
-        if util::is_chat_id(part.trim()) {
+        if util::is_chat_id(util::trim(part.clone())) {
             n = n + 1;
         }
     }
@@ -35,7 +36,7 @@ pub fn chat_allowed(chat_id: String) -> bool {
     }
     let mut ok = false;
     for part in util::env_or("CARL_ALLOWED_CHAT_IDS", "").split(",") {
-        if part.trim() == chat_id {
+        if util::trim(part.clone()) == chat_id {
             ok = true;
         }
     }
@@ -125,7 +126,7 @@ fn load_offset() -> i64 {
     if r.is_err() {
         return 0;
     }
-    let p = r.unwrap().trim().parse_i64();
+    let p = util::trim(r.unwrap()).parse_i64();
     if p.is_ok() {
         return p.unwrap();
     }
@@ -169,7 +170,7 @@ fn command_rest(text: String) -> String {
     if cut < 0 {
         return "";
     }
-    text.slice(cut + 1, text.len() as i64).trim()
+    util::trim(text.slice(cut + 1, text.len() as i64))
 }
 
 fn handle_run(chat_id: String, command: String, lock: i64) {
@@ -301,7 +302,7 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
         util::note(format!("ignored a message from chat {} (not in CARL_ALLOWED_CHAT_IDS)", chat_id));
         return;
     }
-    let text = util::js(msg, "text").trim();
+    let text = util::trim(util::js(msg, "text"));
     if text.is_empty() {
         return;
     }
@@ -403,7 +404,7 @@ fn handle_callback(cb: String, lock: i64) {
             return;
         }
         let mut output = util::js(run.clone(), "output");
-        if output.trim().is_empty() {
+        if util::trim(output.clone()).is_empty() {
             output = "(no output)";
         }
         let mut note = String::new ();

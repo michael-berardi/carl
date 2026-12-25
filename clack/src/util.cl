@@ -2,7 +2,13 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "1.0.29"
+    "1.0.30"
+}
+
+// The spaces a shell knows: space and \t..\r. `trim()` also takes U+00A0, U+3000 and their like, which a shell reads as
+// part of a word, so what is judged or run must not lose them.
+pub fn trim(s: String) -> String {
+    s.trim_matches(|c: char| c == ' ' || (c >= '\t' && c <= '\r')).to_string()
 }
 
 pub fn note(msg: String) {

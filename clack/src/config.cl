@@ -71,7 +71,7 @@ pub fn load_env_file() {
         return;
     }
     for raw in r.unwrap().split("\n") {
-        let line = raw.trim();
+        let line = util::trim(raw.clone());
         if line.is_empty() || line.starts_with("#") {
             continue;
         }
@@ -79,8 +79,8 @@ pub fn load_env_file() {
         if eq <= 0 {
             continue;
         }
-        let k = line.slice(0, eq).trim();
-        let mut v = line.slice(eq + 1, line.len()).trim();
+        let k = util::trim(line.slice(0, eq));
+        let mut v = util::trim(line.slice(eq + 1, line.len()));
         if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
             v = v.slice(1, v.len() - 1);
         }
@@ -253,7 +253,7 @@ pub fn read_logs_json(limit: i64) -> String {
     let raw = r.unwrap();
     let mut lines: Vec<String> = Vec::new();
     for l in raw.split("\n") {
-        let t = l.trim();
+        let t = util::trim(l.clone());
         if !t.is_empty() {
             lines.push(t);
         }
@@ -416,7 +416,7 @@ pub fn cmd_setup(args: Vec<String>) -> i64 {
 }
 
 fn provider_env_var(name: String) -> String {
-    let low = name.to_lowercase();
+    let low = name.to_lower();
     if low == "anthropic" || low == "claude" { return "ANTHROPIC_API_KEY"; }
     if low == "openai" { return "OPENAI_API_KEY"; }
     if low == "gemini" || low == "google" { return "GEMINI_API_KEY"; }

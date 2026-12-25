@@ -4,6 +4,7 @@
 //
 // Gauss asks Carl (gate.cl) before every command the agent runs, so a turn watches for questions while Gauss works.
 
+use crate::util;
 use crate::gate;
 use crate::sandbox;
 use crate::portal;
@@ -184,7 +185,7 @@ fn run_watched(args: Vec<String>, dir: String, timeout_ms: i64, channel: String,
         let _ = std::process::pipe_wait(h);
     }
     spawn_lock(false);
-    let code = if halted { -1 } else { std::fs::read_to_string(code_file).unwrap_or("-1").trim().parse_i64().unwrap_or(-1) };
+    let code = if halted { -1 } else { util::trim(std::fs::read_to_string(code_file).unwrap_or("-1")).parse_i64().unwrap_or(-1) };
     let text = std::fs::read_to_string(out).unwrap_or("");
     let mut detail = std::fs::read_to_string(err).unwrap_or("");
     if lost {
@@ -207,7 +208,7 @@ pub fn run_prompt(prompt: String, model_override: String) -> String {
 
 // The same where someone can answer: channel "telegram" with a chat id, or "web" with a conversation and its open stream.
 pub fn run_turn(prompt: String, model_override: String, channel: String, target: String, fd: i64) -> String {
-    if prompt.trim().is_empty() {
+    if util::trim(prompt.clone()).is_empty() {
         return fail("prompt is empty", 2);
     }
     let bin = find_bin();
@@ -266,19 +267,19 @@ pub fn run_turn(prompt: String, model_override: String, channel: String, target:
     let o = run_watched(args, dir, timeout_ms, channel, target, fd);
     let code = util::ji(o.clone(), "code", -1);
     if code != 0 {
-        let mut detail = util::js(o.clone(), "err").trim();
+        let mut detail = util::trim(util::js(o.clone(), "err"));
         if detail.is_empty() {
-            detail = util::js(o.clone(), "out").trim();
+            detail = util::trim(util::js(o.clone(), "out"));
         }
         if util::jtrue(o, "late") {
-            detail = format!("the agent worked longer than {} s and was stopped. {}", timeout_ms / 1000, detail).trim();
+            detail = util::trim(format!("the agent worked longer than {} s and was stopped. {}", timeout_ms / 1000, detail));
         }
         if detail.is_empty() {
             detail = "runner timed out or could not start";
         }
         return fail(util::truncate_utf8(detail, 2000), code);
     }
-    format!("{{\"ok\":true,\"text\":{},\"error\":\"\",\"exit_code\":0,\"model\":{}}}", util::jq(util::js(o, "out").trim()), util::jq(chosen))
+    format!("{{\"ok\":true,\"text\":{},\"error\":\"\",\"exit_code\":0,\"model\":{}}}", util::jq(util::trim(util::js(o, "out"))), util::jq(chosen))
 }
 
 #[test]

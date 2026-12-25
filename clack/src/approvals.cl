@@ -1,3 +1,4 @@
+use crate::util;
 use crate::sandbox;
 // Tap-to-approve tokens.
 //
@@ -104,7 +105,7 @@ pub fn random_hex() -> String {
     let o = std::process::run_timeout("/usr/bin/od", args, "", 5000);
     let mut hex = String::new ();
     if o.ok {
-        hex = o.stdout_str.replace(" ", "").replace("\n", "").trim();
+        hex = util::trim(o.stdout_str.replace(" ", "").replace("\n", ""));
     }
     if (hex.len() as i64) >= 64 {
         return hex;
@@ -123,7 +124,7 @@ pub fn secret() -> String {
     if std::fs::exists(p.clone()) {
         let r = std::fs::read_to_string(p.clone());
         if r.is_ok() {
-            let s = r.unwrap().trim();
+            let s = util::trim(r.unwrap());
             if (s.len() as i64) >= 32 {
                 return s;
             }
@@ -209,7 +210,7 @@ pub fn request_agent_approval(subject: String, command: String, cwd: String, ttl
 }
 
 fn create(chat_id: String, command: String, cwd: String, ttl_secs: i64, origin: String) -> String {
-    let cmd = command.trim();
+    let cmd = util::trim(command.clone());
     if cmd.is_empty() {
         return err(400, "invalid_command", "command must not be empty");
     }
@@ -553,7 +554,7 @@ fn test_request_decide_single_use() {
 
     let run = execute("echo exec-ok");
     assert_eq!(util::ji(run.clone(), "exit_code", -1), 0);
-    assert_eq!(util::js(run, "output").trim(), "exec-ok");
+    assert_eq!(util::trim(util::js(run, "output")), "exec-ok");
     assert!(util::jfalse(execute("rm -rf /"), "executed"));
     let _ = std::fs::remove_dir_all(dir);
 }

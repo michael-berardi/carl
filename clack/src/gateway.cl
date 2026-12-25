@@ -1,3 +1,4 @@
+use crate::util;
 use crate::config;
 use crate::portal_assets;
 use crate::portal;
@@ -75,9 +76,9 @@ pub fn header(head: String, name: String) -> String {
         } else {
             let colon = line.find(":");
             if colon > 0 {
-                if line.slice(0, colon).trim().to_lower() == want {
+                if util::trim(line.slice(0, colon)).to_lower() == want {
                     if value.is_empty() {
-                        value = line.slice(colon + 1, line.len() as i64).trim();
+                        value = util::trim(line.slice(colon + 1, line.len() as i64));
                     }
                 }
             }
@@ -100,7 +101,7 @@ pub fn authorized(head: String) -> bool {
     if h.slice(0, 7).to_lower() != "bearer " {
         return false;
     }
-    let presented = h.slice(7, h.len() as i64).trim();
+    let presented = util::trim(h.slice(7, h.len() as i64));
     if presented.is_empty() {
         return false;
     }
@@ -217,7 +218,7 @@ fn handle_chat(fd: i64, body: String) {
         return;
     }
     let prompt = prompt_from_messages(body.clone());
-    if prompt.trim().is_empty() {
+    if util::trim(prompt.clone()).is_empty() {
         respond(fd, 400, error_body("invalid_request_error", "messages must contain text"));
         return;
     }

@@ -1,3 +1,4 @@
+use crate::util;
 // Carl — native Clack bot gateway for AI agents (private, free, neutral).
 // Single compiled binary, zero Node.js runtime, zero telemetry, zero built-in model defaults.
 
@@ -37,7 +38,7 @@ fn check_gauss() -> String {
     let mut va: Vec<String> = Vec::new();
     va.push("--version");
     let vo = std::process::run_timeout(gbin.clone(), va, "", 5000);
-    let gv = if vo.ok { vo.stdout_str.trim() } else { gbin.clone() };
+    let gv = if vo.ok { util::trim(vo.stdout_str) } else { gbin.clone() };
     if !runner::has_gate(gbin.clone()) {
         return check_json("gauss", "fail", runner::no_gate_message(format!("{} ({})", gbin, gv)));
     }

@@ -55,7 +55,7 @@ fn runs_dir() -> String {
 
 // Ties an answer to its question, its command and the turn's key.
 fn mac(dir: String, id: String, command: String, allow: bool, reason: String) -> String {
-    let key = std::fs::read_to_string(std::path::join(dir, "key")).unwrap_or("").trim();
+    let key = util::trim(std::fs::read_to_string(std::path::join(dir, "key")).unwrap_or(""));
     if (key.len() as i64) < 64 {
         return "";
     }
@@ -79,8 +79,8 @@ fn own_run() -> String {
     for pid in o.stdout_str.split("\n") {
         for name in runs.clone() {
             let dir = std::path::join(runs_dir(), name);
-            let owner = std::fs::read_to_string(std::path::join(dir.clone(), "pid")).unwrap_or("").trim();
-            if !pid.trim().is_empty() && owner.starts_with(format!("{} ", pid.trim())) {
+            let owner = util::trim(std::fs::read_to_string(std::path::join(dir.clone(), "pid")).unwrap_or(""));
+            if !util::trim(pid.clone()).is_empty() && owner.starts_with(format!("{} ", util::trim(pid.clone()))) {
                 return dir;
             }
         }
@@ -199,7 +199,7 @@ pub fn stopped(dir: String) -> bool {
 // Ends Gauss and everything it started, also what moved to a process group of its own. The process named in the folder must
 // still be the one that was started for it: its command line names the folder.
 pub fn end_agent(dir: String) {
-    let owner = std::fs::read_to_string(std::path::join(dir.clone(), "pid")).unwrap_or("").trim().split(" ");
+    let owner = util::trim(std::fs::read_to_string(std::path::join(dir.clone(), "pid")).unwrap_or("")).split(" ");
     if owner.len() < 2 || owner[0].parse_i64().unwrap_or(0) < 2 {
         return;
     }
@@ -309,11 +309,11 @@ pub fn close_run(dir: String, open: Vec<String>) {
 
 // Is the Carl that owns this folder still at work? A process id alone may belong to another program by now.
 fn owned(dir: String) -> bool {
-    let last = std::fs::read_to_string(std::path::join(dir.clone(), "beat")).unwrap_or("0").trim().parse_i64().unwrap_or(0);
+    let last = util::trim(std::fs::read_to_string(std::path::join(dir.clone(), "beat")).unwrap_or("0")).parse_i64().unwrap_or(0);
     if std::time::unix_ms() - last > 60000 {
         return false;
     }
-    let owner = std::fs::read_to_string(std::path::join(dir, "pid")).unwrap_or("").trim().split(" ");
+    let owner = util::trim(std::fs::read_to_string(std::path::join(dir, "pid")).unwrap_or("")).split(" ");
     if owner.len() < 2 {
         return false;
     }
@@ -322,7 +322,7 @@ fn owned(dir: String) -> bool {
     args.push("pid=");
     args.push("-p");
     args.push(owner[1].clone());
-    std::process::run_timeout("/bin/ps", args, "", 5000).stdout_str.trim() == owner[1]
+    util::trim(std::process::run_timeout("/bin/ps", args, "", 5000).stdout_str) == owner[1]
 }
 
 // When the gateway starts: the turns of one that crashed are over, so their agents, questions and folders go. A turn of a
