@@ -20,6 +20,11 @@ mod portal_assets;
 mod portal;
 mod update;
 mod post;
+mod compat;
+mod ultravox;
+mod work;
+mod feedback;
+mod hooks;
 mod gateway;
 
 fn usage() -> String {
@@ -226,9 +231,9 @@ fn cmd_ask(args: Vec<String>) -> i64 {
 }
 
 fn cmd_gateway(args: Vec<String>) -> i64 {
-    let mut host = util::env_or("CARL_HOST", "127.0.0.1");
-    let mut port = util::env_i64("CARL_PORT", 8642);
-    let mut telegram_on = false;
+    let mut host = config::api_host();
+    let mut port = config::api_port();
+    let mut telegram_on = config::telegram_enabled();
     let mut once = false;
     let n = args.len() as i64;
     let mut i: i64 = 2;

@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.0 — 2026-12-26
+
+- Native Clack parity for multi-agent supervision (`agents`), config-driven Telegram (`allowFrom`, `homeChat`, `groups` + member archive, voice transcription via local audio control binary), inbound webhooks (`POST /v1/hooks/<name>` with Bearer or HMAC-SHA256 verification and deduplication), feedback feed polling (`builtin: "feedback"`), external work/stop command execution, 5-field cron schedules with `deferUnless`/`skipUnless`/`onlyIfOutput`/`unsandboxed` and lossless field preservation, and optional host-compatibility state heartbeats and decision callbacks.
+
 ## 1.1.0 (2026-12-26)
 
 - Carl is now one native program written in Clack 0.10.0. The Node.js gateway (`carl.tar.gz`) is removed and no longer released.

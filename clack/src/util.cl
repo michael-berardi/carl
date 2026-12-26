@@ -2,7 +2,13 @@
 // Carl ships neutral: nothing here names a model, a provider default or a person.
 
 pub fn version() -> String {
-    "1.1.0"
+    "1.2.0"
+}
+
+pub fn commit() -> String {
+    let c = env_or("CARL_COMMIT", "");
+    if !c.is_empty() { return c; }
+    "clack-native"
 }
 
 // The spaces a shell knows: space and \t..\r. `trim()` also takes U+00A0, U+3000 and their like, which a shell reads as
@@ -403,6 +409,76 @@ pub fn iso_from_secs(secs: i64) -> String {
 
 pub fn iso_now() -> String {
     iso_from_secs(std::time::unix_secs())
+}
+
+pub fn expand_tilde(path: String) -> String {
+    if path == "~" {
+        return std::env::home_dir();
+    }
+    if path.starts_with("~/") {
+        return std::path::join(std::env::home_dir(), path.slice(2, path.len() as i64));
+    }
+    path
+}
+
+pub fn json_set_field(obj_text: String, key: String, val_json: String) -> String {
+    let ro = std::json::parse(obj_text.clone());
+    let rv = std::json::parse(val_json);
+    if ro.is_err() || rv.is_err() {
+        return obj_text;
+    }
+    let mut o: Json = ro.unwrap();
+    if !o.is_object() {
+        return obj_text;
+    }
+    o.set(key, rv.unwrap());
+    std::json::stringify(o)
+}
+
+pub fn self_pid() -> i64 {
+    let cached = env_i64("CARL_SELF_PID", 0);
+    if cached > 1 {
+        return cached;
+    }
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push("printf %s $PPID");
+    let r = std::process::run_timeout("/bin/sh", args, "", 5000);
+    if r.ok {
+        let p = trim(r.stdout_str).parse_i64().unwrap_or(0);
+        if p > 1 {
+            std::env::set_var("CARL_SELF_PID", format!("{}", p));
+            return p;
+        }
+    }
+    0
+}
+
+pub fn self_bin_canonical() -> String {
+    let args = std::env::args();
+    let raw = if args.len() > 0 { args[0].clone() } else { String::new() };
+    if raw.is_empty() {
+        return "";
+    }
+    let abs = if raw.starts_with("/") {
+        raw
+    } else if raw.contains("/") {
+        std::path::join(std::env::current_dir(), raw)
+    } else {
+        let path_env = env_or("PATH", "");
+        let mut found = String::new();
+        for dir in path_env.split(":") {
+            if found.is_empty() && !dir.is_empty() {
+                let cand = std::path::join(dir, raw.clone());
+                if std::fs::is_file(cand.clone()) {
+                    found = cand;
+                }
+            }
+        }
+        if found.is_empty() { raw } else { found }
+    };
+    let canon = std::fs::canonicalize(abs.clone());
+    if !canon.is_empty() { canon } else { abs }
 }
 
 pub fn jbool(text: String, key: String, dflt: bool) -> bool {

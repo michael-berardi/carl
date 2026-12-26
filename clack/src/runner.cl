@@ -8,6 +8,7 @@ use crate::util;
 use crate::gate;
 use crate::sandbox;
 use crate::portal;
+use crate::config;
 
 fn find_on_path(name: String) -> String {
     let path = util::env_or("PATH", "");
@@ -206,11 +207,7 @@ pub fn run_prompt(prompt: String, model_override: String) -> String {
     run_turn(prompt, model_override, "", "", -1)
 }
 
-// The same where someone can answer: channel "telegram" with a chat id, or "web" with a conversation and its open stream.
-pub fn run_turn(prompt: String, model_override: String, channel: String, target: String, fd: i64) -> String {
-    if util::trim(prompt.clone()).is_empty() {
-        return fail("prompt is empty", 2);
-    }
+fn run_turn_single(prompt: String, chosen: String, channel: String, target: String, fd: i64) -> String {
     let bin = find_bin();
     if bin.is_empty() {
         return fail("no Gauss runner found: set CARL_GAUSS_BIN or put gauss-clack or gauss on PATH", 127);
@@ -241,28 +238,57 @@ pub fn run_turn(prompt: String, model_override: String, channel: String, target:
     }
     args.push(bin);
     let prov = provider();
-    if !prov.is_empty() {
+    if !prov.is_empty() && !chosen.contains("/") {
         args.push("--provider");
         args.push(prov);
-    }
-    let mut chosen = model_override;
-    if chosen.is_empty() {
-        chosen = model();
     }
     if !chosen.is_empty() {
         args.push("--model");
         args.push(chosen.clone());
+    }
+    let think = config::thinking();
+    if !think.is_empty() {
+        args.push("--thinking");
+        args.push(think);
+    }
+    let cdirs = config::claude_config_dirs();
+    if cdirs.len() > 0 {
+        let mut joined = String::new();
+        for d in cdirs {
+            joined = if joined.is_empty() { d } else { format!("{},{}", joined, d) };
+        }
+        args.push("--config-dir");
+        args.push(joined);
     }
     for extra in util::env_or("CARL_GAUSS_ARGS", "").split(" ") {
         if !extra.is_empty() {
             args.push(extra);
         }
     }
+    // Prepend configured contextFiles and matching modelGuidance when present.
+    let mut full_prompt = String::new();
+    for cf in config::context_files() {
+        if std::fs::is_file(cf.clone()) {
+            let txt = util::trim(std::fs::read_to_string(cf).unwrap_or(""));
+            if !txt.is_empty() {
+                full_prompt = if full_prompt.is_empty() { txt } else { format!("{}\n\n{}", full_prompt, txt) };
+            }
+        }
+    }
+    let guidance = config::model_guidance_for(chosen.clone());
+    if !guidance.is_empty() {
+        full_prompt = if full_prompt.is_empty() { guidance } else { format!("{}\n\n{}", full_prompt, guidance) };
+    }
+    if full_prompt.is_empty() {
+        full_prompt = prompt;
+    } else {
+        full_prompt = format!("{}\n\n{}", full_prompt, prompt);
+    }
     // After CARL_GAUSS_ARGS, so nothing there can replace it.
     args.push("--tool-gate");
     args.push(me);
     args.push("-p");
-    args.push(prompt);
+    args.push(full_prompt);
     let timeout_ms = util::clamp_i64(util::env_i64("CARL_GAUSS_TIMEOUT_MS", 300000), 1000, 3600000);
     let o = run_watched(args, dir, timeout_ms, channel, target, fd);
     let code = util::ji(o.clone(), "code", -1);
@@ -280,6 +306,47 @@ pub fn run_turn(prompt: String, model_override: String, channel: String, target:
         return fail(util::truncate_utf8(detail, 2000), code);
     }
     format!("{{\"ok\":true,\"text\":{},\"error\":\"\",\"exit_code\":0,\"model\":{}}}", util::jq(util::trim(util::js(o, "out"))), util::jq(chosen))
+}
+
+// The same where someone can answer: channel "telegram" with a chat id, or "web" with a conversation and its open stream.
+pub fn run_turn(prompt: String, model_override: String, channel: String, target: String, fd: i64) -> String {
+    if util::trim(prompt.clone()).is_empty() {
+        return fail("prompt is empty", 2);
+    }
+    let primary = if !model_override.is_empty() { model_override.clone() } else { model() };
+    let res = run_turn_single(prompt.clone(), primary.clone(), channel.clone(), target.clone(), fd);
+    if util::jtrue(res.clone(), "ok") || !model_override.is_empty() {
+        return res;
+    }
+    // Do not retry if the user explicitly stopped the turn or runner binary is missing/un-gated.
+    let err = util::js(res.clone(), "error");
+    let code = util::ji(res.clone(), "exit_code", 1);
+    if err == "stopped" || code == 126 || code == 127 {
+        return res;
+    }
+    let fb_arr = config::fallbacks_json();
+    let n = util::jarr_len(fb_arr.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(fb_arr.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let fm = util::trim(j.as_str());
+                if !fm.is_empty() && fm != primary {
+                    let fb_res = run_turn_single(prompt.clone(), fm, channel.clone(), target.clone(), fd);
+                    if util::jtrue(fb_res.clone(), "ok") {
+                        return fb_res;
+                    }
+                    if util::js(fb_res, "error") == "stopped" {
+                        return res;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    res
 }
 
 #[test]

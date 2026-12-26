@@ -5,6 +5,9 @@ use crate::util;
 use crate::config;
 use crate::runner;
 use crate::approvals;
+use crate::channels;
+use crate::feedback;
+use crate::psyche;
 
 #[ensures(result >= 10)]
 pub fn clamp_interval(secs: i64) -> i64 {
@@ -231,23 +234,8 @@ pub fn set_enabled(id: String, enabled: bool) -> bool {
         if !first { out = format!("{},", out); }
         if util::js(item.clone(), "id") == id {
             found = true;
-            let norm = normalize_job(item);
-            let updated = build_job_json(
-                util::js(norm.clone(), "id"),
-                util::js(norm.clone(), "name"),
-                util::js(norm.clone(), "when"),
-                util::ji(norm.clone(), "every_secs", 3600),
-                util::js(norm.clone(), "prompt"),
-                util::js(norm.clone(), "command"),
-                util::js(norm.clone(), "deliver"),
-                enabled,
-                util::ji(norm.clone(), "runs", 0),
-                util::ji(norm.clone(), "noop_runs", 0),
-                util::ji(norm.clone(), "nextRunAt", 0),
-                util::ji(norm.clone(), "lastRunAt", 0),
-                util::js(norm.clone(), "lastStatus"),
-                util::js(norm, "lastError"),
-            );
+            let en_str = if enabled { "true" } else { "false" };
+            let updated = util::json_set_field(item, "enabled", en_str);
             out = format!("{}{}", out, updated);
         } else {
             out = format!("{}{}", out, item);
@@ -287,27 +275,310 @@ pub fn remove_by_id(id: String) -> bool {
     found
 }
 
+// ---- Local-time 5-field cron evaluator ----
+
+fn local_tz_offset_secs() -> i64 {
+    let cached = util::env_or("CARL_TZ_OFFSET_SECS", "");
+    if !cached.is_empty() {
+        let p = cached.parse_i64();
+        if p.is_ok() {
+            return p.unwrap();
+        }
+    }
+    let mut args: Vec<String> = Vec::new();
+    args.push("+%z");
+    let r = std::process::run_timeout("/bin/date", args, "", 3000);
+    if r.ok {
+        let s = util::trim(r.stdout_str);
+        if (s.len() as i64) == 5 {
+            let sign: i64 = if s.starts_with("-") { -1 } else { 1 };
+            let hh = s.slice(1, 3).parse_i64().unwrap_or(0);
+            let mm = s.slice(3, 5).parse_i64().unwrap_or(0);
+            let off = sign * (hh * 3600 + mm * 60);
+            std::env::set_var("CARL_TZ_OFFSET_SECS", format!("{}", off));
+            return off;
+        }
+    }
+    0
+}
+
+fn cron_field_matches(field: String, val: i64, is_dow: bool) -> bool {
+    let f = util::trim(field);
+    if f == "*" {
+        return true;
+    }
+    for part in f.split(",") {
+        let p = util::trim(part.clone());
+        if p.is_empty() {
+            continue;
+        }
+        let mut range_part = p.clone();
+        let mut step: i64 = 1;
+        let sl = p.find("/");
+        if sl >= 0 {
+            range_part = p.slice(0, sl);
+            step = p.slice(sl + 1, p.len() as i64).parse_i64().unwrap_or(1);
+            if step <= 0 { step = 1; }
+        }
+        if range_part == "*" {
+            if val % step == 0 {
+                return true;
+            }
+            continue;
+        }
+        let dash = range_part.find("-");
+        if dash >= 0 {
+            let lo = range_part.slice(0, dash).parse_i64().unwrap_or(-1);
+            let hi = range_part.slice(dash + 1, range_part.len() as i64).parse_i64().unwrap_or(-1);
+            if lo >= 0 && hi >= lo {
+                let mut check = val;
+                if is_dow && check == 0 && hi == 7 && lo <= 7 {
+                    check = 7;
+                }
+                if check >= lo && check <= hi && ((check - lo) % step == 0) {
+                    return true;
+                }
+                if val >= lo && val <= hi && ((val - lo) % step == 0) {
+                    return true;
+                }
+            }
+        } else {
+            let exact = range_part.parse_i64().unwrap_or(-1);
+            if exact >= 0 {
+                if exact == val || (is_dow && exact == 7 && val == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn expand_cron_macro(when: String) -> String {
+    let s = util::trim(when).to_lower();
+    if s == "@hourly" { return "0 * * * *"; }
+    if s == "@daily" || s == "@midnight" { return "0 0 * * *"; }
+    if s == "@weekly" { return "0 0 * * 0"; }
+    if s == "@monthly" { return "0 0 1 * *"; }
+    s
+}
+
+pub fn is_cron_expr(when: String) -> bool {
+    let s = expand_cron_macro(when);
+    let mut count: i64 = 0;
+    for tok in s.split(" ") {
+        if !util::trim(tok.clone()).is_empty() {
+            count = count + 1;
+        }
+    }
+    count == 5
+}
+
+pub fn next_cron_ms(when: String, after_secs: i64, tz_offset_secs: i64) -> i64 {
+    let s = expand_cron_macro(when);
+    let mut fields: Vec<String> = Vec::new();
+    for tok in s.split(" ") {
+        let t = util::trim(tok.clone());
+        if !t.is_empty() {
+            fields.push(t);
+        }
+    }
+    if fields.len() != 5 {
+        return (after_secs + 3600) * 1000;
+    }
+    let f_min = fields[0].clone();
+    let f_hr = fields[1].clone();
+    let f_dom = fields[2].clone();
+    let f_mon = fields[3].clone();
+    let f_dow = fields[4].clone();
+
+    let mut cur_min = ((after_secs + tz_offset_secs) / 60) + 1;
+    let limit = cur_min + 527040; // up to 366 days
+    while cur_min <= limit {
+        let days = if cur_min >= 0 { cur_min / 1440 } else { (cur_min - 1439) / 1440 };
+        let day_min = cur_min - days * 1440;
+        let hh = day_min / 60;
+        let mm = day_min % 60;
+        let mut dow = (days + 4) % 7;
+        if dow < 0 { dow = dow + 7; }
+
+        let z = days + 719468;
+        let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let dom = doy - (153 * mp + 2) / 5 + 1;
+        let mon = if mp < 10 { mp + 3 } else { mp - 9 };
+
+        if !cron_field_matches(f_mon.clone(), mon, false) || !cron_field_matches(f_dom.clone(), dom, false) || !cron_field_matches(f_dow.clone(), dow, true) {
+            cur_min = (days + 1) * 1440;
+            continue;
+        }
+        if !cron_field_matches(f_hr.clone(), hh, false) {
+            cur_min = days * 1440 + (hh + 1) * 60;
+            continue;
+        }
+        if cron_field_matches(f_min.clone(), mm, false) {
+            return (cur_min * 60 - tz_offset_secs) * 1000;
+        }
+        cur_min = cur_min + 1;
+    }
+    (after_secs + 86400) * 1000
+}
+
+pub fn compute_next_run_ms(when: String, now_ms: i64) -> i64 {
+    if is_cron_expr(when.clone()) {
+        return next_cron_ms(when, now_ms / 1000, local_tz_offset_secs());
+    }
+    now_ms + parse_when_secs(when) * 1000
+}
+
+fn is_progress_exit(item: String, code: i64) -> bool {
+    let w = util::jsub(item, "waste");
+    if w == "null" || !w.starts_with("{") {
+        return false;
+    }
+    let arr = util::jsub(w, "progressExitCodes");
+    let n = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let v = util::jarr_item(arr.clone(), i).parse_i64().unwrap_or(-999);
+        if v == code {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn run_shell_command(command: String, unsandboxed: bool, timeout_ms: i64) -> String {
+    if !unsandboxed {
+        return approvals::execute(command);
+    }
+    let mut args: Vec<String> = Vec::new();
+    args.push("-c");
+    args.push(command);
+    let r = std::process::run_timeout("/bin/sh", args, "", timeout_ms);
+    let mut combined = r.stdout_str.clone();
+    if !r.stderr_str.is_empty() {
+        combined = if combined.is_empty() { r.stderr_str.clone() } else { format!("{}\n{}", combined, r.stderr_str) };
+    }
+    let code: i64 = r.code as i64;
+    let err = if code == 0 { "" } else { format!("exit {}: {}", code, util::truncate_utf8(util::trim(combined.clone()), 500)) };
+    format!(
+        "{{\"executed\":true,\"exit_code\":{},\"output\":{},\"error\":{}}}",
+        code, util::jq(combined), util::jq(err)
+    )
+}
+
+fn update_job_fields(
+    orig: String,
+    runs: i64,
+    noops: i64,
+    next_ms: i64,
+    last_ms: i64,
+    status: String,
+    err_msg: String,
+    defer_retry_ms: i64,
+) -> String {
+    let mut obj = orig;
+    obj = util::json_set_field(obj, "runs", format!("{}", runs));
+    obj = util::json_set_field(obj, "noop_runs", format!("{}", noops));
+    if next_ms > 0 {
+        obj = util::json_set_field(obj, "nextRunAt", format!("{}", next_ms));
+    }
+    if last_ms > 0 {
+        obj = util::json_set_field(obj, "lastRunAt", format!("{}", last_ms));
+    }
+    if !status.is_empty() {
+        obj = util::json_set_field(obj, "lastStatus", util::jq(status));
+    }
+    if err_msg.is_empty() {
+        obj = util::json_set_field(obj, "lastError", "null");
+    } else {
+        obj = util::json_set_field(obj, "lastError", util::jq(err_msg));
+    }
+    if defer_retry_ms > 0 {
+        obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_retry_ms));
+    }
+    obj
+}
+
 fn execute_job_once(item: String) -> String {
-    let norm = normalize_job(item);
-    let every = clamp_interval(util::ji(norm.clone(), "every_secs", 3600));
-    let prompt = util::js(norm.clone(), "prompt");
-    let command = util::js(norm.clone(), "command");
-    let runs = util::ji(norm.clone(), "runs", 0) + 1;
-    let mut noops = util::ji(norm.clone(), "noop_runs", 0);
+    let name = util::js(item.clone(), "name");
+    let when = util::js(item.clone(), "when");
+    let prompt = util::js(item.clone(), "prompt");
+    let command = util::js(item.clone(), "command");
+    let builtin = util::js(item.clone(), "builtin");
+    let mut deliver = util::js(item.clone(), "deliver");
+    if deliver.is_empty() { deliver = "home"; }
+    let only_if_output = util::jtrue(item.clone(), "onlyIfOutput");
+    let unsandboxed = util::jtrue(item.clone(), "unsandboxed");
+    let timeout_mins = util::clamp_i64(util::ji(item.clone(), "timeoutMinutes", 10), 1, 1440);
+    let timeout_ms = timeout_mins * 60000;
+    let prev_runs = util::ji(item.clone(), "runs", 0);
+    let mut noops = util::ji(item.clone(), "noop_runs", 0);
     let now_ms = std::time::unix_ms();
-    let next_ms = now_ms + every * 1000;
+
+    // Check deferUnless gate before running the job.
+    let defer_obj = util::jsub(item.clone(), "deferUnless");
+    if defer_obj != "null" && defer_obj.starts_with("{") {
+        let gate_cmd = util::js(defer_obj.clone(), "command");
+        if !gate_cmd.is_empty() {
+            let gate_unsandboxed = util::jtrue(defer_obj.clone(), "unsandboxed");
+            let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
+            if util::ji(gr, "exit_code", 1) != 0 {
+                let retry_mins = util::clamp_i64(util::ji(defer_obj, "retryMinutes", 20), 1, 1440);
+                let retry_ms = now_ms + retry_mins * 60000;
+                let prev_last = util::ji(item.clone(), "lastRunAt", 0);
+                return update_job_fields(item, prev_runs, noops, retry_ms, prev_last, "deferred", "", retry_ms);
+            }
+        }
+    }
+
+    // Check skipUnless gate before running the job.
+    let skip_obj = util::jsub(item.clone(), "skipUnless");
+    if skip_obj != "null" && skip_obj.starts_with("{") {
+        let gate_cmd = util::js(skip_obj.clone(), "command");
+        if !gate_cmd.is_empty() {
+            let gate_unsandboxed = util::jtrue(skip_obj, "unsandboxed");
+            let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
+            if util::ji(gr, "exit_code", 1) != 0 {
+                let next_ms = compute_next_run_ms(when, now_ms);
+                return update_job_fields(item, prev_runs, noops + 1, next_ms, now_ms, "skipped", "", 0);
+            }
+        }
+    }
+
+    let runs = prev_runs + 1;
+    let mut next_ms = compute_next_run_ms(when, now_ms);
+    let mut defer_retry_ms: i64 = 0;
     let mut status = "ok";
     let mut err_msg = String::new();
+    let mut out_text = String::new();
 
-    if !command.is_empty() {
-        let res = approvals::execute(command.clone());
-        let ok = util::jtrue(res.clone(), "executed") && util::ji(res.clone(), "exit_code", 1) == 0;
-        let out_txt = util::trim(util::js(res.clone(), "output"));
+    if builtin == "feedback" {
+        out_text = util::trim(feedback::tick());
+    } else if builtin == "individuation" {
+        // Lightweight periodic psyche reflection check
+        let _ = psyche::last_individuation_json();
+        noops = noops + 1;
+    } else if !command.is_empty() {
+        let res = run_shell_command(command.clone(), unsandboxed, timeout_ms);
+        let code = util::ji(res.clone(), "exit_code", 1);
+        let prog_exit = code != 0 && is_progress_exit(item.clone(), code);
+        let ok = util::jtrue(res.clone(), "executed") && (code == 0 || prog_exit);
+        if prog_exit {
+            defer_retry_ms = now_ms + 20 * 60000;
+            next_ms = defer_retry_ms;
+        }
+        out_text = util::trim(util::js(res.clone(), "output"));
         if !ok {
             status = "error";
             err_msg = util::js(res, "error");
-            if err_msg.is_empty() { err_msg = "command exited non-zero"; }
-        } else if out_txt.is_empty() {
+            if err_msg.is_empty() { err_msg = format!("command exited {}", code); }
+        } else if out_text.is_empty() {
             noops = noops + 1;
         }
     } else if !prompt.is_empty() {
@@ -316,29 +587,26 @@ fn execute_job_once(item: String) -> String {
             status = "error";
             err_msg = util::js(res, "error");
         } else {
-            let txt = util::trim(util::js(res, "text"));
-            if txt.is_empty() || txt == "NO_REPLY" || txt == "OK" {
+            out_text = util::trim(util::js(res, "text"));
+            if out_text.is_empty() || out_text == "NO_REPLY" || out_text == "OK" {
                 noops = noops + 1;
+                out_text = String::new();
             }
         }
     }
 
-    build_job_json(
-        util::js(norm.clone(), "id"),
-        util::js(norm.clone(), "name"),
-        util::js(norm.clone(), "when"),
-        every,
-        prompt,
-        command,
-        util::js(norm.clone(), "deliver"),
-        util::jbool(norm, "enabled", true),
-        runs,
-        noops,
-        next_ms,
-        now_ms,
-        status,
-        err_msg,
-    )
+    // Deliver output or error unless suppressed.
+    if deliver != "none" {
+        if status == "error" && !err_msg.is_empty() {
+            let _ = channels::send_target(deliver, format!("Schedule {} failed: {}", name, util::truncate_utf8(err_msg.clone(), 3200)));
+        } else if !out_text.is_empty() || (!only_if_output && !command.is_empty()) {
+            if !out_text.is_empty() {
+                let _ = channels::send_target(deliver, format!("{}\n\n{}", name, util::truncate_utf8(out_text, 3500)));
+            }
+        }
+    }
+
+    update_job_fields(item, runs, noops, next_ms, now_ms, status, err_msg, defer_retry_ms)
 }
 
 pub fn run_by_id(id: String) -> bool {
@@ -552,4 +820,22 @@ fn test_schedules_clamp_and_store() {
     assert_eq!(count(), 0);
     let _ = std::fs::remove_dir_all(tmp);
     std::env::set_var("CARL_HOME", "");
+}
+
+#[test]
+fn test_cron_and_field_preservation() {
+    assert!(is_cron_expr("15 5,11,17,23 * * *"));
+    assert!(is_cron_expr("0 10 4-8 * *"));
+    assert!(is_cron_expr("@daily"));
+    assert!(!is_cron_expr("every 15m"));
+    // 2026-01-01 00:00:00 UTC = 1767225600
+    let next = next_cron_ms("15 5,11,17,23 * * *", 1767225600, 0);
+    // Expected: 2026-01-01 05:15:00 UTC = 1767225600 + 5*3600 + 15*60 = 1767244500 -> *1000
+    assert_eq!(next, 1767244500000);
+    let orig = "{\"id\":\"j-1\",\"name\":\"demo\",\"when\":\"0 5 * * *\",\"onlyIfOutput\":true,\"unsandboxed\":true,\"adaptiveQuiet\":{\"slot\":\"window_start\"}}";
+    let upd = update_job_fields(orig, 2, 1, 999000, 888000, "ok", "", 0);
+    assert!(util::jtrue(upd.clone(), "onlyIfOutput"));
+    assert!(util::jtrue(upd.clone(), "unsandboxed"));
+    assert_eq!(util::js(util::jsub(upd.clone(), "adaptiveQuiet"), "slot"), "window_start");
+    assert_eq!(util::ji(upd, "runs", 0), 2);
 }

@@ -1,14 +1,21 @@
 use crate::util;
+use crate::config;
+use crate::compat;
+use crate::ultravox;
 use crate::schedules;
 use crate::gate;
-// Native Telegram Bot API client and tap-to-approve chat flow.
+use crate::approvals;
+use crate::policy;
+use crate::runner;
+// Native Telegram Bot API client, group archive, voice transcription, and tap-to-approve chat flow.
 //
-//   CARL_TELEGRAM_BOT_TOKEN   bot token (required for --telegram)
+// Reads telegram config from carl.json (tokenEnv, allowFrom, homeChat, groups) with env overrides:
+//   CARL_TELEGRAM_BOT_TOKEN   bot token
 //   CARL_TELEGRAM_API_BASE    API base URL (default https://api.telegram.org)
-//   CARL_ALLOWED_CHAT_IDS     comma-separated chat ids; strict: an empty list allows nobody
+//   CARL_ALLOWED_CHAT_IDS     comma-separated chat ids
 
 pub fn token() -> String {
-    util::env_or("CARL_TELEGRAM_BOT_TOKEN", "")
+    config::telegram_token()
 }
 
 pub fn api_base() -> String {
@@ -20,27 +27,126 @@ pub fn api_base() -> String {
 }
 
 pub fn allowed_count() -> i64 {
-    let mut n: i64 = 0;
-    for part in util::env_or("CARL_ALLOWED_CHAT_IDS", "").split(",") {
-        if util::is_chat_id(util::trim(part.clone())) {
-            n = n + 1;
-        }
+    let mut n = config::telegram_allow_from().len() as i64;
+    let groups = config::telegram_groups_json();
+    let gn = util::jarr_len(groups);
+    if gn > 0 {
+        n = n + gn;
     }
     n
 }
 
-// Strict allowlist: exact id match only; no wildcard, and an empty list allows nobody.
+fn find_group_json(chat_id: String) -> String {
+    let groups = config::telegram_groups_json();
+    let gn = util::jarr_len(groups.clone());
+    let mut i: i64 = 0;
+    while i < gn {
+        let g = util::jarr_item(groups.clone(), i);
+        if util::js(g.clone(), "chat") == chat_id {
+            return g;
+        }
+        i = i + 1;
+    }
+    ""
+}
+
+// Strict allowlist: exact id match against CARL_ALLOWED_CHAT_IDS, telegram.allowFrom, or telegram.groups[].chat.
 pub fn chat_allowed(chat_id: String) -> bool {
     if !util::is_chat_id(chat_id.clone()) {
         return false;
     }
-    let mut ok = false;
-    for part in util::env_or("CARL_ALLOWED_CHAT_IDS", "").split(",") {
-        if util::trim(part.clone()) == chat_id {
-            ok = true;
+    for id in config::telegram_allow_from() {
+        if id == chat_id {
+            return true;
         }
     }
-    ok
+    !find_group_json(chat_id).is_empty()
+}
+
+fn archive_group_message(chat_id: String, msg_id: i64, from_id: String, from_name: String, text: String) {
+    let gdir = std::path::join(std::path::join(config::carl_home(), "groups"), chat_id);
+    let _ = std::fs::create_dir_all(gdir.clone());
+    let file = std::path::join(gdir, "messages.jsonl");
+    let line = format!(
+        "{{\"at\":{},\"id\":{},\"from_id\":{},\"from_name\":{},\"text\":{}}}\n",
+        util::jq(util::iso_now()), msg_id, util::jq(from_id), util::jq(from_name), util::jq(text)
+    );
+    let mut existing = String::new();
+    if std::fs::is_file(file.clone()) {
+        let r = std::fs::read_to_string(file.clone());
+        if r.is_ok() {
+            existing = r.unwrap();
+            if (existing.len() as i64) > 2097152 {
+                let start = (existing.len() as i64) - 1048576;
+                let cut = existing.slice(start, existing.len() as i64);
+                let nl = cut.find("\n");
+                existing = if nl >= 0 { cut.slice(nl + 1, cut.len() as i64) } else { cut };
+            }
+        }
+    }
+    let _ = util::write_private(file, format!("{}{}", existing, line));
+}
+
+fn group_member_name(group_json: String, from_id: String, fallback: String) -> String {
+    let members = util::jsub(group_json, "members");
+    if members != "null" && members.starts_with("{") {
+        let m = util::js(members, from_id);
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    if !fallback.is_empty() {
+        return fallback;
+    }
+    "member"
+}
+
+fn is_group_addressed(msg: String, text: String) -> bool {
+    let trimmed = util::trim(text.clone());
+    if trimmed.starts_with("/") {
+        return true;
+    }
+    let reply = util::jsub(msg, "reply_to_message");
+    if reply != "null" && reply.starts_with("{") {
+        let rfrom = util::jsub(reply, "from");
+        if util::jtrue(rfrom, "is_bot") {
+            return true;
+        }
+    }
+    let bot_name = util::trim(config::config_str("name")).to_lower();
+    if !bot_name.is_empty() {
+        let lower = trimmed.to_lower();
+        if lower.starts_with(format!("{} ", bot_name))
+            || lower.starts_with(format!("{},", bot_name))
+            || lower.starts_with(format!("{}:", bot_name))
+            || lower.contains(format!("@{}", bot_name))
+            || lower == bot_name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn download_telegram_file(file_id: String, out_path: String) -> bool {
+    let resp = api("getFile", format!("{{\"file_id\":{}}}", util::jq(file_id)), 20000);
+    if resp.is_empty() || !util::jtrue(resp.clone(), "ok") {
+        return false;
+    }
+    let fpath = util::js(util::jsub(resp, "result"), "file_path");
+    if fpath.is_empty() {
+        return false;
+    }
+    let url = format!("{}/file/bot{}/{}", api_base(), token(), fpath);
+    let mut args: Vec<String> = Vec::new();
+    args.push("-fsSL");
+    args.push("--max-time");
+    args.push("30");
+    args.push("-o");
+    args.push(out_path);
+    args.push(url);
+    let r = std::process::run_timeout("/usr/bin/curl", args, "", 35000);
+    r.ok
 }
 
 // Calls a Bot API method. Returns the response body, or "" on a transport or API failure.
@@ -296,24 +402,72 @@ fn answer_message(chat_id: String, text: String) {
 }
 
 fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
-    let chat_id = util::js(util::jsub(msg.clone(), "chat"), "id");
+    let chat_obj = util::jsub(msg.clone(), "chat");
+    let chat_id = util::js(chat_obj.clone(), "id");
+    let chat_type = util::js(chat_obj, "type");
     if !chat_allowed(chat_id.clone()) {
         // No reply: an unlisted chat learns nothing about the bot.
-        util::note(format!("ignored a message from chat {} (not in CARL_ALLOWED_CHAT_IDS)", chat_id));
+        util::note(format!("ignored a message from chat {} (not in allowlist)", chat_id));
         return;
     }
-    let text = util::trim(util::js(msg, "text"));
+    let msg_id = util::ji(msg.clone(), "message_id", 0);
+    let from_obj = util::jsub(msg.clone(), "from");
+    let from_id = util::js(from_obj.clone(), "id");
+    let from_first = util::js(from_obj, "first_name");
+
+    let mut text = util::trim(util::js(msg.clone(), "text"));
+    if text.is_empty() {
+        text = util::trim(util::js(msg.clone(), "caption"));
+    }
+    if text.is_empty() && ultravox::enabled() {
+        let voice = util::jsub(msg.clone(), "voice");
+        let audio = util::jsub(msg.clone(), "audio");
+        let mut fid = String::new();
+        let mut ext = "ogg";
+        if voice != "null" && voice.starts_with("{") {
+            fid = util::js(voice, "file_id");
+        } else if audio != "null" && audio.starts_with("{") {
+            fid = util::js(audio, "file_id");
+            ext = "m4a";
+        }
+        if !fid.is_empty() {
+            let mdir = std::path::join(config::carl_home(), "media");
+            let _ = std::fs::create_dir_all(mdir.clone());
+            let mpath = std::path::join(mdir, format!("{}-{}.{}", chat_id, msg_id, ext));
+            if download_telegram_file(fid, mpath.clone()) {
+                text = ultravox::voice_note(mpath);
+            }
+        }
+    }
     if text.is_empty() {
         return;
     }
+
+    let group_json = find_group_json(chat_id.clone());
+    if !group_json.is_empty() || chat_type == "group" || chat_type == "supergroup" {
+        let who = group_member_name(group_json, from_id, from_first);
+        archive_group_message(chat_id.clone(), msg_id, util::js(util::jsub(msg.clone(), "from"), "id"), who.clone(), text.clone());
+        if !is_group_addressed(msg.clone(), text.clone()) {
+            return;
+        }
+        if !text.starts_with("/") {
+            text = format!("[from {} #{}]\n{}", who, msg_id, text);
+        }
+    }
+
     let word = command_word(text.clone());
     if word == "/run" {
         handle_run(chat_id, command_rest(text), lock);
         return;
     }
     if word == "/status" {
-        let st = format!("Carl {} (Clack native) · pending approvals: {} · schedules: {}", util::version(), approvals::pending_count(), schedules::count());
+        let st = format!("Carl {} (Clack native) · model: {} · pending approvals: {} · schedules: {}", util::version(), runner::model(), approvals::pending_count(), schedules::count());
         let _ = send_message(chat_id, st, "");
+        return;
+    }
+    if word == "/model" {
+        let cur = runner::model();
+        let _ = send_message(chat_id, if cur.is_empty() { "No model configured." } else { format!("Active model: {}", cur) }, "");
         return;
     }
     if word == "/schedules" {
@@ -324,7 +478,7 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
         let _ = send_message(chat_id.clone(), if gate::stop("telegram", chat_id) > 0 { "Stopped." } else { "Nothing is running here." }, "");
         return;
     }
-    if word == "/new" {
+    if word == "/new" || word == "/compact" {
         let _ = send_message(chat_id, "Started a fresh conversation.", "");
         return;
     }
@@ -338,11 +492,7 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
         let _ = send_message(chat_id, format!("{} (risk {}): {}", util::js(d.clone(), "decision"), util::ji(d.clone(), "risk", 0), util::js(d, "reason")), "");
         return;
     }
-    if word == "/start" {
-        let _ = send_message(chat_id, help_text(), "");
-        return;
-    }
-    if word == "/help" {
+    if word == "/start" || word == "/help" {
         let _ = send_message(chat_id, help_text(), "");
         return;
     }
@@ -352,15 +502,23 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
 fn handle_callback(cb: String, lock: i64) {
     let cb_id = util::js(cb.clone(), "id");
     let data = util::js(cb.clone(), "data");
+    let from_id = util::js(util::jsub(cb.clone(), "from"), "id");
     let m = util::jsub(cb, "message");
-    let chat_id = util::js(util::jsub(m.clone(), "chat"), "id");
-    let message_id = util::ji(m, "message_id", 0);
+    let chat_obj = util::jsub(m.clone(), "chat");
+    let chat_id = util::js(chat_obj.clone(), "id");
+    let chat_type = util::js(chat_obj, "type");
+    let message_id = util::ji(m.clone(), "message_id", 0);
+    let orig_text = util::js(m, "text");
     if !chat_allowed(chat_id.clone()) {
-        util::note(format!("ignored a button tap from chat {} (not in CARL_ALLOWED_CHAT_IDS)", chat_id));
+        util::note(format!("ignored a button tap from chat {} (not in allowlist)", chat_id));
         let _ = answer_callback_query(cb_id, "Not authorized.", true);
         return;
     }
+    if compat::handle_decision_callback(cb_id.clone(), chat_id.clone(), chat_type, message_id, orig_text, from_id, data.clone()) {
+        return;
+    }
     let colon = data.find(":");
+
     if colon < 0 {
         let _ = answer_callback_query(cb_id, "Unknown action.", true);
         return;
@@ -525,13 +683,27 @@ pub fn run_once(lock: i64) -> i64 {
 pub fn poll_forever(arg: i64) -> i64 {
     let wait = util::clamp_i64(util::env_i64("CARL_TELEGRAM_POLL_TIMEOUT_SECS", 25), 0, 50);
     let mut backoff_ms: i64 = 1000;
+    let mut connected = false;
     let mut lanes = open_lanes();
+    let me = api("getMe", "{}", 10000);
+    if !me.is_empty() && util::jtrue(me, "ok") {
+        connected = true;
+        compat::set_telegram_status("connected", "");
+    }
     while true {
         let n = poll_cycle(arg, wait, &mut lanes);
         if n < 0 {
+            if connected || backoff_ms == 1000 {
+                compat::set_telegram_status("retrying", "telegram getUpdates failed");
+            }
+            connected = false;
             std::time::sleep_ms(backoff_ms);
             backoff_ms = util::clamp_i64(backoff_ms * 2, 1000, 30000);
         } else {
+            if !connected {
+                connected = true;
+                compat::set_telegram_status("connected", "");
+            }
             backoff_ms = 1000;
         }
     }
@@ -540,6 +712,9 @@ pub fn poll_forever(arg: i64) -> i64 {
 
 #[test]
 fn test_allowlist_is_strict() {
+    let tmp = std::path::join(std::env::temp_dir(), format!("carl-tg-allow-{}", std::time::monotonic_ns()));
+    let _ = std::fs::create_dir_all(tmp.clone());
+    std::env::set_var("CARL_HOME", tmp.clone());
     std::env::set_var("CARL_ALLOWED_CHAT_IDS", "4242, -1009");
     assert!(chat_allowed("4242"));
     assert!(chat_allowed("-1009"));
@@ -551,6 +726,8 @@ fn test_allowlist_is_strict() {
     std::env::set_var("CARL_ALLOWED_CHAT_IDS", "");
     assert!(!chat_allowed("4242"));
     assert_eq!(allowed_count(), 0);
+    let _ = std::fs::remove_dir_all(tmp);
+    std::env::set_var("CARL_HOME", "");
 }
 
 #[test]

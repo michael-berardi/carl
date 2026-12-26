@@ -60,9 +60,7 @@ fn write_if_missing(path: String, content: String, private: bool) -> bool {
     std::fs::write_atomic(path, content).is_ok()
 }
 
-// Loads KEY=VALUE entries from ~/.carl/.env into process env without overwriting existing env vars.
-pub fn load_env_file() {
-    let p = env_file();
+fn load_dotenv_path(p: String) {
     if !std::fs::is_file(p.clone()) {
         return;
     }
@@ -88,6 +86,88 @@ pub fn load_env_file() {
             std::env::set_var(k, v);
         }
     }
+}
+
+fn read_dotenv_key(p: String, want: String) -> String {
+    if !std::fs::is_file(p.clone()) {
+        return "";
+    }
+    let r = std::fs::read_to_string(p);
+    if r.is_err() {
+        return "";
+    }
+    for raw in r.unwrap().split("\n") {
+        let line = util::trim(raw.clone());
+        if line.is_empty() || line.starts_with("#") {
+            continue;
+        }
+        let eq = line.find("=");
+        if eq <= 0 {
+            continue;
+        }
+        let k = util::trim(line.slice(0, eq));
+        if k == want {
+            let mut v = util::trim(line.slice(eq + 1, line.len()));
+            if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+                v = v.slice(1, v.len() - 1);
+            }
+            return v;
+        }
+    }
+    ""
+}
+
+// Loads KEY=VALUE entries from ~/.carl/.env and configured envFiles[] without overwriting existing env vars.
+pub fn load_env_file() {
+    load_dotenv_path(env_file());
+    let ef = util::jsub(read_config_text(), "envFiles");
+    let n = util::jarr_len(ef.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(ef.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let p = util::expand_tilde(j.as_str());
+                if !p.is_empty() {
+                    load_dotenv_path(p);
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Looks up a secret by env name: process env first, then ~/.carl/.env, then configured envFiles[].
+pub fn secret(key: String) -> String {
+    if key.is_empty() {
+        return "";
+    }
+    let ev = util::env_or(key.clone(), "");
+    if !ev.is_empty() {
+        return ev;
+    }
+    let v1 = read_dotenv_key(env_file(), key.clone());
+    if !v1.is_empty() {
+        return v1;
+    }
+    let ef = util::jsub(read_config_text(), "envFiles");
+    let n = util::jarr_len(ef.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(ef.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let v = read_dotenv_key(util::expand_tilde(j.as_str()), key.clone());
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ""
 }
 
 pub fn read_config_text() -> String {
@@ -158,6 +238,194 @@ pub fn api_port() -> i64 {
         return flat_p;
     }
     8642
+}
+
+pub fn agents() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let arr = util::jsub(read_config_text(), "agents");
+    let n = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(arr.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let p = util::expand_tilde(util::trim(j.as_str()));
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn telegram_token() -> String {
+    let env_tok = util::env_or("CARL_TELEGRAM_BOT_TOKEN", "");
+    if !env_tok.is_empty() {
+        return env_tok;
+    }
+    let tg = util::jsub(read_config_text(), "telegram");
+    if tg == "null" || !tg.starts_with("{") {
+        return "";
+    }
+    let tok_env = util::js(tg.clone(), "tokenEnv");
+    if !tok_env.is_empty() {
+        let v = secret(tok_env);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    let direct = util::js(tg, "token");
+    if !direct.is_empty() {
+        return direct;
+    }
+    secret("TELEGRAM_BOT_TOKEN")
+}
+
+pub fn telegram_enabled() -> bool {
+    let tg = util::jsub(read_config_text(), "telegram");
+    if tg != "null" && tg.starts_with("{") {
+        if util::jfalse(tg.clone(), "enabled") {
+            return false;
+        }
+        if util::jtrue(tg, "enabled") {
+            return !telegram_token().is_empty();
+        }
+        return !telegram_token().is_empty();
+    }
+    !util::env_or("CARL_TELEGRAM_BOT_TOKEN", "").is_empty()
+}
+
+pub fn telegram_allow_from() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in util::env_or("CARL_ALLOWED_CHAT_IDS", "").split(",") {
+        let s = util::trim(part.clone());
+        if util::is_chat_id(s.clone()) {
+            out.push(s);
+        }
+    }
+    let tg = util::jsub(read_config_text(), "telegram");
+    if tg != "null" && tg.starts_with("{") {
+        let arr = util::jsub(tg, "allowFrom");
+        let n = util::jarr_len(arr.clone());
+        let mut i: i64 = 0;
+        while i < n {
+            let parsed = std::json::parse(util::jarr_item(arr.clone(), i));
+            if parsed.is_ok() {
+                let j: Json = parsed.unwrap();
+                let s = if j.is_str() { util::trim(j.as_str()) } else if j.is_int() { format!("{}", j.as_i64()) } else { String::new() };
+                if util::is_chat_id(s.clone()) {
+                    out.push(s);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+pub fn telegram_groups_json() -> String {
+    let tg = util::jsub(read_config_text(), "telegram");
+    if tg == "null" || !tg.starts_with("{") {
+        return "[]";
+    }
+    let g = util::jsub(tg, "groups");
+    if util::jarr_len(g.clone()) >= 0 {
+        return g;
+    }
+    "[]"
+}
+
+pub fn telegram_home_chat() -> String {
+    let tg = util::jsub(read_config_text(), "telegram");
+    if tg != "null" && tg.starts_with("{") {
+        let h = util::js(tg, "homeChat");
+        if util::is_chat_id(h.clone()) {
+            return h;
+        }
+    }
+    let allow = telegram_allow_from();
+    if allow.len() > 0 {
+        return allow[0].clone();
+    }
+    ""
+}
+
+pub fn thinking() -> String {
+    let t = config_str("thinking");
+    if !t.is_empty() {
+        return t;
+    }
+    config_str("effort")
+}
+
+pub fn claude_config_dirs() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let cl = util::jsub(read_config_text(), "claude");
+    if cl == "null" || !cl.starts_with("{") {
+        return out;
+    }
+    let dirs = util::jsub(cl, "configDirs");
+    let n = util::jarr_len(dirs.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(dirs.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let p = util::expand_tilde(util::trim(j.as_str()));
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn context_files() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let arr = util::jsub(read_config_text(), "contextFiles");
+    let n = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(arr.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() {
+                let p = util::expand_tilde(util::trim(j.as_str()));
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn model_guidance_for(model_name: String) -> String {
+    if model_name.is_empty() {
+        return "";
+    }
+    let lower = model_name.to_lower();
+    let arr = util::jsub(read_config_text(), "modelGuidance");
+    let n = util::jarr_len(arr.clone());
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    while i < n {
+        let item = util::jarr_item(arr.clone(), i);
+        let pat = util::js(item.clone(), "match").to_lower();
+        let txt = util::js(item, "text");
+        if !pat.is_empty() && !txt.is_empty() && lower.contains(pat) {
+            out = if out.is_empty() { txt } else { format!("{}\n\n{}", out, txt) };
+        }
+        i = i + 1;
+    }
+    out
 }
 
 pub fn fallbacks_json() -> String {

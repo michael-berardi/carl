@@ -5,6 +5,12 @@ use crate::portal;
 use crate::schedules;
 use crate::sandbox;
 use crate::gate;
+use crate::compat;
+use crate::hooks;
+use crate::approvals;
+use crate::policy;
+use crate::runner;
+use crate::telegram;
 // Native multi-threaded HTTP gateway.
 //
 //   GET  /health                 status, version, uptime, pending approvals (no auth)
@@ -288,7 +294,7 @@ fn health_body() -> String {
         uptime = 0;
     }
     let mut auth = "false";
-    if !util::env_or("CARL_API_TOKEN", "").is_empty() {
+    if !config::api_key().is_empty() {
         auth = "true";
     }
     let mut tg = "false";
@@ -339,7 +345,7 @@ fn handle_connection(fd: i64, lock: i64) {
         std::net::close(fd);
         return;
     }
-    if path == "/health" {
+    if path == "/health" || path == "/v1/health" {
         if method == "GET" {
             std::sync::mutex_lock(lock);
             let h = health_body();
@@ -351,12 +357,95 @@ fn handle_connection(fd: i64, lock: i64) {
         std::net::close(fd);
         return;
     }
+    if path.starts_with("/v1/hooks/") {
+        if method != "POST" {
+            respond(fd, 405, error_body("invalid_request_error", "use POST"));
+            std::net::close(fd);
+            return;
+        }
+        let hname = path.slice(10, path.len() as i64);
+        let is_auth = authorized(head.clone());
+        let hres = hooks::handle_hook(hname, head, body, is_auth);
+        respond(fd, util::ji(hres.clone(), "http", 500), util::js(hres, "body"));
+        std::net::close(fd);
+        return;
+    }
     // Auth comes before routing detail so an unauthenticated caller learns nothing more.
     if !authorized(head) {
         respond(fd, 401, error_body("authentication_error", "missing or invalid bearer token"));
         std::net::close(fd);
         return;
     }
+    if path == "/health/detailed" {
+        std::sync::mutex_lock(lock);
+        let h = health_body();
+        std::sync::mutex_unlock(lock);
+        respond(fd, 200, h);
+        std::net::close(fd);
+        return;
+    }
+    if path == "/v1/models" {
+        let m = runner::model();
+        let data = if m.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"carl\"}}]", util::jq(m))
+        };
+        respond(fd, 200, format!("{{\"object\":\"list\",\"data\":{}}}", data));
+        std::net::close(fd);
+        return;
+    }
+    if path == "/v1/capabilities" {
+        respond(fd, 200, format!("{{\"ok\":true,\"name\":\"carl\",\"version\":{},\"runtime\":\"clack\"}}", util::jq(util::version())));
+        std::net::close(fd);
+        return;
+    }
+    if path == "/v1/toolsets" {
+        respond(fd, 200, "{\"toolsets\":[]}");
+        std::net::close(fd);
+        return;
+    }
+    if path == "/v1/skills" {
+        respond(fd, 200, "{\"skills\":[]}");
+        std::net::close(fd);
+        return;
+    }
+    if path == "/api/jobs" && method == "GET" {
+        respond(fd, 200, schedules::portal_list_json());
+        std::net::close(fd);
+        return;
+    }
+    if path.starts_with("/api/jobs/") && method == "POST" {
+        let rest = path.slice(10, path.len() as i64);
+        let slash = rest.find("/");
+        if slash > 0 {
+            let jid = rest.slice(0, slash);
+            let action = rest.slice(slash + 1, rest.len() as i64);
+            let mut ok = false;
+            if action == "pause" { ok = schedules::set_enabled(jid, false); }
+            else if action == "resume" { ok = schedules::set_enabled(jid, true); }
+            else if action == "run" { ok = schedules::run_by_id(jid); }
+            if ok {
+                respond(fd, 200, "{\"ok\":true}");
+            } else {
+                respond(fd, 404, error_body("not_found", "schedule not found or unknown action"));
+            }
+            std::net::close(fd);
+            return;
+        }
+    }
+    if path == "/api/model/options" && method == "GET" {
+        let m = runner::model();
+        respond(fd, 200, format!("{{\"current\":{},\"fallbacks\":{}}}", util::jq(m), config::fallbacks_json()));
+        std::net::close(fd);
+        return;
+    }
+    if path == "/api/sessions" && method == "GET" {
+        respond(fd, 200, "{\"sessions\":[]}");
+        std::net::close(fd);
+        return;
+    }
+
     if portal::queue_turn(fd, method.clone(), path.clone(), body.clone()) {
         return;
     }
@@ -408,6 +497,62 @@ fn dispatch_v1(fd: i64, method: String, path: String, body: String, lock: i64) {
     } else { handle_approval_decide(fd, body, lock); }
 }
 
+fn parent_watchdog_loop(parent_pid: i64) -> i64 {
+    while true {
+        std::time::sleep_ms(2000);
+        let mut args: Vec<String> = Vec::new();
+        args.push("-c");
+        args.push(format!("kill -0 {} 2>/dev/null", parent_pid));
+        let r = std::process::run_timeout("/bin/sh", args, "", 3000);
+        if !r.ok {
+            compat::write_current_state(false, "parent_exited");
+            std::process::exit(0);
+        }
+    }
+    0
+}
+
+fn subagent_supervisor_loop(idx: i64) -> i64 {
+    let agents = config::agents();
+    if idx < 0 || (idx as usize) >= agents.len() {
+        return 0;
+    }
+    let home = agents[idx as usize].clone();
+    let self_bin = util::self_bin_canonical();
+    let parent_pid = util::self_pid();
+    let mut backoff_ms: i64 = 2000;
+    while true {
+        let mut args: Vec<String> = Vec::new();
+        // BSD /usr/bin/env requires -u flags BEFORE NAME=VALUE assignments.
+        for uvar in "CARL_PORT,CARL_HOST,CARL_API_TOKEN,CARL_API_KEY,CARL_TELEGRAM_BOT_TOKEN,TELEGRAM_BOT_TOKEN,CARL_ALLOWED_CHAT_IDS,CARL_ACTIVE_PORT,CARL_TG_STATE,CARL_TG_ERR,CARL_TG_UPDATED_AT,CARL_START_CENTISECS,CARL_SELF_PID".split(",") {
+            args.push("-u");
+            args.push(uvar);
+        }
+        args.push(format!("CARL_HOME={}", home));
+        args.push(format!("CARL_STATE_DIR={}", std::path::join(home.clone(), "state")));
+        args.push("CARL_SUBAGENT=1");
+        if parent_pid > 1 {
+            args.push(format!("CARL_PARENT_PID={}", parent_pid));
+        }
+        args.push(self_bin.clone());
+        args.push("gateway");
+        let started = std::time::unix_secs();
+        let h = std::process::pipe_spawn("/usr/bin/env", args, "");
+        if h > 0 {
+            std::process::pipe_close_stdin(h);
+            let _ = std::process::pipe_wait(h);
+        }
+        let lived = std::time::unix_secs() - started;
+        if lived >= 30 {
+            backoff_ms = 2000;
+        }
+        config::append_log("warn", format!("subagent {} exited after {}s; restarting in {}ms", home, lived, backoff_ms));
+        std::time::sleep_ms(backoff_ms);
+        backoff_ms = util::clamp_i64(backoff_ms * 2, 2000, 30000);
+    }
+    0
+}
+
 // Worker thread: `arg` packs the listener fd and the shared mutex id.
 fn worker(arg: i64) -> i64 {
     let listener = arg / 4096;
@@ -434,7 +579,7 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         return 2;
     }
     if !util::is_loopback(host.clone()) {
-        if util::env_or("CARL_API_TOKEN", "").is_empty() {
+        if config::api_key().is_empty() {
             util::note(format!("refusing to bind {} without CARL_API_TOKEN: a non-loopback gateway must require a bearer token", host));
             return 2;
         }
@@ -498,6 +643,22 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         return 0;
     }
 
+    compat::init_start_time();
+    let ppid = util::env_i64("CARL_PARENT_PID", 0);
+    if ppid > 1 {
+        let _ = std::thread::spawn(parent_watchdog_loop, ppid);
+    }
+    if compat::enabled() {
+        let _ = std::thread::spawn(compat::heartbeat_loop, 0);
+    }
+    if util::env_or("CARL_SUBAGENT", "") != "1" {
+        let sub_count = config::agents().len() as i64;
+        let mut si: i64 = 0;
+        while si < sub_count {
+            let _ = std::thread::spawn(subagent_supervisor_loop, si);
+            si = si + 1;
+        }
+    }
     gate::sweep();
     let queue = std::sync::channel_new();
     std::env::set_var("CARL_TURN_QUEUE", format!("{}", queue));

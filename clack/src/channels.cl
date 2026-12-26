@@ -2,6 +2,7 @@
 
 use crate::util;
 use crate::telegram;
+use crate::config;
 
 fn send_slack(target: String, text: String) -> String {
     let tok = util::env_or("CARL_SLACK_BOT_TOKEN", "");
@@ -68,14 +69,21 @@ pub fn send_to(spec: String, text: String) -> String {
     }
     if chan == "telegram" {
         if telegram::token().is_empty() {
-            return "{\"ok\":false,\"channel\":\"telegram\",\"error\":\"CARL_TELEGRAM_BOT_TOKEN is not set\"}";
+            return "{\"ok\":false,\"channel\":\"telegram\",\"error\":\"Telegram bot token is not set\"}";
         }
-        let ok = telegram::send_message(target, text, "");
+        let mut chat = target;
+        if chat.starts_with("dm:") {
+            chat = chat.slice(3, chat.len() as i64);
+        } else if chat.starts_with("group:") {
+            chat = chat.slice(6, chat.len() as i64);
+        }
+        let ok = telegram::send_message(chat, text, "");
         if ok {
             return "{\"ok\":true,\"channel\":\"telegram\"}";
         }
         return "{\"ok\":false,\"channel\":\"telegram\",\"error\":\"telegram sendMessage failed\"}";
     }
+
     if chan == "slack" {
         return send_slack(target, text);
     }
@@ -83,6 +91,24 @@ pub fn send_to(spec: String, text: String) -> String {
         return send_discord(target, text);
     }
     format!("{{\"ok\":false,\"error\":{}}}", util::jq(format!("unsupported channel '{}'", chan)))
+}
+
+pub fn send_target(target: String, text: String) -> String {
+    let t = util::trim(target);
+    if t.is_empty() || t == "none" {
+        return "{\"ok\":true,\"skipped\":true}";
+    }
+    if t == "home" {
+        let hc = config::telegram_home_chat();
+        if hc.is_empty() {
+            return "{\"ok\":false,\"error\":\"no telegram homeChat configured\"}";
+        }
+        return send_to(format!("telegram:{}", hc), text);
+    }
+    if util::is_chat_id(t.clone()) {
+        return send_to(format!("telegram:{}", t), text);
+    }
+    send_to(t, text)
 }
 
 pub fn cmd_send(args: Vec<String>) -> i64 {
