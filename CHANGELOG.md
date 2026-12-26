@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.0.32 (2026-12-25)
+
+- Rebuilt on Clack 0.10.0. The commands work as before.
+- Align `gauss-harness` dependency with **Gauss v2.1.40**.
+
 ## 1.0.31 (2026-12-25)
 
 - Align `gauss-harness` dependency with **Gauss v2.1.38** (native Gauss: Antigravity ACP MCP tool guide, run-level USAP defaults and tilde path expansion, `usap_hub` help/aliases and `usap_subagents` shorthand, and ACP `configOptions` refresh after model switch).
