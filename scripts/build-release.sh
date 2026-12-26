@@ -4,7 +4,7 @@
 # release whose installer does not match its archive never gets out. Release only what this script built:
 #   scripts/build-release.sh && gh release create v<version> dist/release/*
 # Environment: NOTARYTOOL_PROFILE (a notarytool keychain profile), CLACK_BIN, CODESIGN_IDENTITY (default: the
-# Developer ID Application identity in the keychain), SKIP_LINUX=1 (trial without Docker), ALLOW_UNSIGNED=1
+# Developer ID Application identity in the keychain), SKIP_LINUX=1 (trial without Linux), ALLOW_UNSIGNED=1
 # (a local trial build). Neither trial setting is ever for a release.
 set -eu
 cd "$(dirname "$0")/.."
@@ -49,7 +49,7 @@ if strings -a "$BIN" | grep -qF "$HOME"; then die "the binary contains the path 
 
 ARCHIVE="$NAME-$VERSION-macos-arm64.tar.gz"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$OUT/$ARCHIVE" -C "$WORK/stage" "$NAME"
-# Linux, for both CPUs, built and tested in a container.
+# Linux, for both CPUs, built and tested in a Linux container.
 if [ "${SKIP_LINUX:-}" != 1 ]; then
   scripts/build-linux.sh "$WORK/linux"
   for arch in arm64 x86_64; do
@@ -74,7 +74,13 @@ if ! trial "$PWD/$OUT" || ! trial "$PWD/$OUT"; then cat "$WORK/log" >&2; die "in
 cp "$OUT"/* "$WORK/bad/"; printf x >> "$WORK/bad/$ARCHIVE"
 if trial "$WORK/bad"; then die "install.sh accepted a changed archive"; fi
 if [ "${SKIP_LINUX:-}" != 1 ]; then
-  docker run --rm -v "$PWD/$OUT:/release:ro" -e CARL_RELEASE_BASE=file:///release alpine:3.20 sh -euc \
+  # Linack on a Mac when it is installed, else Docker. LINUX_RUNNER=docker or linack chooses.
+  RUNNER="${LINUX_RUNNER:-}"
+  if [ -z "$RUNNER" ]; then
+    RUNNER=docker
+    if [ "$(uname -s)" = Darwin ] && command -v linack >/dev/null 2>&1; then RUNNER=linack; fi
+  fi
+  "$RUNNER" run --rm -v "$PWD/$OUT:/release:ro" -e CARL_RELEASE_BASE=file:///release alpine:3.20 sh -euc \
     'apk add -q --no-cache curl; sh /release/install.sh >/dev/null; [ "$("$HOME/.local/bin/'"$NAME"'" --version)" = "'"$NAME $VERSION"'" ]' ||
     die "install.sh cannot install this release on Linux"
 fi
