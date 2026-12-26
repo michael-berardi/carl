@@ -2,6 +2,13 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.1.0 (2026-12-26)
+
+- Carl is now one native program written in Clack 0.10.0. The Node.js gateway (`carl.tar.gz`) is removed and no longer released.
+- Removed with the gateway: Slack and Discord conversations (sending stays), group rules and archive, voice notes and attachments, MCP servers and extensions, fallback models, social posting to a platform, cron-style schedules, webhooks that run the agent, the daily update check and automatic installs.
+- A gateway installation cannot update itself to this release. Stop it and run the install command; settings in `~/.carl` stay. Rewrite cron schedules as intervals (`every 30m`), because a cron expression is read as one hour.
+- Releases have Linux builds for arm64 and x86_64.
+
 ## 1.0.32 (2026-12-25)
 
 - Rebuilt on Clack 0.10.0. The commands work as before.

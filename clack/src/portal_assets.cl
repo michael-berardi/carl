@@ -1,4 +1,4 @@
-// Auto-generated from src/portal/static/* by scripts/sync-portal-assets.py.
+// Auto-generated from portal/* by scripts/sync-portal-assets.py.
 // Byte-for-byte identical Carl Web App PWA assets compiled into the native binary.
 
 pub fn index_html() -> String {

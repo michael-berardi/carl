@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.0.32"
+check "clack.toml version" "$toml_version" "1.1.0"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -605,7 +605,7 @@ done
 html="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/")"
 contains "GET / serves web portal" "$html" "<!doctype html>"
 st_json="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/v1/status")"
-contains "GET /v1/status returns version" "$st_json" '"version":"1.0.32"'
+contains "GET /v1/status returns version" "$st_json" '"version":"'"$toml_version"'"'
 sched_json="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/v1/schedules")"
 contains "GET /v1/schedules returns array" "$sched_json" '['
 css="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/app.css")"
@@ -619,7 +619,7 @@ contains "GET /manifest.webmanifest serves PWA manifest" "$mf" "standalone"
 sw="$(curl -fsS "http://127.0.0.1:$PORTAL_PORT/sw.js")"
 contains "GET /sw.js serves service worker" "$sw" "carl-shell"
 cst="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/status")"
-contains "GET /carl/status returns version" "$cst" '"version":"1.0.32"'
+contains "GET /carl/status returns version" "$cst" '"version":"'"$toml_version"'"'
 contains "GET /carl/status returns telegram object" "$cst" '"telegram":'
 contains "GET /carl/status returns api port" "$cst" '"api":{"state":"ok"'
 cpsy="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/psyche")"
@@ -877,46 +877,7 @@ else
   echo "  no Gauss with --tool-gate here: the check against a real Gauss was skipped (set CARL_TEST_GAUSS)"
 fi
 
-# ---- 6. Benchmarks vs Node ----
-echo "--- benchmarks (carl --version vs node bin/carl --version)"
-NODE_CARL="$ROOT/bin/carl"
-if command -v node >/dev/null 2>&1 && [ -x "$NODE_CARL" ] && "$NODE_CARL" --version >/dev/null 2>&1; then
-  bench_ms() { python3 -c 'import subprocess,sys,time
-runs=int(sys.argv[1]); cmd=sys.argv[2:]
-for _ in range(3): subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-ts=[]
-for _ in range(runs):
-    t=time.perf_counter(); subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); ts.append((time.perf_counter()-t)*1000)
-ts.sort(); print("%.2f" % ts[len(ts)//2])' "$@"; }
-  rss_kb() {
-    if /usr/bin/time -l true >/dev/null 2>&1; then /usr/bin/time -l "$@" 2>&1 >/dev/null | awk '/maximum resident set size/ {printf "%d", $1/1024}'
-    else /usr/bin/time -v "$@" 2>&1 >/dev/null | awk -F: '/Maximum resident set size/ {gsub(/ /,"",$2); printf "%d", $2}'; fi
-  }
-  size_of() { stat -f '%z' "$1" 2>/dev/null || stat -c '%s' "$1"; }
-  C_MS="$(bench_ms 30 "$BIN" --version)"; N_MS="$(bench_ms 15 "$NODE_CARL" --version)"
-  C_RSS="$(rss_kb "$BIN" --version)"; N_RSS="$(rss_kb "$NODE_CARL" --version)"
-  # bin/carl needs the Node runtime executable; compare against the real one, not a version-manager shim.
-  NODE_EXE="$(node -p 'require("fs").realpathSync(process.execPath)')"
-  # Some Node builds are a small launcher plus a libnode shared library; count both as the runtime.
-  C_SIZE="$(size_of "$BIN")"; N_SIZE="$(size_of "$NODE_EXE")"; N_PARTS="node executable"
-  for lib in "$(dirname "$NODE_EXE")"/../lib/libnode*; do
-    if [ -f "$lib" ] && [ ! -L "$lib" ]; then N_SIZE=$((N_SIZE + $(size_of "$lib"))); N_PARTS="node executable + $(basename "$lib")"; fi
-  done
-  printf "  %-26s %14s %14s %10s\n" "metric" "carl" "node bin/carl" "node/clack"
-  printf "  %-26s %14s %14s %9sx\n" "startup median (ms)" "$C_MS" "$N_MS" "$(python3 -c "print('%.1f' % ($N_MS/max($C_MS,0.01)))")"
-  printf "  %-26s %14s %14s %9sx\n" "peak RSS (KiB)" "$C_RSS" "$N_RSS" "$(python3 -c "print('%.1f' % ($N_RSS/max($C_RSS,1)))")"
-  printf "  %-26s %14s %14s %9sx\n" "binary size (bytes)" "$C_SIZE" "$N_SIZE" "$(python3 -c "print('%.1f' % ($N_SIZE/max($C_SIZE,1)))")"
-  echo "  (binary size compares the carl executable with the Node runtime bin/carl requires: $N_PARTS;"
-  echo "   startup and RSS are medians/peaks of '--version' on this machine, not a workload benchmark)"
-  printf '{"command":"--version","startup_ms":{"carl_clack":%s,"node":%s},"peak_rss_kib":{"carl_clack":%s,"node":%s},"binary_bytes":{"carl_clack":%s,"node_runtime":%s,"node_runtime_parts":"%s"}}\n' \
-    "$C_MS" "$N_MS" "$C_RSS" "$N_RSS" "$C_SIZE" "$N_SIZE" "$N_PARTS" >"$HERE/build/benchmark.json"
-  if python3 -c "import sys; sys.exit(0 if $C_MS < $N_MS else 1)"; then pass "startup: carl ${C_MS} ms < node ${N_MS} ms"; else fail "startup" "clack $C_MS ms vs node $N_MS ms"; fi
-  if [ "$C_RSS" -gt 0 ] && [ "$C_RSS" -lt "$N_RSS" ]; then pass "peak RSS: carl ${C_RSS} KiB < node ${N_RSS} KiB"; else fail "peak RSS" "clack $C_RSS vs node $N_RSS"; fi
-  if [ "$C_SIZE" -lt "$N_SIZE" ]; then pass "binary size: carl ${C_SIZE} B < node runtime ${N_SIZE} B"; else fail "binary size" "clack $C_SIZE vs node $N_SIZE"; fi
-else
-  echo "  node or bin/carl not runnable here: benchmark comparison skipped"
-  pass "benchmarks skipped (no Node baseline available)"
-fi
+# ---- Native binary ----
 if otool -L "$BIN" 2>/dev/null | grep -qi 'node'; then fail "binary links Node"; else pass "binary has no Node dependency"; fi
 
 echo

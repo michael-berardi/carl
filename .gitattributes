@@ -1,0 +1,3 @@
+*.cl linguist-language=C
+portal/** linguist-vendored
+clack/src/portal_assets.cl linguist-generated

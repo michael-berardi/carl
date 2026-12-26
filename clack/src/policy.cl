@@ -7,7 +7,7 @@
 //
 // shell.cl first splits the text into the commands that will really run; the rules below judge those. A command that starts
 // another one (env, xargs, find -exec, sh -c, ssh) is judged by what it starts, and what cannot be seen (a variable as the
-// command, code on standard input) asks. src/guard.ts is the same guard for the TypeScript gateway.
+// command, code on standard input) asks. 
 //
 // guard.mode "strict" in carl.json turns the question around: only a fixed list of read-only commands runs without a tap.
 
@@ -2844,7 +2844,7 @@ fn strict(ctx: &Ctx, s: &Script) -> Verdict {
 
 // ---- The operator's rules in carl.json ----
 
-// The text operator rules are matched against, as in src/guard.ts: without quotes and backslashes.
+// The text operator rules are matched against: without quotes and backslashes.
 fn normalise(command: String) -> String {
     let t = command.replace("\\\n", " ").replace("\"", "").replace("'", "").replace("${IFS}", " ").replace("$IFS", " ");
     let parts = t.split("\\\\");
@@ -3043,7 +3043,7 @@ fn expect(want: i64, commands: Vec<String>) {
     }
 }
 
-// Every shell case of test/guard.test.ts. The last list has six that the TypeScript guard only asks about: a download piped
+// Shell cases carried over from the earlier guard. The last list has six it only asked about: a download piped
 // into a shell, code for a shell that can be read here and is catastrophic, and a find that empties the home folder.
 #[test]
 fn test_same_cases_as_the_typescript_guard() {

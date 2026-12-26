@@ -1,13 +1,13 @@
-# Carl — Native Clack Sources (`1.0.32`)
+# Carl — Native Clack Sources (`1.1.0`)
 
-This directory contains the native [Clack 0.10.0](https://github.com/michael-berardi/clack) implementation of **Carl `1.0.32`**: a single compiled binary (`~1 MB`) with zero Node.js runtime, strict contract verification (`clack verify --strict`), and the embedded framework-free Carl Web App PWA.
+This directory contains the native [Clack 0.10.0](https://github.com/michael-berardi/clack) implementation of **Carl `1.1.0`**: a single compiled binary (`~1 MB`) with zero Node.js runtime, strict contract verification (`clack verify --strict`), and the embedded framework-free Carl Web App PWA.
 
 Like Carl itself, it is **private, free, and neutral**: zero hardcoded model or provider defaults, zero private names, and zero telemetry.
 
 ## Build, Verify, and Test
 
 ```sh
-python3 scripts/sync-portal-assets.py   # sync embedded Web App PWA from src/portal/static/
+python3 scripts/sync-portal-assets.py   # sync embedded Web App PWA from portal/
 clack verify --strict .                 # 372 proved, 975 runtime checked, 0 unproved, 0 unsafe
 clack test .                            # 45 native unit tests
 clack build --release -o clack/build/carl .

@@ -1,8 +1,9 @@
-node_modules
 *.log
+build/
 .carl-test-*/
+.linux-build.*/
 .steak-pi/
 COMMIT
 dist/
-
+dist-release/
 .clack-out/

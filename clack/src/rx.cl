@@ -1,6 +1,6 @@
 // Regular expressions for the operator's own guard rules (guard.hardline, guard.dangerous).
 //
-// They are written for the JavaScript engine of the TypeScript gateway, so this one knows the same everyday syntax: classes,
+// They are written for the regular expression syntax of earlier Carl releases, so this one knows the same everyday syntax: classes,
 // \b \d \w \s and their opposites, groups, lookahead, {m,n} and lazy quantifiers. Case never matters. What it does not know
 // (lookbehind, back references, named groups) is an error the caller must act on: a rule that silently matches nothing would
 // switch a protection off.
