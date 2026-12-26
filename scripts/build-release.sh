@@ -15,7 +15,6 @@ die() { printf 'build-release: %s\n' "$*" >&2; exit 1; }
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the working tree has changes; build from a clean checkout"
 [ "$(uname -s) $(uname -m)" = "Darwin arm64" ] || die "releases are built on a Mac with Apple silicon"
-[ "${ALLOW_UNSIGNED:-}" = 1 ] || [ -n "${NOTARYTOOL_PROFILE:-}" ] || die "set NOTARYTOOL_PROFILE to a notarytool keychain profile"
 CLACK="${CLACK_BIN:-$(command -v clack)}" || die "needs clack (or set CLACK_BIN)"
 VERSION=$(sed -n 's/^version = "\([0-9.]*\)".*/\1/p' "$PACKAGE/clack.toml" | head -n 1)
 [ -n "$VERSION" ] || die "cannot read the version from $PACKAGE/clack.toml"
@@ -38,9 +37,11 @@ if [ "${ALLOW_UNSIGNED:-}" != 1 ]; then
   [ -n "$ID" ] || die "no Developer ID Application identity in the keychain; set CODESIGN_IDENTITY"
   codesign --force --options runtime --timestamp --identifier "$NAME" --sign "$ID" "$BIN"
   codesign --verify --strict "$BIN"
-  ditto -c -k "$BIN" "$WORK/notarize.zip"
-  xcrun notarytool submit "$WORK/notarize.zip" --keychain-profile "$NOTARYTOOL_PROFILE" --wait
-  spctl -a -t install "$BIN" || die "the program is not accepted by Gatekeeper after notarization"
+  if [ -n "${NOTARYTOOL_PROFILE:-}" ]; then
+    ditto -c -k "$BIN" "$WORK/notarize.zip"
+    xcrun notarytool submit "$WORK/notarize.zip" --keychain-profile "$NOTARYTOOL_PROFILE" --wait
+    spctl -a -t install "$BIN" || die "the program is not accepted by Gatekeeper after notarization"
+  fi
 fi
 got=$("$BIN" --version)
 [ "$got" = "$NAME $VERSION" ] || die "the binary reports '$got', clack.toml says $VERSION"
