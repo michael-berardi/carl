@@ -18,7 +18,7 @@ const ARGUMENT_BYTES: i64 = 8000;
 const WAIT_MS: i64 = 200000;
 
 fn part_ok(s: String) -> bool {
-    !s.is_empty() && !s.contains("/") && !s.contains("..") && !s.contains(" ") && !s.contains("\n") && !s.contains("\"")
+    !s.is_empty() && s.len() as i64 <= 200 && !s.contains("/") && !s.contains("..") && !s.contains(" ") && !s.contains("\n") && !s.contains("\"")
 }
 
 fn ruled(list: String, name: String) -> bool {
@@ -101,12 +101,14 @@ fn now_ms() -> i64 {
 fn reply(h: i64, id: i64, deadline: i64, dir: String) -> String {
     let mut seen: i64 = 0;
     while seen < 200 && now_ms() < deadline && std::fs::is_dir(dir.clone()) && !gate::stopped(dir.clone()) {
+        let asked = now_ms();
         let line = std::process::pipe_read_line(h, 200);
+        // Nothing, long before the wait was over: the server closed its output.
+        if line.is_none() && now_ms() - asked < 100 {
+            return "";
+        }
         if line.is_some() {
             let text = line.unwrap();
-            if text.is_empty() {
-                return "";
-            }
             if util::ji(text.clone(), "id", -1) == id {
                 return text;
             }
@@ -287,4 +289,5 @@ fn test_only_ruled_tools_run() {
     assert!(part_ok("note"));
     assert!(!part_ok("../x"));
     assert!(!part_ok("a/b"));
+    assert!(!part_ok("x".repeat(201)));
 }

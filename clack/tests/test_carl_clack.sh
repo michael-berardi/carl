@@ -957,6 +957,10 @@ printf '{"mcpServers":{"fake":{"command":"python3","args":["%s"]}}}' "$MC/silent
 mc_at=$SECONDS
 contains "a silent server is given up on" "$(CARL_MCP_TIMEOUT_MS=1500 mc "$BIN mcp-call fake/note '{}'")" "did not answer"
 if [ $((SECONDS - mc_at)) -lt 20 ]; then pass "a silent server does not hold the turn"; else fail "a silent server does not hold the turn"; fi
+printf '{"mcpServers":{"fake":{"command":"false"}}}' >"$MC/mcp.json"
+mc_at=$SECONDS
+contains "a server that ends at once is reported" "$(mc "$BIN mcp-call fake/note '{}'")" "did not answer"
+if [ $((SECONDS - mc_at)) -lt 20 ]; then pass "a server that ends at once is not waited for"; else fail "a server that ends at once is not waited for"; fi
 contains "oversized arguments are refused" "$(mc "$BIN mcp-call fake/note \"{\\\"a\\\":\\\"\$(printf %09000d 0)\\\"}\"")" "longer than 8000 bytes"
 contains "mcp-call outside a turn is refused" "$(CARL_HOME="$MC" CARL_STATE_DIR="$MC/state" "$BIN" mcp-call fake/note '{}' 2>&1)" "only an agent that Carl is running"
 
