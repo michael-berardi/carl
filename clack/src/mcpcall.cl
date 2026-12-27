@@ -86,7 +86,7 @@ pub fn guidance(me: String) -> String {
     if names.is_empty() {
         return "";
     }
-    format!("MCP servers ({}): you have no mcp_call function. Where instructions say mcp_call({{\"tool\": \"server/name\", \"arguments\": {{...}}}}), run this shell command instead: {} mcp-call server/name '<arguments as JSON>'. It is the only way to these tools; do not use a server's own command-line program in its place.", names, me)
+    format!("MCP servers ({}): you have no mcp_call function. Where instructions say mcp_call({{\"tool\": \"server/name\", \"arguments\": {{...}}}}), run this shell command instead: {} mcp-call server/name '<arguments as JSON>'. It is the only way to these tools; do not use a server's own command-line program in its place. Write each call as one plain command with the program path spelled out as above: a variable, loop or substitution needs the user's approval and is refused when nobody can be asked. A missing or wrong argument is named in the error.", names, me)
 }
 
 fn failed(message: String) -> String {

@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.3 — 2026-12-26
+
+- The agent is told to write each `carl mcp-call` as one plain command. A path held in a variable needed approval, so unattended hooks stopped at their first call.
+
 ## 1.2.2 — 2026-12-26
 
 - `carl mcp-call <server>/<tool>` lets the agent of a turn use a server named in `trustedMcp`. Carl starts the server as its own child and runs only tools that `guard.allowTools` covers (`guard.operatorTools` too while you are in the chat). Native Gauss has no MCP of its own, so hooks and schedules had lost these tools.
