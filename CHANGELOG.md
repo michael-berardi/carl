@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.1 — 2026-12-26
+
+- `carl send -t telegram:<chat> --json` now returns Hermes-compatible delivery receipts (`success`, `ok`, `platform`, `chat_id`, `message_id`, `message_ids`), chunks messages over 4,000 bytes, fails closed when Telegram returns no positive `message_id`, and appends `v:1` delivery records (with sanitized `ULTRABOT_LOG_*` provenance, flattened button labels, and secret masking) to `hermes.jsonl` whenever compatibility mode, `ULTRABOT_LOG_SOURCE`, or `CARL_MESSAGE_LOG_DIR` is configured.
+
 ## 1.2.0 — 2026-12-26
 
 - Native Clack parity for multi-agent supervision (`agents`), config-driven Telegram (`allowFrom`, `homeChat`, `groups` + member archive, voice transcription via local audio control binary), inbound webhooks (`POST /v1/hooks/<name>` with Bearer or HMAC-SHA256 verification and deduplication), feedback feed polling (`builtin: "feedback"`), external work/stop command execution, 5-field cron schedules with `deferUnless`/`skipUnless`/`onlyIfOutput`/`unsandboxed` and lossless field preservation, and optional host-compatibility state heartbeats and decision callbacks.

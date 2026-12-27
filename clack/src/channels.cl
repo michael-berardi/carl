@@ -12,12 +12,12 @@ fn send_slack(target: String, text: String) -> String {
         let body = format!("{{\"text\":{}}}", util::jq(text));
         let r = std::http::request("POST", url, util::json_headers(""), body, 15000);
         if r.ok && r.status >= 200 && r.status < 300 {
-            return "{\"ok\":true,\"channel\":\"slack\"}";
+            return "{\"ok\":true,\"success\":true,\"channel\":\"slack\"}";
         }
-        return format!("{{\"ok\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
+        return format!("{{\"ok\":false,\"success\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
     }
     if tok.is_empty() {
-        return "{\"ok\":false,\"channel\":\"slack\",\"error\":\"CARL_SLACK_BOT_TOKEN is not set\"}";
+        return "{\"ok\":false,\"success\":false,\"channel\":\"slack\",\"error\":\"CARL_SLACK_BOT_TOKEN is not set\"}";
     }
     let api_base = util::env_or("CARL_SLACK_API_BASE", "https://slack.com/api");
     let url = format!("{}/chat.postMessage", api_base);
@@ -25,10 +25,10 @@ fn send_slack(target: String, text: String) -> String {
     let body = format!("{{\"channel\":{},\"text\":{}}}", util::jq(target), util::jq(text));
     let r = std::http::request("POST", url, hdr, body, 15000);
     if r.ok && r.status >= 200 && r.status < 300 && util::jtrue(r.body.clone(), "ok") {
-        return "{\"ok\":true,\"channel\":\"slack\"}";
+        return "{\"ok\":true,\"success\":true,\"channel\":\"slack\"}";
     }
     let err = util::http_failure(r.error, r.status, util::js(r.body, "error"));
-    format!("{{\"ok\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(err))
+    format!("{{\"ok\":false,\"success\":false,\"channel\":\"slack\",\"error\":{}}}", util::jq(err))
 }
 
 fn send_discord(target: String, text: String) -> String {
@@ -39,12 +39,12 @@ fn send_discord(target: String, text: String) -> String {
         let body = format!("{{\"content\":{}}}", util::jq(text));
         let r = std::http::request("POST", url, util::json_headers(""), body, 15000);
         if r.ok && r.status >= 200 && r.status < 300 {
-            return "{\"ok\":true,\"channel\":\"discord\"}";
+            return "{\"ok\":true,\"success\":true,\"channel\":\"discord\"}";
         }
-        return format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
+        return format!("{{\"ok\":false,\"success\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, "")));
     }
     if tok.is_empty() {
-        return "{\"ok\":false,\"channel\":\"discord\",\"error\":\"CARL_DISCORD_BOT_TOKEN is not set\"}";
+        return "{\"ok\":false,\"success\":false,\"channel\":\"discord\",\"error\":\"CARL_DISCORD_BOT_TOKEN is not set\"}";
     }
     let api_base = util::env_or("CARL_DISCORD_API_BASE", "https://discord.com/api/v10");
     let url = format!("{}/channels/{}/messages", api_base, target);
@@ -52,24 +52,80 @@ fn send_discord(target: String, text: String) -> String {
     let body = format!("{{\"content\":{}}}", util::jq(text));
     let r = std::http::request("POST", url, hdr, body, 15000);
     if r.ok && r.status >= 200 && r.status < 300 {
-        return "{\"ok\":true,\"channel\":\"discord\"}";
+        return "{\"ok\":true,\"success\":true,\"channel\":\"discord\"}";
     }
-    format!("{{\"ok\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, util::js(r.body, "message"))))
+    format!("{{\"ok\":false,\"success\":false,\"channel\":\"discord\",\"error\":{}}}", util::jq(util::http_failure(r.error, r.status, util::js(r.body, "message"))))
+}
+
+fn send_telegram_chunked(chat: String, text: String) -> String {
+    if (text.len() as i64) <= 4000 {
+        return telegram::send_message_detailed(chat, text, "");
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let part = util::truncate_utf8(rest.clone(), 4000);
+        if part.is_empty() {
+            break;
+        }
+        let plen = part.len() as i64;
+        chunks.push(part);
+        rest = rest.slice(plen, rest.len() as i64);
+    }
+    let total = chunks.len() as i64;
+    let mut first_id: i64 = 0;
+    let mut sent_count: i64 = 0;
+    let mut ids_json = String::new();
+    for part in chunks {
+        let res = telegram::send_message_detailed(chat.clone(), part, "");
+        if !util::jtrue(res.clone(), "ok") {
+            if sent_count > 0 {
+                let raw_err = util::js(res, "error");
+                let low = raw_err.to_lower();
+                let safe_err = if low.contains("could not be reached") || low.contains("no connection") || low.contains("cannot run") {
+                    "connection lost before remaining part"
+                } else {
+                    raw_err
+                };
+                let err = format!("partial delivery ({} of {}): {}", sent_count, total, safe_err);
+                return format!(
+                    "{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"partial_success\":true,\"message_ids\":[{}],\"error\":{}}}",
+                    util::jq(chat), ids_json, util::jq(err)
+                );
+            }
+            return res;
+        }
+        let mid = util::ji(res, "message_id", 0);
+        if first_id == 0 {
+            first_id = mid;
+            ids_json = format!("{}", mid);
+        } else {
+            ids_json = format!("{},{}", ids_json, mid);
+        }
+        sent_count = sent_count + 1;
+    }
+    if first_id <= 0 {
+        return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":\"telegram sendMessage returned no message_id\"}}", util::jq(chat));
+    }
+    format!(
+        "{{\"ok\":true,\"success\":true,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"message_id\":{},\"message_ids\":[{}]}}",
+        util::jq(chat), first_id, ids_json
+    )
 }
 
 pub fn send_to(spec: String, text: String) -> String {
     let colon = spec.find(":");
     if colon <= 0 {
-        return "{\"ok\":false,\"error\":\"target must be <channel>:<id> (telegram:, slack:, discord:)\"}";
+        return "{\"ok\":false,\"success\":false,\"error\":\"target must be <channel>:<id> (telegram:, slack:, discord:)\"}";
     }
     let chan = spec.slice(0, colon).to_lower();
     let target = spec.slice(colon + 1, spec.len());
     if target.is_empty() {
-        return "{\"ok\":false,\"error\":\"missing channel target id\"}";
+        return "{\"ok\":false,\"success\":false,\"error\":\"missing channel target id\"}";
     }
     if chan == "telegram" {
         if telegram::token().is_empty() {
-            return "{\"ok\":false,\"channel\":\"telegram\",\"error\":\"Telegram bot token is not set\"}";
+            return "{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"error\":\"Telegram bot token is not set\"}";
         }
         let mut chat = target;
         if chat.starts_with("dm:") {
@@ -77,11 +133,7 @@ pub fn send_to(spec: String, text: String) -> String {
         } else if chat.starts_with("group:") {
             chat = chat.slice(6, chat.len() as i64);
         }
-        let ok = telegram::send_message(chat, text, "");
-        if ok {
-            return "{\"ok\":true,\"channel\":\"telegram\"}";
-        }
-        return "{\"ok\":false,\"channel\":\"telegram\",\"error\":\"telegram sendMessage failed\"}";
+        return send_telegram_chunked(chat, text);
     }
 
     if chan == "slack" {
@@ -90,7 +142,7 @@ pub fn send_to(spec: String, text: String) -> String {
     if chan == "discord" {
         return send_discord(target, text);
     }
-    format!("{{\"ok\":false,\"error\":{}}}", util::jq(format!("unsupported channel '{}'", chan)))
+    format!("{{\"ok\":false,\"success\":false,\"error\":{}}}", util::jq(format!("unsupported channel '{}'", chan)))
 }
 
 pub fn send_target(target: String, text: String) -> String {
@@ -138,7 +190,12 @@ pub fn cmd_send(args: Vec<String>) -> i64 {
     if as_json {
         println!("{}", res);
     } else if ok {
-        println!("sent via {}", util::js(res, "channel"));
+        let mid = util::ji(res.clone(), "message_id", 0);
+        if mid > 0 {
+            println!("sent (message {})", mid);
+        } else {
+            println!("sent via {}", util::js(res, "channel"));
+        }
     } else {
         util::note(util::js(res, "error"));
     }

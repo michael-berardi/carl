@@ -194,16 +194,80 @@ pub fn ask_for_agent(chat_id: String, req: String) -> bool {
     send_message(chat_id, card, keyboard)
 }
 
-pub fn send_message(chat_id: String, text: String, reply_markup: String) -> bool {
+fn is_pre_request_connect_error(err: String) -> bool {
+    let low = err.to_lower();
+    low.contains("couldn't connect")
+        || low.contains("could not connect")
+        || low.contains("connection refused")
+        || low.contains("failed to connect")
+        || low.contains("could not resolve")
+        || low.contains("couldn't resolve")
+        || low.contains("no route to host")
+        || low.contains("network is unreachable")
+}
+
+pub fn send_message_detailed(chat_id: String, text: String, reply_markup: String) -> String {
     if !util::is_chat_id(chat_id.clone()) {
-        return false;
+        return "{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"error\":\"invalid telegram chat id\"}";
+    }
+    let tok = token();
+    if tok.is_empty() {
+        return "{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"error\":\"Telegram bot token is not set\"}";
     }
     let body_text = util::truncate_utf8(text, 4000);
     let mut body = format!("{{\"chat_id\":{},\"text\":{}}}", chat_id, util::jq(body_text.clone()));
     if !reply_markup.is_empty() {
-        body = format!("{{\"chat_id\":{},\"text\":{},\"reply_markup\":{}}}", chat_id, util::jq(body_text), reply_markup);
+        body = format!("{{\"chat_id\":{},\"text\":{},\"reply_markup\":{}}}", chat_id, util::jq(body_text.clone()), reply_markup.clone());
     }
-    !api("sendMessage", body, 20000).is_empty()
+    let url = format!("{}/bot{}/sendMessage", api_base(), tok);
+    let r = std::http::request("POST", url, "{\"Content-Type\":\"application/json\"}", body, 20000);
+    if !r.ok {
+        let raw_err = util::redact(r.error, tok);
+        if is_pre_request_connect_error(raw_err.clone()) {
+            let err = format!("could not be reached (no connection): {}", raw_err);
+            util::note(format!("telegram sendMessage failed: {}", err));
+            compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, 0, "failed", err.clone());
+            return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":{}}}", util::jq(chat_id), util::jq(err));
+        }
+        util::note(format!("telegram sendMessage outcome unknown: {}", raw_err));
+        compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, 0, "unknown", raw_err.clone());
+        return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":{}}}", util::jq(chat_id), util::jq(raw_err));
+    }
+    if r.status >= 400 && r.status < 500 {
+        let desc = util::js(r.body.clone(), "description");
+        let err = if !desc.is_empty() {
+            util::redact(desc, tok)
+        } else {
+            util::redact(util::http_failure(r.error, r.status, ""), tok)
+        };
+        util::note(format!("telegram sendMessage refused: {}", err));
+        compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, 0, "failed", err.clone());
+        return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":{}}}", util::jq(chat_id), util::jq(err));
+    }
+    if r.status != 200 || !util::jtrue(r.body.clone(), "ok") {
+        let desc = util::js(r.body.clone(), "description");
+        let err = util::redact(util::http_failure(r.error, r.status, desc), tok);
+        util::note(format!("telegram sendMessage outcome unknown: {}", err));
+        compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, 0, "unknown", err.clone());
+        return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":{}}}", util::jq(chat_id), util::jq(err));
+    }
+    let res = util::jsub(r.body, "result");
+    let mid = util::ji(res, "message_id", 0);
+    if mid <= 0 {
+        let err = "telegram sendMessage returned no message_id";
+        util::note(err);
+        compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, 0, "unknown", err);
+        return format!("{{\"ok\":false,\"success\":false,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"error\":{}}}", util::jq(chat_id), util::jq(err));
+    }
+    compat::record_telegram_delivery(chat_id.clone(), body_text, reply_markup, mid, "delivered", "");
+    format!(
+        "{{\"ok\":true,\"success\":true,\"platform\":\"telegram\",\"channel\":\"telegram\",\"chat_id\":{},\"message_id\":{},\"message_ids\":[{}]}}",
+        util::jq(chat_id), mid, mid
+    )
+}
+
+pub fn send_message(chat_id: String, text: String, reply_markup: String) -> bool {
+    util::jtrue(send_message_detailed(chat_id, text, reply_markup), "ok")
 }
 
 pub fn edit_message_text(chat_id: String, message_id: i64, text: String) -> bool {
