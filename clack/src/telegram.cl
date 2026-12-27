@@ -153,7 +153,9 @@ fn download_telegram_file(file_id: String, out_path: String) -> bool {
 fn api(method: String, body: String, timeout_ms: i64) -> String {
     let tok = token();
     let url = format!("{}/bot{}/{}", api_base(), tok, method);
-    let r = std::http::request("POST", url, "{\"Content-Type\":\"application/json\"}", body, timeout_ms);
+    let connect_ms = if timeout_ms > 0 && timeout_ms < 10000 { timeout_ms } else { 10000 };
+    let opts = format!("{{\"timeout_ms\":{},\"connect_timeout_ms\":{}}}", timeout_ms, connect_ms);
+    let r = std::http::send("POST", url, "{\"Content-Type\":\"application/json\"}", body, opts);
     if !r.ok {
         util::note(format!("telegram {} failed: {}", method, util::redact(r.error, tok)));
         return "";
@@ -743,11 +745,30 @@ pub fn run_once(lock: i64) -> i64 {
     0
 }
 
+// Poll timeout for the next getUpdates call: use a fast non-blocking probe (timeout=0)
+// whenever disconnected or immediately after a transient failure so recovery takes
+// milliseconds instead of blocking for a full long-poll window.
+fn next_poll_wait(connected: bool, consecutive_failures: i64, normal_wait: i64) -> i64 {
+    if !connected || consecutive_failures > 0 { 0 } else { normal_wait }
+}
+
+// Report "retrying" once a real connectivity problem is confirmed: immediately when never
+// connected, or on the second consecutive failure after a transient long-poll timeout fails
+// its immediate timeout=0 probe.
+fn should_report_retrying(connected: bool, consecutive_failures: i64, reported_retrying: bool) -> bool {
+    if reported_retrying {
+        return false;
+    }
+    !connected || consecutive_failures >= 2
+}
+
 // Long-polls forever. Thread entry point: `arg` is the shared mutex id.
 pub fn poll_forever(arg: i64) -> i64 {
     let wait = util::clamp_i64(util::env_i64("CARL_TELEGRAM_POLL_TIMEOUT_SECS", 25), 0, 50);
     let mut backoff_ms: i64 = 1000;
     let mut connected = false;
+    let mut reported_retrying = false;
+    let mut consecutive_failures: i64 = 0;
     let mut lanes = open_lanes();
     let me = api("getMe", "{}", 10000);
     if !me.is_empty() && util::jtrue(me, "ok") {
@@ -755,20 +776,30 @@ pub fn poll_forever(arg: i64) -> i64 {
         compat::set_telegram_status("connected", "");
     }
     while true {
-        let n = poll_cycle(arg, wait, &mut lanes);
+        let cycle_wait = next_poll_wait(connected, consecutive_failures, wait);
+        let n = poll_cycle(arg, cycle_wait, &mut lanes);
         if n < 0 {
-            if connected || backoff_ms == 1000 {
+            consecutive_failures = consecutive_failures + 1;
+            if should_report_retrying(connected, consecutive_failures, reported_retrying) {
                 compat::set_telegram_status("retrying", "telegram getUpdates failed");
+                reported_retrying = true;
+                connected = false;
             }
-            connected = false;
-            std::time::sleep_ms(backoff_ms);
-            backoff_ms = util::clamp_i64(backoff_ms * 2, 1000, 30000);
+            if connected && consecutive_failures == 1 {
+                // One transient long-poll timeout: verify immediately with a fast timeout=0 probe.
+                std::time::sleep_ms(500);
+            } else {
+                std::time::sleep_ms(backoff_ms);
+                backoff_ms = util::clamp_i64(backoff_ms * 2, 1000, 30000);
+            }
         } else {
-            if !connected {
+            consecutive_failures = 0;
+            backoff_ms = 1000;
+            if !connected || reported_retrying {
                 connected = true;
+                reported_retrying = false;
                 compat::set_telegram_status("connected", "");
             }
-            backoff_ms = 1000;
         }
     }
     0
@@ -825,4 +856,18 @@ fn test_keyboard_and_command_parsing() {
     assert_eq!(command_rest("/run   echo hi "), "echo hi");
     assert_eq!(command_rest("/run"), "");
     assert_eq!(command_word("hello there"), "hello");
+}
+
+#[test]
+fn test_transient_poll_recovery_policy() {
+    assert_eq!(next_poll_wait(true, 0, 25), 25);
+    // One transient timeout while connected stays connected and probes immediately with timeout=0.
+    assert!(!should_report_retrying(true, 1, false));
+    assert_eq!(next_poll_wait(true, 1, 25), 0);
+    // A second consecutive failure confirms an outage and reports retrying once.
+    assert!(should_report_retrying(true, 2, false));
+    assert!(!should_report_retrying(false, 3, true));
+    // While disconnected, retries stay non-blocking (timeout=0) for fast recovery.
+    assert_eq!(next_poll_wait(false, 2, 25), 0);
+    assert!(should_report_retrying(false, 1, false));
 }

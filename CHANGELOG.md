@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.4 — 2026-12-27
+
+- Telegram `getUpdates` long-polling now sets an explicit 10s connect timeout, verifies a single transient long-poll timeout with an immediate non-blocking (`timeout=0`) probe before reporting `retrying`, and keeps recovery probes non-blocking while disconnected so status flips back to `connected` immediately instead of stalling for 25s.
+
 ## 1.2.3 — 2026-12-26
 
 - The agent is told to write each `carl mcp-call` as one plain command. A path held in a variable needed approval, so unattended hooks stopped at their first call.
