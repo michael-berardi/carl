@@ -8,6 +8,10 @@ A coding agent usually sits in a terminal, so when you walk away from your desk,
 
 Before it deletes a folder, pushes code or deploys, it shows you the command and waits for **Run once** or **Deny**.
 
+## Trusted MCP servers
+
+List a server from `~/.carl/mcp.json` in `trustedMcp` and allow its tools by name with `guard.allowTools` (regular expressions over `server/tool`). The agent calls them with `carl mcp-call server/tool '<json>'`. Carl starts the server as its own child for each call. Tools no rule covers are refused; `guard.operatorTools` adds tools while you are in the chat.
+
 ## Install
 
 You need macOS 14 or newer on Apple silicon, or Linux on arm64 or x86_64. The first line installs [Gauss](https://github.com/michael-berardi/gauss), the coding agent that Carl puts to work:

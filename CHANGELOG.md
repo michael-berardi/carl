@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.2 — 2026-12-26
+
+- `carl mcp-call <server>/<tool>` lets the agent of a turn use a server named in `trustedMcp`. Carl starts the server as its own child and runs only tools that `guard.allowTools` covers (`guard.operatorTools` too while you are in the chat). Native Gauss has no MCP of its own, so hooks and schedules had lost these tools.
+- The compatibility state file names the program that is running, also after an update moved the `current` link.
+
 ## 1.2.1 — 2026-12-26
 
 - `carl send -t telegram:<chat> --json` now returns Hermes-compatible delivery receipts (`success`, `ok`, `platform`, `chat_id`, `message_id`, `message_ids`), chunks messages over 4,000 bytes, fails closed when Telegram returns no positive `message_id`, and appends `v:1` delivery records (with sanitized `ULTRABOT_LOG_*` provenance, flattened button labels, and secret masking) to `hermes.jsonl` whenever compatibility mode, `ULTRABOT_LOG_SOURCE`, or `CARL_MESSAGE_LOG_DIR` is configured.

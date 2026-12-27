@@ -18,8 +18,8 @@ if [ "$prompt" = "agent-secrets" ]; then printf 'api=[%s] bot=[%s] secret=[%s]\n
 if [ "$prompt" = "agent-env" ]; then env | sed -nE 's/^(MY_KEY|MY_BOT|CARL_GATE[A-Z_]*)=.*/\1/p' | tr '\n' ' '; env | grep -c agent-runs; exit 0; fi
 if [ "$prompt" = "agent-works" ]; then sh -c 'sleep 47.25 & wait'; echo "FINISHED"; exit 0; fi
 case "$prompt" in
-  "agent-runs: "*)
-    command="${prompt#agent-runs: }"
+  *"agent-runs: "*)
+    command="${prompt#*agent-runs: }"
     if [ -z "$gate" ]; then echo "NO GATE"; /bin/sh -c "$command"; exit 0; fi
     if why="$("$gate" tool-gate bash "$command" "$PWD" 2>&1)"; then
       printf 'RAN [%s]\n' "$(/bin/sh -c "$command" 2>&1 </dev/null)"

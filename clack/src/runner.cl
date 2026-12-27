@@ -9,6 +9,7 @@ use crate::gate;
 use crate::sandbox;
 use crate::portal;
 use crate::config;
+use crate::mcpcall;
 
 fn find_on_path(name: String) -> String {
     let path = util::env_or("PATH", "");
@@ -171,6 +172,7 @@ fn run_watched(args: Vec<String>, dir: String, timeout_ms: i64, channel: String,
             portal::keep_alive(fd);
             told = now;
         }
+        mcpcall::serve(dir.clone(), !channel.is_empty());
         if !channel.is_empty() {
             open = gate::pump(dir.clone(), channel.clone(), target.clone(), fd, open);
         }
@@ -278,6 +280,10 @@ fn run_turn_single(prompt: String, chosen: String, channel: String, target: Stri
     let guidance = config::model_guidance_for(chosen.clone());
     if !guidance.is_empty() {
         full_prompt = if full_prompt.is_empty() { guidance } else { format!("{}\n\n{}", full_prompt, guidance) };
+    }
+    let reach = mcpcall::guidance(me.clone());
+    if !reach.is_empty() {
+        full_prompt = if full_prompt.is_empty() { reach } else { format!("{}\n\n{}", full_prompt, reach) };
     }
     if full_prompt.is_empty() {
         full_prompt = prompt;

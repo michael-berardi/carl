@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.1"
+check "clack.toml version" "$toml_version" "1.2.2"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -933,6 +933,26 @@ fi
 
 # ---- Native binary ----
 if otool -L "$BIN" 2>/dev/null | grep -qi 'node'; then fail "binary links Node"; else pass "binary has no Node dependency"; fi
+
+echo "--- mcp-call"
+MC="$TMP/mcp"; mkdir -p "$MC"
+cat >"$MC/server.py" <<'PY'
+import json, os, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("id") == 1: print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), flush=True)
+    if m.get("id") == 2:
+        said = "served %s for parent %s" % (m["params"]["name"], os.getppid())
+        print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": said}]}}), flush=True)
+PY
+printf '{"trustedMcp":["fake"],"guard":{"allowTools":[["^fake/note$","x"]]}}' >"$MC/carl.json"
+printf '{"mcpServers":{"fake":{"command":"python3","args":["%s"]}}}' "$MC/server.py" >"$MC/mcp.json"
+mc() { CARL_HOME="$MC" CARL_STATE_DIR="$MC/state" "$BIN" ask "agent-runs: $1" 2>&1; }
+out="$(mc "$BIN mcp-call fake/note '{}'; echo; ps -o ppid= -p \$(ps -o ppid= -p \$\$)")"
+contains "an agent reaches a trusted server through Carl" "$out" "served note for parent "
+contains "a tool no guard rule covers is refused" "$(mc "$BIN mcp-call fake/approve '{}'")" "fake/approve is not allowed here"
+contains "a server outside trustedMcp is refused" "$(mc "$BIN mcp-call other/note '{}'")" "other is not in trustedMcp"
+contains "mcp-call outside a turn is refused" "$(CARL_HOME="$MC" CARL_STATE_DIR="$MC/state" "$BIN" mcp-call fake/note '{}' 2>&1)" "only an agent that Carl is running"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

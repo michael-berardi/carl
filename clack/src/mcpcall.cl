@@ -1,0 +1,266 @@
+// `carl mcp-call <server>/<tool> [json]`: how the agent of a turn reaches a trusted MCP server.
+//
+// The command only leaves a request in the folder of its turn. The Carl process that runs the turn starts the server as its
+// own direct child, so a server that checks who started it sees Carl and not a shell of the agent. Only servers named in
+// trustedMcp run, and only tools a guard rule allows: guard.allowTools always, guard.operatorTools while the user is there.
+
+use crate::util;
+use crate::config;
+use crate::gate;
+use crate::rx;
+use crate::sandbox;
+use crate::approvals;
+
+const REPLY_MS: i64 = 60000;
+const WAIT_MS: i64 = 200000;
+
+fn part_ok(s: String) -> bool {
+    !s.is_empty() && !s.contains("/") && !s.contains("..") && !s.contains(" ") && !s.contains("\n") && !s.contains("\"")
+}
+
+fn ruled(list: String, name: String) -> bool {
+    let n = util::jarr_len(list.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let rule = util::jarr_item(list.clone(), i);
+        let parsed = std::json::parse(util::jarr_item(rule, 0));
+        if parsed.is_ok() {
+            let pattern: Json = parsed.unwrap();
+            if pattern.is_str() {
+                let prog = rx::compile(pattern.as_str());
+                if rx::matches(&prog, name.clone()) {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn allowed(cfg: String, name: String, attended: bool) -> bool {
+    let guard = util::jsub(cfg, "guard");
+    ruled(util::jsub(guard.clone(), "allowTools"), name.clone()) || (attended && ruled(util::jsub(guard, "operatorTools"), name))
+}
+
+fn mcp_config() -> String {
+    std::fs::read_to_string(std::path::join(config::carl_home(), "mcp.json")).unwrap_or("")
+}
+
+fn trusted(cfg: String, server: String) -> bool {
+    let list = util::jsub(cfg, "trustedMcp");
+    let n = util::jarr_len(list.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        if util::jarr_item(list.clone(), i) == util::jq(server.clone()) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn server_entry(server: String) -> String {
+    util::jsub(util::jsub(mcp_config(), "mcpServers"), server)
+}
+
+// What the agent is told when at least one trusted server is configured; "" otherwise.
+pub fn guidance(me: String) -> String {
+    let list = util::jsub(config::read_config_text(), "trustedMcp");
+    let n = util::jarr_len(list.clone());
+    let mut names = String::new();
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(list.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            if j.is_str() && server_entry(j.as_str()) != "null" {
+                names = if names.is_empty() { j.as_str() } else { format!("{}, {}", names, j.as_str()) };
+            }
+        }
+        i = i + 1;
+    }
+    if names.is_empty() {
+        return "";
+    }
+    format!("MCP servers ({}): you have no mcp_call function. Where instructions say mcp_call({{\"tool\": \"server/name\", \"arguments\": {{...}}}}), run this shell command instead: {} mcp-call server/name '<arguments as JSON>'. It is the only way to these tools; do not use a server's own command-line program in its place.", names, me)
+}
+
+fn failed(message: String) -> String {
+    format!("{{\"ok\":false,\"text\":{}}}", util::jq(message))
+}
+
+// Reads lines until the reply to request `id`; "" when the server ends or stays silent.
+fn reply(h: i64, id: i64) -> String {
+    let start = std::time::monotonic_ns() / 1000000;
+    let mut seen: i64 = 0;
+    while seen < 200 && std::time::monotonic_ns() / 1000000 - start < REPLY_MS {
+        let line = std::process::pipe_read_line(h, REPLY_MS);
+        if line.is_none() {
+            return "";
+        }
+        let text = line.unwrap();
+        if util::ji(text.clone(), "id", -1) == id {
+            return text;
+        }
+        seen = seen + 1;
+    }
+    ""
+}
+
+fn call(server: String, tool: String, arguments: String) -> String {
+    let entry = server_entry(server.clone());
+    let command = util::js(entry.clone(), "command");
+    if command.is_empty() {
+        return failed(format!("mcp.json has no command for the server {}", server));
+    }
+    let mut args: Vec<String> = Vec::new();
+    for a in sandbox::scrub_args() {
+        args.push(a);
+    }
+    let parsed_env = std::json::parse(util::jsub(entry.clone(), "env"));
+    if parsed_env.is_ok() {
+        let env: Json = parsed_env.unwrap();
+        for key in env.keys() {
+            args.push(format!("{}={}", key.clone(), util::js(util::jsub(entry.clone(), "env"), key)));
+        }
+    }
+    args.push(command);
+    let list = util::jsub(entry, "args");
+    let n = util::jarr_len(list.clone());
+    let mut i: i64 = 0;
+    while i < n {
+        let parsed = std::json::parse(util::jarr_item(list.clone(), i));
+        if parsed.is_ok() {
+            let j: Json = parsed.unwrap();
+            args.push(j.as_str());
+        }
+        i = i + 1;
+    }
+    // env execs the server, so the server keeps this process as its parent.
+    let h = std::process::pipe_spawn("/usr/bin/env", args, "");
+    if h <= 0 {
+        return failed(format!("the server {} could not start", server));
+    }
+    let hello = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"carl\",\"version\":{}}}}}}}\n", util::jq(util::version()));
+    let _ = std::process::pipe_write(h, hello);
+    let mut out = failed(format!("the server {} did not answer", server));
+    if !reply(h, 1).is_empty() {
+        let _ = std::process::pipe_write(h, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        let _ = std::process::pipe_write(h, format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":{},\"arguments\":{}}}}}\n", util::jq(tool), arguments));
+        let answer = reply(h, 2);
+        if !answer.is_empty() {
+            let error = util::jsub(answer.clone(), "error");
+            if error != "null" {
+                out = failed(util::js(error, "message"));
+            } else {
+                let result = util::jsub(answer, "result");
+                let content = util::jsub(result.clone(), "content");
+                let count = util::jarr_len(content.clone());
+                let mut said = String::new();
+                let mut k: i64 = 0;
+                while k < count {
+                    said = format!("{}{}", said, util::js(util::jarr_item(content.clone(), k), "text"));
+                    k = k + 1;
+                }
+                let ok = if util::jtrue(result.clone(), "isError") { "false" } else { "true" };
+                out = format!("{{\"ok\":{},\"text\":{}}}", ok, util::jq(if said.is_empty() { result } else { said }));
+            }
+        }
+    }
+    std::process::pipe_close_stdin(h);
+    std::process::pipe_kill(h);
+    let _ = std::process::pipe_wait(h);
+    out
+}
+
+fn judge(request: String, attended: bool) -> String {
+    let server = util::js(request.clone(), "server");
+    let tool = util::js(request.clone(), "tool");
+    let arguments = util::jsub(request, "arguments");
+    let cfg = config::read_config_text();
+    let name = format!("{}/{}", server, tool);
+    if !part_ok(server.clone()) || !part_ok(tool.clone()) || !arguments.starts_with("{") {
+        return failed("the request is malformed");
+    }
+    if !trusted(cfg.clone(), server.clone()) {
+        return failed(format!("{} is not in trustedMcp in carl.json", server));
+    }
+    if !allowed(cfg, name.clone(), attended) {
+        return failed(format!("{} is not allowed here: no guard rule in carl.json covers it", name));
+    }
+    call(server, tool, arguments)
+}
+
+// Answers every request waiting in a turn's folder. Runs in the Carl process that started the agent.
+pub fn serve(dir: String, attended: bool) {
+    let names = std::fs::read_dir(dir.clone());
+    if names.is_err() {
+        return;
+    }
+    for name in names.unwrap() {
+        if name.ends_with(".call") {
+            let path = std::path::join(dir.clone(), name.clone());
+            let request = std::fs::read_to_string(path.clone()).unwrap_or("");
+            let _ = std::fs::remove_file(path);
+            let out = judge(request, attended);
+            let _ = util::write_private(std::path::join(dir.clone(), name.replace(".call", ".result")), out);
+        }
+    }
+}
+
+pub fn cmd_mcp_call(args: Vec<String>) -> i64 {
+    let n = args.len() as i64;
+    let target = if n > 2 { args[2].clone() } else { String::new() };
+    let pieces = target.split("/");
+    if n > 4 || (pieces.len() as i64) != 2 {
+        eprintln!("usage: carl mcp-call <server>/<tool> ['<arguments as JSON>']");
+        return 2;
+    }
+    let arguments = if n > 3 { util::trim(args[3].clone()) } else { "{}" };
+    if std::json::parse(arguments.clone()).is_err() || !arguments.starts_with("{") {
+        eprintln!("carl mcp-call: the arguments must be one JSON object");
+        return 2;
+    }
+    let dir = gate::own_run();
+    if dir.is_empty() {
+        eprintln!("carl mcp-call: only an agent that Carl is running can call a server this way");
+        return 1;
+    }
+    let id = approvals::random_hex().slice(0, 20);
+    let ask = std::path::join(dir.clone(), format!("{}.call", id));
+    let got = std::path::join(dir.clone(), format!("{}.result", id));
+    let body = format!("{{\"server\":{},\"tool\":{},\"arguments\":{}}}", util::jq(pieces[0].clone()), util::jq(pieces[1].clone()), arguments);
+    if !util::write_private(ask.clone(), body) {
+        eprintln!("carl mcp-call: the request could not be written");
+        return 1;
+    }
+    let start = std::time::monotonic_ns() / 1000000;
+    while std::time::monotonic_ns() / 1000000 - start < WAIT_MS && std::fs::is_dir(dir.clone()) {
+        if std::fs::is_file(got.clone()) {
+            let answer = std::fs::read_to_string(got.clone()).unwrap_or("");
+            if util::jtrue(answer.clone(), "ok") || util::jfalse(answer.clone(), "ok") {
+                let _ = std::fs::remove_file(got);
+                println!("{}", util::js(answer.clone(), "text"));
+                return if util::jtrue(answer, "ok") { 0 } else { 1 };
+            }
+        }
+        std::time::sleep_ms(100);
+    }
+    let _ = std::fs::remove_file(ask);
+    eprintln!("carl mcp-call: Carl did not answer in time");
+    1
+}
+
+#[test]
+fn test_only_ruled_tools_run() {
+    let cfg = "{\"guard\":{\"allowTools\":[[\"^a/(read|note)$\",\"x\"]],\"operatorTools\":[[\"^a/approve$\",\"y\"]]}}";
+    assert!(allowed(cfg, "a/note", false));
+    assert!(!allowed(cfg, "a/approve", false));
+    assert!(allowed(cfg, "a/approve", true));
+    assert!(!allowed(cfg, "a/notes", true));
+    assert!(!allowed("{}", "a/note", true));
+    assert!(part_ok("note"));
+    assert!(!part_ok("../x"));
+    assert!(!part_ok("a/b"));
+}

@@ -52,6 +52,8 @@ fn ensure_start_centisecs() -> i64 {
 
 pub fn init_start_time() {
     let _ = util::self_pid();
+    // Fixed at startup: an update moves the link this program was started by, and the state must name the one running.
+    std::env::set_var("CARL_SELF_BIN", util::self_bin_canonical());
     let _ = ensure_start_centisecs();
 }
 
@@ -96,7 +98,7 @@ pub fn build_state_json(running: bool, exit_reason: String, tg_state: String, tg
     } else {
         util::jq(exit_reason)
     };
-    let bin = util::self_bin_canonical();
+    let bin = util::env_or("CARL_SELF_BIN", util::self_bin_canonical());
     let argv_json = format!("[{},\"gateway\"]", util::jq(bin));
     let tg_upd = util::env_or("CARL_TG_UPDATED_AT", now.clone());
     let tg_eff = if !running { "stopped" } else { tg_state };

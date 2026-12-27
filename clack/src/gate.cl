@@ -65,7 +65,7 @@ fn mac(dir: String, id: String, command: String, allow: bool, reason: String) ->
 }
 
 // The folder of the turn this process belongs to; "" when it belongs to none.
-fn own_run() -> String {
+pub fn own_run() -> String {
     let mut args: Vec<String> = Vec::new ();
     args.push("-c");
     args.push("PATH=/usr/bin:/bin; ps -axo pid=,ppid= | awk -v p=$PPID '{a[$1]=$2} END {while (p > 1 && n++ < 200) {print p; p = a[p]}}'");
