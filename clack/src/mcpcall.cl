@@ -10,8 +10,11 @@ use crate::gate;
 use crate::rx;
 use crate::sandbox;
 use crate::approvals;
+use crate::runner;
 
-const REPLY_MS: i64 = 60000;
+// A call has one deadline of at most 60 s, well below how long mcp-call waits for it.
+// Below what a pipe holds, so writing to a server that stopped reading never blocks.
+const ARGUMENT_BYTES: i64 = 8000;
 const WAIT_MS: i64 = 200000;
 
 fn part_ok(s: String) -> bool {
@@ -90,25 +93,30 @@ fn failed(message: String) -> String {
     format!("{{\"ok\":false,\"text\":{}}}", util::jq(message))
 }
 
-// Reads lines until the reply to request `id`; "" when the server ends or stays silent.
-fn reply(h: i64, id: i64) -> String {
-    let start = std::time::monotonic_ns() / 1000000;
+fn now_ms() -> i64 {
+    std::time::monotonic_ns() / 1000000
+}
+
+// Reads lines until the reply to request `id`; "" when the server ends, stays silent past the deadline, or the turn is over.
+fn reply(h: i64, id: i64, deadline: i64, dir: String) -> String {
     let mut seen: i64 = 0;
-    while seen < 200 && std::time::monotonic_ns() / 1000000 - start < REPLY_MS {
-        let line = std::process::pipe_read_line(h, REPLY_MS);
-        if line.is_none() {
-            return "";
+    while seen < 200 && now_ms() < deadline && std::fs::is_dir(dir.clone()) && !gate::stopped(dir.clone()) {
+        let line = std::process::pipe_read_line(h, 200);
+        if line.is_some() {
+            let text = line.unwrap();
+            if text.is_empty() {
+                return "";
+            }
+            if util::ji(text.clone(), "id", -1) == id {
+                return text;
+            }
+            seen = seen + 1;
         }
-        let text = line.unwrap();
-        if util::ji(text.clone(), "id", -1) == id {
-            return text;
-        }
-        seen = seen + 1;
     }
     ""
 }
 
-fn call(server: String, tool: String, arguments: String) -> String {
+fn call(server: String, tool: String, arguments: String, dir: String) -> String {
     let entry = server_entry(server.clone());
     let command = util::js(entry.clone(), "command");
     if command.is_empty() {
@@ -138,17 +146,20 @@ fn call(server: String, tool: String, arguments: String) -> String {
         i = i + 1;
     }
     // env execs the server, so the server keeps this process as its parent.
+    runner::spawn_lock(true);
     let h = std::process::pipe_spawn("/usr/bin/env", args, "");
+    runner::spawn_lock(false);
+    let deadline = now_ms() + util::clamp_i64(util::env_i64("CARL_MCP_TIMEOUT_MS", 60000), 500, 60000);
     if h <= 0 {
         return failed(format!("the server {} could not start", server));
     }
     let hello = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"carl\",\"version\":{}}}}}}}\n", util::jq(util::version()));
     let _ = std::process::pipe_write(h, hello);
     let mut out = failed(format!("the server {} did not answer", server));
-    if !reply(h, 1).is_empty() {
+    if !reply(h, 1, deadline, dir.clone()).is_empty() {
         let _ = std::process::pipe_write(h, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
         let _ = std::process::pipe_write(h, format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":{},\"arguments\":{}}}}}\n", util::jq(tool), arguments));
-        let answer = reply(h, 2);
+        let answer = reply(h, 2, deadline, dir);
         if !answer.is_empty() {
             let error = util::jsub(answer.clone(), "error");
             if error != "null" {
@@ -168,13 +179,15 @@ fn call(server: String, tool: String, arguments: String) -> String {
             }
         }
     }
+    // pipe_kill also reaps the server, so there is nothing left to wait for.
+    runner::spawn_lock(true);
     std::process::pipe_close_stdin(h);
     std::process::pipe_kill(h);
-    let _ = std::process::pipe_wait(h);
+    runner::spawn_lock(false);
     out
 }
 
-fn judge(request: String, attended: bool) -> String {
+fn judge(request: String, attended: bool, dir: String) -> String {
     let server = util::js(request.clone(), "server");
     let tool = util::js(request.clone(), "tool");
     let arguments = util::jsub(request, "arguments");
@@ -183,16 +196,20 @@ fn judge(request: String, attended: bool) -> String {
     if !part_ok(server.clone()) || !part_ok(tool.clone()) || !arguments.starts_with("{") {
         return failed("the request is malformed");
     }
+    if arguments.len() as i64 > ARGUMENT_BYTES {
+        return failed(format!("the arguments are longer than {} bytes", ARGUMENT_BYTES));
+    }
     if !trusted(cfg.clone(), server.clone()) {
         return failed(format!("{} is not in trustedMcp in carl.json", server));
     }
     if !allowed(cfg, name.clone(), attended) {
         return failed(format!("{} is not allowed here: no guard rule in carl.json covers it", name));
     }
-    call(server, tool, arguments)
+    call(server, tool, arguments, dir)
 }
 
-// Answers every request waiting in a turn's folder. Runs in the Carl process that started the agent.
+// Takes every request waiting in a turn's folder. Each is answered on its own thread of the Carl process that started the
+// agent, so a slow server never holds up the turn.
 pub fn serve(dir: String, attended: bool) {
     let names = std::fs::read_dir(dir.clone());
     if names.is_err() {
@@ -203,9 +220,16 @@ pub fn serve(dir: String, attended: bool) {
             let path = std::path::join(dir.clone(), name.clone());
             let request = std::fs::read_to_string(path.clone()).unwrap_or("");
             let _ = std::fs::remove_file(path);
-            let out = judge(request, attended);
-            let _ = util::write_private(std::path::join(dir.clone(), name.replace(".call", ".result")), out);
+            let folder = dir.clone();
+            let _ = std::thread::spawn(move || answer(folder, name, request, attended));
         }
+    }
+}
+
+fn answer(dir: String, name: String, request: String, attended: bool) {
+    let out = judge(request, attended, dir.clone());
+    if std::fs::is_dir(dir.clone()) {
+        let _ = util::write_private(std::path::join(dir, name.replace(".call", ".result")), out);
     }
 }
 

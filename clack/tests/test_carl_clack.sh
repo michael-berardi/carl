@@ -952,6 +952,12 @@ out="$(mc "$BIN mcp-call fake/note '{}'; echo; ps -o ppid= -p \$(ps -o ppid= -p 
 contains "an agent reaches a trusted server through Carl" "$out" "served note for parent "
 contains "a tool no guard rule covers is refused" "$(mc "$BIN mcp-call fake/approve '{}'")" "fake/approve is not allowed here"
 contains "a server outside trustedMcp is refused" "$(mc "$BIN mcp-call other/note '{}'")" "other is not in trustedMcp"
+printf 'import time\ntime.sleep(30)\n' >"$MC/silent.py"
+printf '{"mcpServers":{"fake":{"command":"python3","args":["%s"]}}}' "$MC/silent.py" >"$MC/mcp.json"
+mc_at=$SECONDS
+contains "a silent server is given up on" "$(CARL_MCP_TIMEOUT_MS=1500 mc "$BIN mcp-call fake/note '{}'")" "did not answer"
+if [ $((SECONDS - mc_at)) -lt 20 ]; then pass "a silent server does not hold the turn"; else fail "a silent server does not hold the turn"; fi
+contains "oversized arguments are refused" "$(mc "$BIN mcp-call fake/note \"{\\\"a\\\":\\\"\$(printf %09000d 0)\\\"}\"")" "longer than 8000 bytes"
 contains "mcp-call outside a turn is refused" "$(CARL_HOME="$MC" CARL_STATE_DIR="$MC/state" "$BIN" mcp-call fake/note '{}' 2>&1)" "only an agent that Carl is running"
 
 echo

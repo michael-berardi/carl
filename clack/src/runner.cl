@@ -102,7 +102,7 @@ pub fn no_gate_message(bin: String) -> String {
     format!("{} cannot ask Carl before it runs a command (it has no --tool-gate), so Carl does not start it. Update Gauss.", bin)
 }
 
-fn spawn_lock(on: bool) {
+pub fn spawn_lock(on: bool) {
     let lock = util::env_i64("CARL_SPAWN_LOCK", -1);
     if lock < 0 {
         return;
