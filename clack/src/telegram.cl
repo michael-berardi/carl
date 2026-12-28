@@ -7,6 +7,7 @@ use crate::gate;
 use crate::approvals;
 use crate::policy;
 use crate::runner;
+use crate::conversations;
 // Native Telegram Bot API client, group archive, voice transcription, and tap-to-approve chat flow.
 //
 // Reads telegram config from carl.json (tokenEnv, allowFrom, homeChat, groups) with env overrides:
@@ -391,7 +392,7 @@ fn lane_loop(inbox: i64) -> i64 {
     while true {
         match std::sync::channel_recv(inbox) {
             Some(job) => {
-                answer_message(util::js(job.clone(), "chat"), util::js(job, "text"));
+                answer_message(util::js(job.clone(), "chat"), util::js(job.clone(), "chat_type"), util::js(job, "text"));
                 std::sync::channel_send(finished, hello[1].clone());
             }
             None => { break; }
@@ -442,7 +443,7 @@ fn lane_for(lanes: &mut Lanes, chat_id: String) -> i64 {
     free
 }
 
-fn start_turn(chat_id: String, text: String, lanes: &mut Lanes) {
+fn start_turn(chat_id: String, chat_type: String, text: String, lanes: &mut Lanes) {
     let _ = settle(&mut *lanes);
     let lane = lane_for(&mut *lanes, chat_id.clone());
     if lane < 0 {
@@ -451,16 +452,18 @@ fn start_turn(chat_id: String, text: String, lanes: &mut Lanes) {
     }
     lanes.chat[lane as usize] = chat_id.clone();
     lanes.waiting[lane as usize] = lanes.waiting[lane as usize] + 1;
-    std::sync::channel_send(lanes.inbox[lane as usize], format!("{{\"chat\":{},\"text\":{}}}", util::jq(chat_id), util::jq(text)));
+    std::sync::channel_send(lanes.inbox[lane as usize], format!("{{\"chat\":{},\"chat_type\":{},\"text\":{}}}", util::jq(chat_id), util::jq(chat_type), util::jq(text)));
 }
 
-fn answer_message(chat_id: String, text: String) {
-    let r = runner::run_turn(text, "", "telegram", chat_id.clone(), -1);
+fn answer_message(chat_id: String, chat_type: String, text: String) {
+    let r = runner::run_turn(text.clone(), "", "telegram", chat_id.clone(), -1);
     if util::jtrue(r.clone(), "ok") {
-        let mut reply = util::js(r, "text");
+        let mut reply = util::js(r.clone(), "text");
         if reply.is_empty() {
             reply = "(empty reply)";
         }
+        let model = util::js(r, "model");
+        conversations::record_turn(conversations::telegram_key(chat_id.clone(), chat_type), text, reply.clone(), model);
         let _ = send_message(chat_id, reply, "");
     } else {
         let _ = send_message(chat_id, format!("Runner error: {}", util::js(r, "error")), "");
@@ -545,6 +548,7 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
         return;
     }
     if word == "/new" || word == "/compact" {
+        conversations::reset_key(conversations::telegram_key(chat_id.clone(), chat_type));
         let _ = send_message(chat_id, "Started a fresh conversation.", "");
         return;
     }
@@ -562,7 +566,7 @@ fn handle_message(msg: String, lock: i64, lanes: &mut Lanes) {
         let _ = send_message(chat_id, help_text(), "");
         return;
     }
-    start_turn(chat_id, text, lanes);
+    start_turn(chat_id, chat_type, text, lanes);
 }
 
 fn handle_callback(cb: String, lock: i64) {

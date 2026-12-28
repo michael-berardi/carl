@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.6 — 2026-12-28
+
+- Telegram turns now persist to `~/.carl/sessions/<sanitized>/transcript.json` (preserving legacy object-wrapped transcripts, with `/new` and `/compact` resetting the active transcript) and the loopback gateway now serves Hermes-compatible `GET /api/sessions`, `GET /api/sessions/:id/messages`, `GET /api/intake/capabilities`, and durable idempotent `POST /api/sessions/:id/intake`.
+
 ## 1.2.5 — 2026-12-28
 
 - Rebuilt macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.10.7.

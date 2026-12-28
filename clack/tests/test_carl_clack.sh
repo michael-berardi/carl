@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.5"
+check "clack.toml version" "$toml_version" "1.2.6"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -686,6 +686,23 @@ cmsg="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST -H "Content-Typ
 contains "POST /carl/conversations/:key/messages streams SSE" "$cmsg" "event: done"
 clogs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
 contains "GET /carl/logs returns log data" "$clogs" '"data":['
+icap="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/intake/capabilities")"
+contains "GET /api/intake/capabilities reports canonical intake" "$icap" '"contract":"hermes.canonical-intake.v1"'
+icode="$(curl -s -o "$TMP/intake1.body" -w '%{http_code}' -H "Authorization: Bearer $PORTAL_TOK" -H "Idempotency-Key: req-compat-1" -H "Content-Type: application/json" -X POST -d '{"message":"hello compat","mirror":false,"recipient":""}' "http://127.0.0.1:$PORTAL_PORT/api/sessions/telegram%3Adm%3A4242/intake")"
+check "POST /api/sessions/:id/intake returns 202" "$icode" "202"
+contains "POST /api/sessions/:id/intake accepts request" "$(cat "$TMP/intake1.body")" '"accepted":true'
+icode2="$(curl -s -o "$TMP/intake2.body" -w '%{http_code}' -H "Authorization: Bearer $PORTAL_TOK" -H "Idempotency-Key: req-compat-1" -H "Content-Type: application/json" -X POST -d '{"message":"hello compat","mirror":false,"recipient":""}' "http://127.0.0.1:$PORTAL_PORT/api/sessions/telegram%3Adm%3A4242/intake")"
+check "POST /api/sessions/:id/intake replays identically" "$icode2" "202"
+icode3="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $PORTAL_TOK" -H "Idempotency-Key: req-compat-1" -H "Content-Type: application/json" -X POST -d '{"message":"different body","mirror":false,"recipient":""}' "http://127.0.0.1:$PORTAL_PORT/api/sessions/telegram%3Adm%3A4242/intake")"
+check "POST /api/sessions/:id/intake rejects conflicting replay with 409" "$icode3" "409"
+for _ in $(seq 1 40); do
+  csm="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/sessions/telegram%3Adm%3A4242/messages?limit=20&order=latest")"
+  [[ "$csm" == *"hello compat"* ]] && break
+  sleep 0.1
+done
+contains "GET /api/sessions/:id/messages returns recorded intake turn" "$csm" "hello compat"
+csl="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/sessions?limit=20")"
+contains "GET /api/sessions lists telegram compat session" "$csl" '"id":"telegram:dm:4242"'
 kill "$PORTAL_PID" >/dev/null 2>&1 || true
 wait "$PORTAL_PID" >/dev/null 2>&1 || true
 

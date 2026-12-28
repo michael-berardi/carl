@@ -11,6 +11,7 @@ use crate::approvals;
 use crate::policy;
 use crate::runner;
 use crate::telegram;
+use crate::conversations;
 // Native multi-threaded HTTP gateway.
 //
 //   GET  /health                 status, version, uptime, pending approvals (no auth)
@@ -26,6 +27,9 @@ use crate::telegram;
 fn status_text(code: i64) -> String {
     if code == 200 {
         return "OK";
+    }
+    if code == 202 {
+        return "Accepted";
     }
     if code == 400 {
         return "Bad Request";
@@ -371,7 +375,7 @@ fn handle_connection(fd: i64, lock: i64) {
         return;
     }
     // Auth comes before routing detail so an unauthenticated caller learns nothing more.
-    if !authorized(head) {
+    if !authorized(head.clone()) {
         respond(fd, 401, error_body("authentication_error", "missing or invalid bearer token"));
         std::net::close(fd);
         return;
@@ -440,10 +444,22 @@ fn handle_connection(fd: i64, lock: i64) {
         std::net::close(fd);
         return;
     }
-    if path == "/api/sessions" && method == "GET" {
-        respond(fd, 200, "{\"sessions\":[]}");
+    if path == "/api/intake/capabilities" && method == "GET" {
+        respond(fd, 200, "{\"contract\":\"hermes.canonical-intake.v1\",\"durable\":true,\"idempotent\":true,\"canonicalMessaging\":true}");
         std::net::close(fd);
         return;
+    }
+    if path == "/api/sessions" && method == "GET" {
+        let limit = query_i64(query, "limit", 100);
+        respond(fd, 200, conversations::compat_sessions_json(limit));
+        std::net::close(fd);
+        return;
+    }
+    if path.starts_with("/api/sessions/") {
+        if handle_compat_session(fd, method.clone(), path.clone(), query.clone(), head.clone(), body.clone(), lock) {
+            std::net::close(fd);
+            return;
+        }
     }
 
     if portal::queue_turn(fd, method.clone(), path.clone(), body.clone()) {
@@ -660,6 +676,13 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         }
     }
     gate::sweep();
+    let intake_q = std::sync::channel_new();
+    std::env::set_var("CARL_INTAKE_QUEUE", format!("{}", intake_q));
+    let mut iq: i64 = 0;
+    while iq < 4 {
+        let _ = std::thread::spawn(intake_loop, intake_q);
+        iq = iq + 1;
+    }
     let queue = std::sync::channel_new();
     std::env::set_var("CARL_TURN_QUEUE", format!("{}", queue));
     let mut turns: i64 = 0;
@@ -687,6 +710,217 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
     0
 }
 
+
+fn query_i64(query: String, name: String, dflt: i64) -> i64 {
+    if query.is_empty() {
+        return dflt;
+    }
+    let prefix = format!("{}=", name);
+    for part in query.split("&") {
+        if part.starts_with(prefix.clone()) {
+            let v = part.slice(prefix.len() as i64, part.len() as i64).parse_i64().unwrap_or(dflt);
+            return v;
+        }
+    }
+    dflt
+}
+
+fn is_valid_idempotency_key(s: String) -> bool {
+    let n = s.len() as i64;
+    if n < 1 || n > 128 {
+        return false;
+    }
+    let allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+    let mut i: i64 = 0;
+    while i < n {
+        if !allowed.contains(s.slice(i, i + 1)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn intake_chat_target(session_id: String) -> String {
+    if session_id.starts_with("telegram:dm:") {
+        return session_id.slice(12, session_id.len() as i64);
+    }
+    if session_id.starts_with("telegram:group:") {
+        return session_id.slice(15, session_id.len() as i64);
+    }
+    ""
+}
+
+fn intake_record_path(request_id: String) -> String {
+    let dir = std::path::join(util::state_dir(), "intake");
+    let _ = std::fs::create_dir_all(dir.clone());
+    std::path::join(dir, format!("{}.json", request_id))
+}
+
+fn run_intake_job(job: String) {
+    let request_id = util::js(job.clone(), "requestId");
+    let session_id = util::js(job.clone(), "sessionId");
+    let message = util::js(job.clone(), "message");
+    let mirror = util::jtrue(job.clone(), "mirror");
+    let recipient = util::js(job, "recipient");
+    let target = intake_chat_target(session_id.clone());
+    let channel = if !target.is_empty() { "telegram" } else { "" };
+    let r = runner::run_turn(message.clone(), "", channel, target.clone(), -1);
+    let mut final_state = "failed";
+    if util::jtrue(r.clone(), "ok") {
+        let mut reply = util::js(r.clone(), "text");
+        if reply.is_empty() {
+            reply = "(empty reply)";
+        }
+        let model = util::js(r, "model");
+        conversations::record_turn(session_id.clone(), message.clone(), reply.clone(), model);
+        if mirror {
+            let mut chat = String::new();
+            if util::is_chat_id(recipient.clone()) {
+                chat = recipient.clone();
+            } else if util::is_chat_id(target.clone()) {
+                chat = target;
+            } else {
+                chat = config::telegram_home_chat();
+            }
+            if !chat.is_empty() && config::telegram_enabled() {
+                let _ = telegram::send_message(chat, format!("You: {}\n\n{}", message, reply), "");
+            }
+        }
+        final_state = "done";
+    } else {
+        util::note(format!("intake {} failed: {}", request_id, util::js(r, "error")));
+    }
+    let rec = format!(
+        "{{\"requestId\":{},\"sessionId\":{},\"message\":{},\"mirror\":{},\"recipient\":{},\"state\":{}}}",
+        util::jq(request_id.clone()),
+        util::jq(session_id),
+        util::jq(message),
+        if mirror { "true" } else { "false" },
+        util::jq(recipient),
+        util::jq(final_state)
+    );
+    let _ = util::write_private(intake_record_path(request_id), format!("{}\n", rec));
+}
+
+fn intake_loop(queue: i64) -> i64 {
+    while true {
+        match std::sync::channel_recv(queue) {
+            Some(job) => {
+                run_intake_job(job);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    0
+}
+
+fn handle_compat_session(fd: i64, method: String, path: String, query: String, head: String, body: String, lock: i64) -> bool {
+    let rest = path.slice(14, path.len() as i64);
+    let slash = rest.find("/");
+    if slash <= 0 {
+        return false;
+    }
+    let raw_id = rest.slice(0, slash);
+    let action = rest.slice(slash + 1, rest.len() as i64);
+    let session_id = util::url_decode(raw_id);
+    if !conversations::is_valid_key(session_id.clone()) {
+        respond(fd, 400, error_body("invalid_request_error", "invalid session id"));
+        return true;
+    }
+    if action == "messages" {
+        if method != "GET" {
+            respond(fd, 405, error_body("invalid_request_error", "use GET"));
+            return true;
+        }
+        let limit = query_i64(query, "limit", 200);
+        respond(fd, 200, conversations::compat_messages_json(session_id, limit));
+        return true;
+    }
+    if action == "intake" {
+        if method != "POST" {
+            respond(fd, 405, error_body("invalid_request_error", "use POST"));
+            return true;
+        }
+        let request_id = header(head, "idempotency-key");
+        if !is_valid_idempotency_key(request_id.clone()) {
+            respond(fd, 400, error_body("invalid_request_error", "Idempotency-Key header is required ([A-Za-z0-9_-]{1,128})"));
+            return true;
+        }
+        let message = util::js(body.clone(), "message");
+        if util::trim(message.clone()).is_empty() || (message.len() as i64) > 8000 {
+            respond(fd, 400, error_body("invalid_request_error", "message must be 1-8000 characters"));
+            return true;
+        }
+        let mirror = util::jtrue(body.clone(), "mirror");
+        let recipient = util::js(body, "recipient");
+        let mirror_lit = if mirror { "true" } else { "false" };
+        let rec_path = intake_record_path(request_id.clone());
+
+        std::sync::mutex_lock(lock);
+        if std::fs::is_file(rec_path.clone()) {
+            let prior = std::fs::read_to_string(rec_path).unwrap_or("");
+            std::sync::mutex_unlock(lock);
+            let same = util::js(prior.clone(), "sessionId") == session_id
+                && util::js(prior.clone(), "message") == message
+                && util::jtrue(prior.clone(), "mirror") == mirror
+                && util::js(prior.clone(), "recipient") == recipient;
+            if !same {
+                respond(fd, 409, "{\"error\":{\"code\":\"intake_request_conflict\",\"message\":\"this Idempotency-Key was used with a different message\"}}");
+                return true;
+            }
+            let st = util::js(prior, "state");
+            if st == "route_changed" {
+                respond(fd, 202, format!(
+                    "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
+                    util::jq(request_id), util::jq(session_id)
+                ));
+            } else {
+                respond(fd, 202, format!(
+                    "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
+                    util::jq(request_id), util::jq(session_id)
+                ));
+            }
+            return true;
+        }
+        let current_tg = conversations::latest_telegram_key();
+        if session_id.starts_with("telegram:") && !current_tg.is_empty() && current_tg != session_id {
+            let rec = format!(
+                "{{\"requestId\":{},\"sessionId\":{},\"message\":{},\"mirror\":{},\"recipient\":{},\"state\":\"route_changed\"}}",
+                util::jq(request_id.clone()), util::jq(session_id.clone()), util::jq(message), mirror_lit, util::jq(recipient)
+            );
+            let _ = util::write_private(rec_path, format!("{}\n", rec));
+            std::sync::mutex_unlock(lock);
+            respond(fd, 202, format!(
+                "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
+                util::jq(request_id), util::jq(session_id)
+            ));
+            return true;
+        }
+        let job = format!(
+            "{{\"requestId\":{},\"sessionId\":{},\"message\":{},\"mirror\":{},\"recipient\":{},\"state\":\"accepted\"}}",
+            util::jq(request_id.clone()), util::jq(session_id.clone()), util::jq(message), mirror_lit, util::jq(recipient)
+        );
+        let _ = util::write_private(rec_path, format!("{}\n", job));
+        std::sync::mutex_unlock(lock);
+
+        let q = util::env_i64("CARL_INTAKE_QUEUE", -1);
+        if q >= 0 {
+            std::sync::channel_send(q, job);
+        } else {
+            run_intake_job(job);
+        }
+        respond(fd, 202, format!(
+            "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
+            util::jq(request_id), util::jq(session_id)
+        ));
+        return true;
+    }
+    false
+}
+
 #[test]
 fn test_header_and_bearer_auth() {
     let head = "POST /v1/policy/check HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret-value\r\ncontent-LENGTH: 12";
@@ -710,4 +944,16 @@ fn test_prompt_from_messages() {
     assert_eq!(prompt_from_messages("{\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"), "system: be brief\n\nuser: hi");
     assert_eq!(prompt_from_messages("{\"messages\":\"nope\"}"), "");
     assert_eq!(prompt_from_messages("{}"), "");
+}
+
+#[test]
+fn test_compat_intake_helpers() {
+    assert!(is_valid_idempotency_key("req_123-abc"));
+    assert!(!is_valid_idempotency_key(""));
+    assert!(!is_valid_idempotency_key("bad/key"));
+    assert_eq!(intake_chat_target("telegram:dm:4242"), "4242");
+    assert_eq!(intake_chat_target("telegram:group:-100123"), "-100123");
+    assert_eq!(intake_chat_target("web:main"), "");
+    assert_eq!(query_i64("limit=50&order=latest", "limit", 200), 50);
+    assert_eq!(query_i64("order=latest", "limit", 200), 200);
 }
