@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.5 — 2026-12-28
+
+- Rebuilt macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.10.7.
+
 ## 1.2.4 — 2026-12-27
 
 - Telegram `getUpdates` long-polling now sets an explicit 10s connect timeout, verifies a single transient long-poll timeout with an immediate non-blocking (`timeout=0`) probe before reporting `retrying`, and keeps recovery probes non-blocking while disconnected so status flips back to `connected` immediately instead of stalling for 25s.
