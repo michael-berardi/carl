@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.11 — 2026-12-31
+
+- Hardened scheduled-job concurrency and persistence: exclusive mutex-guarded running claims and ownership-checked clears, fresh per-job reload in `tick_due`, outcome-only merges preserving concurrent edits, and asynchronous background dispatch for `POST /api/jobs/:id/run` and `POST /carl/schedules/:id/run`.
+
 ## 1.2.10 — 2026-12-31
 
 - Track actively running scheduled jobs in real time (`running-schedules/<id>.json`, swept on startup), report active schedule count in `/carl/status` `activeRuns`, and serve the Hermes-compatible `{"jobs":[...]}` schema with ISO timestamps and live `state: "running"` / `last_status: "running"` on `GET /api/jobs` and `POST /api/jobs/:id/:action` so UltraTerm's UltraBot panel shows running scheduled jobs immediately.

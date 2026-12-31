@@ -192,10 +192,14 @@ fn pid_alive(pid: i64) -> bool {
     r.ok && !util::trim(r.stdout_str).is_empty()
 }
 
-pub fn mark_running(id: String, started_ms: i64) {
-    if id.is_empty() {
-        return;
+fn sched_lock(on: bool) {
+    let l = util::env_i64("CARL_SCHED_LOCK", 0);
+    if l > 0 {
+        if on { std::sync::mutex_lock(l); } else { std::sync::mutex_unlock(l); }
     }
+}
+
+fn write_running_marker(id: String, started_ms: i64) -> bool {
     let _ = std::fs::create_dir_all(running_dir());
     let body = format!(
         "{{\"id\":{},\"startedAt\":{},\"pid\":{}}}\n",
@@ -203,17 +207,59 @@ pub fn mark_running(id: String, started_ms: i64) {
         started_ms,
         util::self_pid()
     );
-    let _ = util::write_private(running_path(id), body);
+    util::write_private(running_path(id), body)
+}
+
+pub fn mark_running(id: String, started_ms: i64) {
+    if id.is_empty() {
+        return;
+    }
+    sched_lock(true);
+    let _ = write_running_marker(id, started_ms);
+    sched_lock(false);
+}
+
+pub fn try_claim_running(id: String, started_ms: i64) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    sched_lock(true);
+    let existing = running_started_ms(id.clone());
+    if existing > 0 {
+        sched_lock(false);
+        return false;
+    }
+    let ok = write_running_marker(id, started_ms);
+    sched_lock(false);
+    ok
 }
 
 pub fn clear_running(id: String) {
     if id.is_empty() {
         return;
     }
+    sched_lock(true);
     let p = running_path(id);
     if std::fs::is_file(p.clone()) {
         let _ = std::fs::remove_file(p);
     }
+    sched_lock(false);
+}
+
+pub fn clear_running_if_owned(id: String, started_ms: i64) {
+    if id.is_empty() {
+        return;
+    }
+    sched_lock(true);
+    let p = running_path(id);
+    if std::fs::is_file(p.clone()) {
+        let raw = std::fs::read_to_string(p.clone()).unwrap_or("");
+        let owner_ms = util::ji(raw, "startedAt", 0);
+        if started_ms <= 0 || owner_ms == started_ms {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    sched_lock(false);
 }
 
 pub fn running_started_ms(id: String) -> i64 {
@@ -360,7 +406,10 @@ pub fn hermes_job_json(item: String) -> String {
         util::jq(stored_status)
     };
     let last_run_f = if is_running { ms_to_iso_json(run_ms) } else { ms_to_iso_json(last_ms) };
-    let next_run_f = ms_to_iso_json(next_ms);
+    let now_ms = std::time::unix_ms();
+    let ref_ms = if now_ms > run_ms { now_ms } else { run_ms };
+    let eff_next_ms = if is_running && next_ms <= ref_ms { compute_next_run_ms(when.clone(), ref_ms) } else { next_ms };
+    let next_run_f = ms_to_iso_json(eff_next_ms);
     let run_since_f = ms_to_iso_json(run_ms);
     let err_f = if last_err.is_empty() { "null".to_string() } else { util::jq(last_err) };
     let paused_f = if paused_reason.is_empty() { "null".to_string() } else { util::jq(paused_reason) };
@@ -446,6 +495,7 @@ pub fn add_job(name: String, when: String, prompt: String, command: String, deli
     let new_item = build_job_json(
         id.clone(), name, when, every, prompt, command, del, true, 0, 0, next_ms, 0, "", ""
     );
+    sched_lock(true);
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "[";
@@ -463,10 +513,12 @@ pub fn add_job(name: String, when: String, prompt: String, command: String, deli
     if !first { out = format!("{},", out); }
     out = format!("{}{}]", out, new_item);
     let _ = save_all(out);
+    sched_lock(false);
     new_item
 }
 
 pub fn set_enabled(id: String, enabled: bool) -> bool {
+    sched_lock(true);
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "[";
@@ -491,10 +543,12 @@ pub fn set_enabled(id: String, enabled: bool) -> bool {
     if found {
         let _ = save_all(out);
     }
+    sched_lock(false);
     found
 }
 
 pub fn remove_by_id(id: String) -> bool {
+    sched_lock(true);
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "[";
@@ -516,6 +570,7 @@ pub fn remove_by_id(id: String) -> bool {
     if found {
         let _ = save_all(out);
     }
+    sched_lock(false);
     found
 }
 
@@ -754,7 +809,7 @@ fn update_job_fields(
     obj
 }
 
-fn execute_job_once(item: String) -> String {
+fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
     let id = util::js(item.clone(), "id");
     let name = util::js(item.clone(), "name");
     let when = util::js(item.clone(), "when");
@@ -808,7 +863,7 @@ fn execute_job_once(item: String) -> String {
     let mut err_msg = String::new();
     let mut out_text = String::new();
 
-    mark_running(id.clone(), now_ms);
+    let _ = preclaimed_ms;
 
     if builtin == "feedback" {
         out_text = util::trim(feedback::tick());
@@ -858,24 +913,79 @@ fn execute_job_once(item: String) -> String {
         }
     }
 
-    clear_running(id);
     update_job_fields(item, runs, noops, next_ms, now_ms, status, err_msg, defer_retry_ms)
 }
 
-fn save_updated_job(id: String, updated: String) {
+fn find_job_by_id(id: String) -> String {
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < len {
+        let item = util::jarr_item(arr.clone(), i);
+        if util::js(item.clone(), "id") == id {
+            return item;
+        }
+        i = i + 1;
+    }
+    String::new()
+}
+
+fn merge_run_outcome(latest: String, outcome: String) -> String {
+    let mut obj = latest;
+    obj = util::json_set_field(obj, "runs", format!("{}", util::ji(outcome.clone(), "runs", 0)));
+    obj = util::json_set_field(obj, "noop_runs", format!("{}", util::ji(outcome.clone(), "noop_runs", 0)));
+    let next_ms = util::ji(outcome.clone(), "nextRunAt", 0);
+    if next_ms > 0 {
+        obj = util::json_set_field(obj, "nextRunAt", format!("{}", next_ms));
+    }
+    let last_ms = util::ji(outcome.clone(), "lastRunAt", 0);
+    if last_ms > 0 {
+        obj = util::json_set_field(obj, "lastRunAt", format!("{}", last_ms));
+    }
+    let status = util::js(outcome.clone(), "lastStatus");
+    if !status.is_empty() {
+        obj = util::json_set_field(obj, "lastStatus", util::jq(status));
+    }
+    let err = util::js(outcome.clone(), "lastError");
+    if err.is_empty() {
+        obj = util::json_set_field(obj, "lastError", "null");
+    } else {
+        obj = util::json_set_field(obj, "lastError", util::jq(err));
+    }
+    obj = util::json_set_field(obj, "failureStreak", format!("{}", util::ji(outcome.clone(), "failureStreak", 0)));
+    let defer_ms = util::ji(outcome, "deferRetryAt", 0);
+    if defer_ms > 0 {
+        obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_ms));
+    }
+    obj
+}
+
+fn clear_marker_unlocked(id: String, started_ms: i64) {
+    let p = running_path(id);
+    if std::fs::is_file(p.clone()) {
+        let raw = std::fs::read_to_string(p.clone()).unwrap_or("");
+        let owner_ms = util::ji(raw, "startedAt", 0);
+        if started_ms <= 0 || owner_ms == started_ms {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn save_updated_job_and_release(id: String, updated: String, claimed_ms: i64) {
+    sched_lock(true);
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "[";
     let mut first = true;
+    let mut found = false;
     let mut i: i64 = 0;
     while i < len {
         let item = util::jarr_item(arr.clone(), i);
         if !first { out = format!("{},", out); }
         if util::js(item.clone(), "id") == id {
-            // Preserve an operator's pause/resume toggle that landed while the job was executing.
-            let latest_en = util::jbool(item, "enabled", true);
-            let merged = util::json_set_field(updated.clone(), "enabled", if latest_en { "true" } else { "false" });
-            out = format!("{}{}", out, merged);
+            found = true;
+            // Merge only run-outcome fields onto the latest on-disk job so concurrent edits stay intact.
+            out = format!("{}{}", out, merge_run_outcome(item, updated.clone()));
         } else {
             out = format!("{}{}", out, item);
         }
@@ -883,23 +993,108 @@ fn save_updated_job(id: String, updated: String) {
         i = i + 1;
     }
     out = format!("{}]", out);
-    let _ = save_all(out);
+    let saved = if found { save_all(out) } else { true };
+    if saved {
+        // Persist outcome BEFORE releasing the running marker so no concurrent caller reads stale nextRunAt.
+        clear_marker_unlocked(id, claimed_ms);
+    } else {
+        config::append_log("error", format!("schedule {}: failed to save schedules.json; keeping running marker to prevent duplicate execution", id));
+    }
+    sched_lock(false);
+}
+
+// Atomically validate existence + claim under sched_lock. Returns:
+// "" if not found, "BUSY" if already running or marker unwritable, else the fresh job JSON.
+fn try_claim_job_locked(id: String, started_ms: i64, require_due: bool) -> String {
+    sched_lock(true);
+    let item = find_job_by_id(id.clone());
+    if item.is_empty() {
+        sched_lock(false);
+        return String::new();
+    }
+    if require_due {
+        let enabled = util::jbool(item.clone(), "enabled", true);
+        let next_ms = util::ji(item.clone(), "nextRunAt", 0);
+        if !enabled || next_ms <= 0 || started_ms < next_ms {
+            sched_lock(false);
+            return "BUSY".to_string();
+        }
+    }
+    if running_started_ms(id.clone()) > 0 {
+        sched_lock(false);
+        return "BUSY".to_string();
+    }
+    if !write_running_marker(id, started_ms) {
+        sched_lock(false);
+        return "BUSY".to_string();
+    }
+    sched_lock(false);
+    item
+}
+
+fn execute_claimed_id(id: String, claimed_ms: i64) {
+    let item = find_job_by_id(id.clone());
+    if item.is_empty() {
+        clear_running_if_owned(id, claimed_ms);
+        return;
+    }
+    let updated = execute_job_once(item, claimed_ms);
+    save_updated_job_and_release(id, updated, claimed_ms);
+}
+
+pub fn run_worker_loop(queue: i64) -> i64 {
+    while true {
+        match std::sync::channel_recv(queue) {
+            Some(payload) => {
+                let id = util::js(payload.clone(), "id");
+                let claimed_ms = util::ji(payload, "startedAt", 0);
+                if !id.is_empty() {
+                    execute_claimed_id(id, claimed_ms);
+                }
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    0
 }
 
 pub fn run_by_id(id: String) -> bool {
-    let arr = load_all();
-    let len = util::jarr_len(arr.clone());
-    let mut i: i64 = 0;
-    while i < len {
-        let item = util::jarr_item(arr.clone(), i);
-        if util::js(item.clone(), "id") == id {
-            let updated = execute_job_once(item);
-            save_updated_job(id, updated);
-            return true;
-        }
-        i = i + 1;
+    let now_ms = std::time::unix_ms();
+    let item = try_claim_job_locked(id.clone(), now_ms, false);
+    if item.is_empty() {
+        return false;
     }
-    false
+    if item == "BUSY" {
+        return true;
+    }
+    let updated = execute_job_once(item, now_ms);
+    save_updated_job_and_release(id, updated, now_ms);
+    true
+}
+
+// Asynchronous manual trigger for HTTP endpoints: claims the running marker atomically
+// and dispatches to CARL_SCHED_QUEUE when running inside the gateway so long jobs never
+// time out the caller's HTTP request.
+pub fn trigger_run_by_id(id: String) -> bool {
+    let now_ms = std::time::unix_ms();
+    let item = try_claim_job_locked(id.clone(), now_ms, false);
+    if item.is_empty() {
+        return false;
+    }
+    if item == "BUSY" {
+        return true;
+    }
+    let q = util::env_i64("CARL_SCHED_QUEUE", 0);
+    if q > 0 {
+        let payload = format!("{{\"id\":{},\"startedAt\":{}}}", util::jq(id), now_ms);
+        let _ = std::sync::channel_send(q, payload);
+        return true;
+    }
+    let updated = execute_job_once(item, now_ms);
+    save_updated_job_and_release(id, updated, now_ms);
+    true
 }
 
 pub fn tick_due() -> i64 {
@@ -908,20 +1103,27 @@ pub fn tick_due() -> i64 {
     if len <= 0 {
         return 0;
     }
-    let now_ms = std::time::unix_ms();
-    let mut ran: i64 = 0;
-    let mut i: i64 = 0;
-    while i < len {
-        let item = util::jarr_item(arr.clone(), i);
-        let id = util::js(item.clone(), "id");
-        let enabled = util::jbool(item.clone(), "enabled", true);
-        let next_ms = util::ji(item.clone(), "nextRunAt", 0);
-        if enabled && next_ms > 0 && now_ms >= next_ms && running_started_ms(id.clone()) == 0 {
-            let updated = execute_job_once(item);
-            save_updated_job(id, updated);
-            ran = ran + 1;
+    let mut ids: Vec<String> = Vec::new();
+    let mut idx: i64 = 0;
+    while idx < len {
+        let item = util::jarr_item(arr.clone(), idx);
+        let id = util::js(item, "id");
+        if !id.is_empty() {
+            ids.push(id);
         }
-        i = i + 1;
+        idx = idx + 1;
+    }
+    let mut ran: i64 = 0;
+    for id in ids {
+        let now_ms = std::time::unix_ms();
+        // Atomically reload, revalidate enabled+due, and claim exclusive ownership under sched_lock.
+        let item = try_claim_job_locked(id.clone(), now_ms, true);
+        if item.is_empty() || item == "BUSY" {
+            continue;
+        }
+        let updated = execute_job_once(item, now_ms);
+        save_updated_job_and_release(id, updated, now_ms);
+        ran = ran + 1;
     }
     ran
 }
@@ -1111,7 +1313,8 @@ fn test_hermes_jobs_and_running_state() {
     assert!(before.contains("\"state\":\"scheduled\""));
     assert!(before.contains("\"no_agent\":true"));
     assert!(before.contains("\"schedule_display\":\"every 300s\""));
-    mark_running("sync-job", 1767225600000);
+    assert!(try_claim_running("sync-job", 1767225600000));
+    assert!(!try_claim_running("sync-job", 1767225605000));
     assert_eq!(running_count(), 1);
     let active = hermes_jobs_json(true);
     assert!(active.contains("\"state\":\"running\""));
@@ -1119,7 +1322,9 @@ fn test_hermes_jobs_and_running_state() {
     assert!(active.contains("\"running\":true"));
     assert!(active.contains("\"running_since\":\"2026-01-01T00:00:00.000Z\""));
     assert!(portal_list_json().contains("\"state\":\"running\""));
-    clear_running("sync-job");
+    clear_running_if_owned("sync-job", 1767225605000);
+    assert_eq!(running_count(), 1);
+    clear_running_if_owned("sync-job", 1767225600000);
     assert_eq!(running_count(), 0);
     assert!(set_enabled("sync-job", false));
     assert_eq!(hermes_jobs_json(false), "{\"jobs\":[]}");

@@ -429,7 +429,7 @@ fn handle_connection(fd: i64, lock: i64) {
             let mut ok = false;
             if action == "pause" { ok = schedules::set_enabled(jid.clone(), false); }
             else if action == "resume" { ok = schedules::set_enabled(jid.clone(), true); }
-            else if action == "run" { ok = schedules::run_by_id(jid.clone()); }
+            else if action == "run" { ok = schedules::trigger_run_by_id(jid.clone()); }
             if ok {
                 let job_json = schedules::hermes_job_by_id_json(jid);
                 respond(fd, 200, format!("{{\"ok\":true,\"job\":{}}}", job_json));
@@ -678,7 +678,15 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         }
     }
     gate::sweep();
+    std::env::set_var("CARL_SCHED_LOCK", format!("{}", std::sync::mutex_new()));
     schedules::sweep_running();
+    let sched_q = std::sync::channel_new();
+    std::env::set_var("CARL_SCHED_QUEUE", format!("{}", sched_q));
+    let mut sq: i64 = 0;
+    while sq < 4 {
+        let _ = std::thread::spawn(schedules::run_worker_loop, sched_q);
+        sq = sq + 1;
+    }
     let intake_q = std::sync::channel_new();
     std::env::set_var("CARL_INTAKE_QUEUE", format!("{}", intake_q));
     let mut iq: i64 = 0;

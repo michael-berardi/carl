@@ -319,7 +319,7 @@ fn handle_schedules(fd: i64, method: String, path: String, body: String) {
         return;
     }
     if action == "run" {
-        if !schedules::run_by_id(id) { send_err(fd, 404, "schedule not found"); return; }
+        if !schedules::trigger_run_by_id(id) { send_err(fd, 404, "schedule not found"); return; }
         send_json(fd, 202, "{\"started\":true}");
         return;
     }
