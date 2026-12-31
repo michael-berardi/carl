@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.10 — 2026-12-31
+
+- Track actively running scheduled jobs in real time (`running-schedules/<id>.json`, swept on startup), report active schedule count in `/carl/status` `activeRuns`, and serve the Hermes-compatible `{"jobs":[...]}` schema with ISO timestamps and live `state: "running"` / `last_status: "running"` on `GET /api/jobs` and `POST /api/jobs/:id/:action` so UltraTerm's UltraBot panel shows running scheduled jobs immediately.
+
 ## 1.2.9 — 2026-12-29
 
 - Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.10.12. The end-to-end tests pass with Gauss 2.3.17.

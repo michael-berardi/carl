@@ -151,6 +151,145 @@ fn build_job_json(
     )
 }
 
+fn running_dir() -> String {
+    std::path::join(util::state_dir(), "running-schedules")
+}
+
+fn safe_file_key(id: String) -> String {
+    let allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    let n = id.len() as i64;
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    while i < n && (out.len() as i64) < 64 {
+        let ch = id.slice(i, i + 1);
+        if allowed.contains(ch.clone()) {
+            out = format!("{}{}", out, ch);
+        } else {
+            out = format!("{}_", out);
+        }
+        i = i + 1;
+    }
+    if out.is_empty() { "job".to_string() } else { out }
+}
+
+fn running_path(id: String) -> String {
+    std::path::join(running_dir(), format!("{}.json", safe_file_key(id)))
+}
+
+fn pid_alive(pid: i64) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if pid == util::self_pid() {
+        return true;
+    }
+    let mut args: Vec<String> = Vec::new();
+    args.push("-o");
+    args.push("pid=");
+    args.push("-p");
+    args.push(format!("{}", pid));
+    let r = std::process::run_timeout("/bin/ps", args, "", 2000);
+    r.ok && !util::trim(r.stdout_str).is_empty()
+}
+
+pub fn mark_running(id: String, started_ms: i64) {
+    if id.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(running_dir());
+    let body = format!(
+        "{{\"id\":{},\"startedAt\":{},\"pid\":{}}}\n",
+        util::jq(id.clone()),
+        started_ms,
+        util::self_pid()
+    );
+    let _ = util::write_private(running_path(id), body);
+}
+
+pub fn clear_running(id: String) {
+    if id.is_empty() {
+        return;
+    }
+    let p = running_path(id);
+    if std::fs::is_file(p.clone()) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+pub fn running_started_ms(id: String) -> i64 {
+    if id.is_empty() {
+        return 0;
+    }
+    let p = running_path(id);
+    if !std::fs::is_file(p.clone()) {
+        return 0;
+    }
+    let raw = std::fs::read_to_string(p.clone()).unwrap_or("");
+    let pid = util::ji(raw.clone(), "pid", 0);
+    let started = util::ji(raw, "startedAt", 0);
+    if started <= 0 || !pid_alive(pid) {
+        let _ = std::fs::remove_file(p);
+        return 0;
+    }
+    started
+}
+
+pub fn sweep_running() {
+    let dir = running_dir();
+    if !std::fs::is_dir(dir.clone()) {
+        return;
+    }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() {
+        return;
+    }
+    for name in entries.unwrap() {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let p = std::path::join(dir.clone(), name);
+        let raw = std::fs::read_to_string(p.clone()).unwrap_or("");
+        let pid = util::ji(raw, "pid", 0);
+        if pid == util::self_pid() || !pid_alive(pid) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn running_count() -> i64 {
+    let dir = running_dir();
+    if !std::fs::is_dir(dir.clone()) {
+        return 0;
+    }
+    let entries = std::fs::read_dir(dir.clone());
+    if entries.is_err() {
+        return 0;
+    }
+    let mut n: i64 = 0;
+    for name in entries.unwrap() {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let p = std::path::join(dir.clone(), name);
+        let raw = std::fs::read_to_string(p.clone()).unwrap_or("");
+        let pid = util::ji(raw.clone(), "pid", 0);
+        let started = util::ji(raw, "startedAt", 0);
+        if started > 0 && pid_alive(pid) {
+            n = n + 1;
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    n
+}
+
+fn ms_to_iso_json(ms: i64) -> String {
+    if ms <= 0 {
+        return "null".to_string();
+    }
+    util::jq(util::iso_from_secs(ms / 1000))
+}
+
 fn normalize_job(item: String) -> String {
     let id = util::js(item.clone(), "id");
     let mut name = util::js(item.clone(), "name");
@@ -172,9 +311,114 @@ fn normalize_job(item: String) -> String {
     let noops = util::ji(item.clone(), "noop_runs", 0);
     let next_ms = util::ji(item.clone(), "nextRunAt", 0);
     let last_ms = util::ji(item.clone(), "lastRunAt", 0);
-    let last_status = util::js(item.clone(), "lastStatus");
+    let mut last_status = util::js(item.clone(), "lastStatus");
     let last_err = util::js(item, "lastError");
-    build_job_json(id, name, when, every, prompt, command, deliver, enabled, runs, noops, next_ms, last_ms, last_status, last_err)
+    let run_ms = running_started_ms(id.clone());
+    let is_running = run_ms > 0;
+    let state = if is_running { "running" } else if !enabled { "disabled" } else { "scheduled" };
+    if is_running {
+        last_status = "running".to_string();
+    }
+    let mut obj = build_job_json(id, name, when, every, prompt, command, deliver, enabled, runs, noops, next_ms, last_ms, last_status, last_err);
+    obj = util::json_set_field(obj, "state", util::jq(state.to_string()));
+    obj = util::json_set_field(obj, "running", if is_running { "true" } else { "false" });
+    obj = util::json_set_field(obj, "runningSince", if is_running { format!("{}", run_ms) } else { "null" });
+    obj
+}
+
+pub fn hermes_job_json(item: String) -> String {
+    let id = util::js(item.clone(), "id");
+    let mut name = util::js(item.clone(), "name");
+    if name.is_empty() { name = id.clone(); }
+    let mut when = util::js(item.clone(), "when");
+    let mut every = util::ji(item.clone(), "every_secs", 0);
+    if every <= 0 {
+        every = if when.is_empty() { 3600 } else { parse_when_secs(when.clone()) };
+    }
+    if when.is_empty() {
+        when = format!("every {}s", every);
+    }
+    let prompt = util::js(item.clone(), "prompt");
+    let mut deliver = util::js(item.clone(), "deliver");
+    if deliver.is_empty() { deliver = "home"; }
+    let enabled = util::jbool(item.clone(), "enabled", true);
+    let runs = util::ji(item.clone(), "runs", 0);
+    let next_ms = util::ji(item.clone(), "nextRunAt", 0);
+    let last_ms = util::ji(item.clone(), "lastRunAt", 0);
+    let stored_status = util::js(item.clone(), "lastStatus");
+    let last_err = util::js(item.clone(), "lastError");
+    let streak = util::ji(item.clone(), "failureStreak", 0);
+    let paused_reason = util::js(item, "pausedReason");
+    let run_ms = running_started_ms(id.clone());
+    let is_running = run_ms > 0;
+    let state = if is_running { "running" } else if !enabled { "disabled" } else { "scheduled" };
+    let last_status_f = if is_running {
+        util::jq("running".to_string())
+    } else if stored_status.is_empty() {
+        "null".to_string()
+    } else {
+        util::jq(stored_status)
+    };
+    let last_run_f = if is_running { ms_to_iso_json(run_ms) } else { ms_to_iso_json(last_ms) };
+    let next_run_f = ms_to_iso_json(next_ms);
+    let run_since_f = ms_to_iso_json(run_ms);
+    let err_f = if last_err.is_empty() { "null".to_string() } else { util::jq(last_err) };
+    let paused_f = if paused_reason.is_empty() { "null".to_string() } else { util::jq(paused_reason) };
+    let no_agent = if util::trim(prompt).is_empty() { "true" } else { "false" };
+    let en = if enabled { "true" } else { "false" };
+    let running_f = if is_running { "true" } else { "false" };
+    format!(
+        "{{\"id\":{},\"name\":{},\"schedule_display\":{},\"state\":{},\"enabled\":{},\"running\":{},\"running_since\":{},\"next_run_at\":{},\"last_run_at\":{},\"last_status\":{},\"last_error\":{},\"failure_streak\":{},\"deliver\":{},\"no_agent\":{},\"paused_reason\":{},\"repeat\":{{\"completed\":{}}}}}",
+        util::jq(id),
+        util::jq(name),
+        util::jq(when),
+        util::jq(state.to_string()),
+        en,
+        running_f,
+        run_since_f,
+        next_run_f,
+        last_run_f,
+        last_status_f,
+        err_f,
+        streak,
+        util::jq(deliver),
+        no_agent,
+        paused_f,
+        runs
+    )
+}
+
+pub fn hermes_jobs_json(include_disabled: bool) -> String {
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    let mut out = "{\"jobs\":[";
+    let mut first = true;
+    let mut i: i64 = 0;
+    while i < len {
+        let item = util::jarr_item(arr.clone(), i);
+        let enabled = util::jbool(item.clone(), "enabled", true);
+        if include_disabled || enabled {
+            if !first { out = format!("{},", out); }
+            out = format!("{}{}", out, hermes_job_json(item));
+            first = false;
+        }
+        i = i + 1;
+    }
+    format!("{}]}}", out)
+}
+
+pub fn hermes_job_by_id_json(id: String) -> String {
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < len {
+        let item = util::jarr_item(arr.clone(), i);
+        if util::js(item.clone(), "id") == id {
+            return hermes_job_json(item);
+        }
+        i = i + 1;
+    }
+    "null".to_string()
 }
 
 pub fn portal_list_json() -> String {
@@ -492,12 +736,17 @@ fn update_job_fields(
         obj = util::json_set_field(obj, "lastRunAt", format!("{}", last_ms));
     }
     if !status.is_empty() {
-        obj = util::json_set_field(obj, "lastStatus", util::jq(status));
+        obj = util::json_set_field(obj, "lastStatus", util::jq(status.clone()));
     }
     if err_msg.is_empty() {
         obj = util::json_set_field(obj, "lastError", "null");
+        if status == "ok" {
+            obj = util::json_set_field(obj, "failureStreak", "0");
+        }
     } else {
         obj = util::json_set_field(obj, "lastError", util::jq(err_msg));
+        let prev_streak = util::ji(obj.clone(), "failureStreak", 0);
+        obj = util::json_set_field(obj, "failureStreak", format!("{}", prev_streak + 1));
     }
     if defer_retry_ms > 0 {
         obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_retry_ms));
@@ -506,6 +755,7 @@ fn update_job_fields(
 }
 
 fn execute_job_once(item: String) -> String {
+    let id = util::js(item.clone(), "id");
     let name = util::js(item.clone(), "name");
     let when = util::js(item.clone(), "when");
     let prompt = util::js(item.clone(), "prompt");
@@ -558,6 +808,8 @@ fn execute_job_once(item: String) -> String {
     let mut err_msg = String::new();
     let mut out_text = String::new();
 
+    mark_running(id.clone(), now_ms);
+
     if builtin == "feedback" {
         out_text = util::trim(feedback::tick());
     } else if builtin == "individuation" {
@@ -606,22 +858,24 @@ fn execute_job_once(item: String) -> String {
         }
     }
 
+    clear_running(id);
     update_job_fields(item, runs, noops, next_ms, now_ms, status, err_msg, defer_retry_ms)
 }
 
-pub fn run_by_id(id: String) -> bool {
+fn save_updated_job(id: String, updated: String) {
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "[";
     let mut first = true;
-    let mut found = false;
     let mut i: i64 = 0;
     while i < len {
         let item = util::jarr_item(arr.clone(), i);
         if !first { out = format!("{},", out); }
         if util::js(item.clone(), "id") == id {
-            found = true;
-            out = format!("{}{}", out, execute_job_once(item));
+            // Preserve an operator's pause/resume toggle that landed while the job was executing.
+            let latest_en = util::jbool(item, "enabled", true);
+            let merged = util::json_set_field(updated.clone(), "enabled", if latest_en { "true" } else { "false" });
+            out = format!("{}{}", out, merged);
         } else {
             out = format!("{}{}", out, item);
         }
@@ -629,10 +883,23 @@ pub fn run_by_id(id: String) -> bool {
         i = i + 1;
     }
     out = format!("{}]", out);
-    if found {
-        let _ = save_all(out);
+    let _ = save_all(out);
+}
+
+pub fn run_by_id(id: String) -> bool {
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    let mut i: i64 = 0;
+    while i < len {
+        let item = util::jarr_item(arr.clone(), i);
+        if util::js(item.clone(), "id") == id {
+            let updated = execute_job_once(item);
+            save_updated_job(id, updated);
+            return true;
+        }
+        i = i + 1;
     }
-    found
+    false
 }
 
 pub fn tick_due() -> i64 {
@@ -643,26 +910,18 @@ pub fn tick_due() -> i64 {
     }
     let now_ms = std::time::unix_ms();
     let mut ran: i64 = 0;
-    let mut out = "[";
-    let mut first = true;
     let mut i: i64 = 0;
     while i < len {
         let item = util::jarr_item(arr.clone(), i);
-        if !first { out = format!("{},", out); }
+        let id = util::js(item.clone(), "id");
         let enabled = util::jbool(item.clone(), "enabled", true);
         let next_ms = util::ji(item.clone(), "nextRunAt", 0);
-        if enabled && next_ms > 0 && now_ms >= next_ms {
-            out = format!("{}{}", out, execute_job_once(item));
+        if enabled && next_ms > 0 && now_ms >= next_ms && running_started_ms(id.clone()) == 0 {
+            let updated = execute_job_once(item);
+            save_updated_job(id, updated);
             ran = ran + 1;
-        } else {
-            out = format!("{}{}", out, item);
         }
-        first = false;
         i = i + 1;
-    }
-    out = format!("{}]", out);
-    if ran > 0 {
-        let _ = save_all(out);
     }
     ran
 }
@@ -838,4 +1097,33 @@ fn test_cron_and_field_preservation() {
     assert!(util::jtrue(upd.clone(), "unsandboxed"));
     assert_eq!(util::js(util::jsub(upd.clone(), "adaptiveQuiet"), "slot"), "window_start");
     assert_eq!(util::ji(upd, "runs", 0), 2);
+}
+
+#[test]
+fn test_hermes_jobs_and_running_state() {
+    let tmp = std::path::join(std::env::temp_dir(), format!("carl-hermes-jobs-{}", std::time::monotonic_ns()));
+    std::env::set_var("CARL_HOME", tmp.clone());
+    assert!(config::init_home());
+    let _ = add_job("sync-job", "every 300s", "", "/bin/echo ok", "home");
+    let before = hermes_jobs_json(true);
+    assert!(before.starts_with("{\"jobs\":["));
+    assert!(before.contains("\"name\":\"sync-job\""));
+    assert!(before.contains("\"state\":\"scheduled\""));
+    assert!(before.contains("\"no_agent\":true"));
+    assert!(before.contains("\"schedule_display\":\"every 300s\""));
+    mark_running("sync-job", 1767225600000);
+    assert_eq!(running_count(), 1);
+    let active = hermes_jobs_json(true);
+    assert!(active.contains("\"state\":\"running\""));
+    assert!(active.contains("\"last_status\":\"running\""));
+    assert!(active.contains("\"running\":true"));
+    assert!(active.contains("\"running_since\":\"2026-01-01T00:00:00.000Z\""));
+    assert!(portal_list_json().contains("\"state\":\"running\""));
+    clear_running("sync-job");
+    assert_eq!(running_count(), 0);
+    assert!(set_enabled("sync-job", false));
+    assert_eq!(hermes_jobs_json(false), "{\"jobs\":[]}");
+    assert!(hermes_jobs_json(true).contains("\"state\":\"disabled\""));
+    let _ = std::fs::remove_dir_all(tmp);
+    std::env::set_var("CARL_HOME", "");
 }

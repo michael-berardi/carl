@@ -415,7 +415,8 @@ fn handle_connection(fd: i64, lock: i64) {
         return;
     }
     if path == "/api/jobs" && method == "GET" {
-        respond(fd, 200, schedules::portal_list_json());
+        let inc = query.contains("include_disabled=true") || query.contains("include_disabled=1");
+        respond(fd, 200, schedules::hermes_jobs_json(inc));
         std::net::close(fd);
         return;
     }
@@ -426,11 +427,12 @@ fn handle_connection(fd: i64, lock: i64) {
             let jid = rest.slice(0, slash);
             let action = rest.slice(slash + 1, rest.len() as i64);
             let mut ok = false;
-            if action == "pause" { ok = schedules::set_enabled(jid, false); }
-            else if action == "resume" { ok = schedules::set_enabled(jid, true); }
-            else if action == "run" { ok = schedules::run_by_id(jid); }
+            if action == "pause" { ok = schedules::set_enabled(jid.clone(), false); }
+            else if action == "resume" { ok = schedules::set_enabled(jid.clone(), true); }
+            else if action == "run" { ok = schedules::run_by_id(jid.clone()); }
             if ok {
-                respond(fd, 200, "{\"ok\":true}");
+                let job_json = schedules::hermes_job_by_id_json(jid);
+                respond(fd, 200, format!("{{\"ok\":true,\"job\":{}}}", job_json));
             } else {
                 respond(fd, 404, error_body("not_found", "schedule not found or unknown action"));
             }
@@ -676,6 +678,7 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         }
     }
     gate::sweep();
+    schedules::sweep_running();
     let intake_q = std::sync::channel_new();
     std::env::set_var("CARL_INTAKE_QUEUE", format!("{}", intake_q));
     let mut iq: i64 = 0;

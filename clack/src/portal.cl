@@ -88,9 +88,10 @@ fn handle_status(fd: i64) {
     let upd_check = if config::effective_update_check() { "true" } else { "false" };
     let upd_auto = if config::effective_update_auto() { "true" } else { "false" };
     let body = format!(
-        "{{\"ok\":true,\"version\":{},\"startedAt\":{},\"activeRuns\":0,\"conversations\":{},\"conversationsOpen\":[],\"primary\":{},\"fallbacks\":{},\"limits\":{{}},\"telegram\":{{\"state\":{},\"error\":\"\"}},\"api\":{{\"state\":\"ok\",\"port\":{}}},\"schedules\":{},\"lessons\":{},\"updateAvailable\":null,\"updateNotes\":\"\",\"updateCheck\":{},\"updateAuto\":{}}}",
+        "{{\"ok\":true,\"version\":{},\"startedAt\":{},\"activeRuns\":{},\"conversations\":{},\"conversationsOpen\":[],\"primary\":{},\"fallbacks\":{},\"limits\":{{}},\"telegram\":{{\"state\":{},\"error\":\"\"}},\"api\":{{\"state\":\"ok\",\"port\":{}}},\"schedules\":{},\"lessons\":{},\"updateAvailable\":null,\"updateNotes\":\"\",\"updateCheck\":{},\"updateAuto\":{}}}",
         util::jq(util::version()),
         util::jq(started_at),
+        schedules::running_count(),
         conversations::open_count(),
         util::jq(primary),
         fallbacks,

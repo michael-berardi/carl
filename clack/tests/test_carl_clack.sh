@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.9"
+check "clack.toml version" "$toml_version" "1.2.10"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -682,6 +682,15 @@ csch="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST -H "Content-Typ
 contains "POST /carl/schedules adds job" "$csch" '"name":"webcheck"'
 cschl="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
 contains "GET /carl/schedules lists job" "$cschl" '"webcheck"'
+hjobs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/jobs?include_disabled=true")"
+contains "GET /api/jobs returns Hermes jobs array" "$hjobs" '"jobs":['
+contains "GET /api/jobs includes webcheck with schedule_display" "$hjobs" '"schedule_display":"every 15m"'
+hpause="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST "http://127.0.0.1:$PORTAL_PORT/api/jobs/webcheck/pause")"
+contains "POST /api/jobs/:id/pause returns disabled job" "$hpause" '"state":"disabled"'
+hvis="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/jobs")"
+check "GET /api/jobs hides disabled unless requested" "$hvis" '{"jobs":[]}'
+hres="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST "http://127.0.0.1:$PORTAL_PORT/api/jobs/webcheck/resume")"
+contains "POST /api/jobs/:id/resume returns scheduled job" "$hres" '"state":"scheduled"'
 cmsg="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST -H "Content-Type: application/json" -d '{"text":"hello portal","delta":true}' "http://127.0.0.1:$PORTAL_PORT/carl/conversations/web%3Amain/messages")"
 contains "POST /carl/conversations/:key/messages streams SSE" "$cmsg" "event: done"
 clogs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
