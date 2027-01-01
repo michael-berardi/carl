@@ -109,7 +109,7 @@ pub fn build_state_json(running: bool, exit_reason: String, tg_state: String, tg
     let api_obj = platform_json(api_eff, "", api_upd, base_extra);
     let ver = format!("carl {}", util::version());
     format!(
-        "{{\"pid\":{},\"kind\":\"carl-gateway\",\"argv\":{},\"start_time\":{},\"hermes_home\":{},\"gateway_state\":{},\"exit_reason\":{},\"restart_requested\":false,\"active_agents\":{},\"platforms\":{{\"telegram\":{},\"api_server\":{}}},\"updated_at\":{},\"code_version\":{},\"code_sha\":{}}}",
+        "{{\"pid\":{},\"kind\":\"carl-gateway\",\"argv\":{},\"start_time\":{},\"carl_home\":{},\"gateway_state\":{},\"exit_reason\":{},\"restart_requested\":false,\"active_agents\":{},\"platforms\":{{\"telegram\":{},\"api_server\":{}}},\"updated_at\":{},\"code_version\":{},\"code_sha\":{}}}",
         pid_val,
         argv_json,
         ensure_start_centisecs(),
@@ -490,14 +490,14 @@ fn rotate_message_log_if_needed(dir: String, file: String) {
     }
     let mut n: i64 = 4;
     while n >= 1 {
-        let src = std::path::join(dir.clone(), format!("hermes.jsonl.{}", n));
-        let dst = std::path::join(dir.clone(), format!("hermes.jsonl.{}", n + 1));
+        let src = std::path::join(dir.clone(), format!("carl.jsonl.{}", n));
+        let dst = std::path::join(dir.clone(), format!("carl.jsonl.{}", n + 1));
         if std::fs::is_file(src.clone()) {
             let _ = std::fs::rename(src, dst);
         }
         n = n - 1;
     }
-    let _ = std::fs::rename(file, std::path::join(dir, "hermes.jsonl.1"));
+    let _ = std::fs::rename(file, std::path::join(dir, "carl.jsonl.1"));
 }
 
 // outcome_status: "delivered" (ok:true), "failed" (ok:false), "unknown" (ok:null)
@@ -519,7 +519,7 @@ pub fn record_telegram_delivery(
     }
     let _ = std::fs::create_dir_all(dir.clone());
     chmod_mode("700", dir.clone());
-    let file = std::path::join(dir.clone(), "hermes.jsonl");
+    let file = std::path::join(dir.clone(), "carl.jsonl");
     if path_is_symlink_or_uncheckable(file.clone()) {
         util::note(format!("message log refused symlink or uncheckable file: {}", file));
         return;
@@ -556,7 +556,7 @@ pub fn record_telegram_delivery(
     std::env::set_var("CARL_MSG_LOG_SEQ", format!("{}", seq));
     let req_id = format!("carl-{}-{}-{}-{}", std::time::unix_secs(), util::self_pid(), message_id, seq);
     let line = format!(
-        "{{\"v\":1,\"ts\":{},\"writer\":\"hermes\",\"gateway\":\"carl\",\"source\":{},\"kind\":{},\"method\":\"sendMessage\",\"chatId\":{},\"messageId\":{},\"text\":{},\"buttons\":{},\"file\":null,\"job\":{},\"alert\":{},\"ok\":{},\"error\":{},\"status\":{},\"requestId\":{},\"masked\":{},\"exact\":{}}}\n",
+        "{{\"v\":1,\"ts\":{},\"writer\":\"carl\",\"gateway\":\"carl\",\"source\":{},\"kind\":{},\"method\":\"sendMessage\",\"chatId\":{},\"messageId\":{},\"text\":{},\"buttons\":{},\"file\":null,\"job\":{},\"alert\":{},\"ok\":{},\"error\":{},\"status\":{},\"requestId\":{},\"masked\":{},\"exact\":{}}}\n",
         util::jq(util::iso_now()),
         util::jq(source),
         util::jq(kind),

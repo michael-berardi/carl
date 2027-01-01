@@ -372,7 +372,7 @@ fn normalize_job(item: String) -> String {
     obj
 }
 
-pub fn hermes_job_json(item: String) -> String {
+pub fn api_job_json(item: String) -> String {
     let id = util::js(item.clone(), "id");
     let mut name = util::js(item.clone(), "name");
     if name.is_empty() { name = id.clone(); }
@@ -437,7 +437,7 @@ pub fn hermes_job_json(item: String) -> String {
     )
 }
 
-pub fn hermes_jobs_json(include_disabled: bool) -> String {
+pub fn api_jobs_json(include_disabled: bool) -> String {
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut out = "{\"jobs\":[";
@@ -448,7 +448,7 @@ pub fn hermes_jobs_json(include_disabled: bool) -> String {
         let enabled = util::jbool(item.clone(), "enabled", true);
         if include_disabled || enabled {
             if !first { out = format!("{},", out); }
-            out = format!("{}{}", out, hermes_job_json(item));
+            out = format!("{}{}", out, api_job_json(item));
             first = false;
         }
         i = i + 1;
@@ -456,14 +456,14 @@ pub fn hermes_jobs_json(include_disabled: bool) -> String {
     format!("{}]}}", out)
 }
 
-pub fn hermes_job_by_id_json(id: String) -> String {
+pub fn api_job_by_id_json(id: String) -> String {
     let arr = load_all();
     let len = util::jarr_len(arr.clone());
     let mut i: i64 = 0;
     while i < len {
         let item = util::jarr_item(arr.clone(), i);
         if util::js(item.clone(), "id") == id {
-            return hermes_job_json(item);
+            return api_job_json(item);
         }
         i = i + 1;
     }
@@ -1312,16 +1312,16 @@ fn test_cron_and_field_preservation() {
 }
 
 #[test]
-fn test_hermes_jobs_and_running_state() {
+fn test_api_jobs_and_running_state() {
     let prev_home = util::env_or("CARL_HOME", "");
     let prev_state = util::env_or("CARL_STATE_DIR", "");
-    let tmp = std::path::join(std::env::temp_dir(), format!("carl-hermes-jobs-{}", std::time::monotonic_ns()));
+    let tmp = std::path::join(std::env::temp_dir(), format!("carl-api-jobs-{}", std::time::monotonic_ns()));
     let state = std::path::join(tmp.clone(), "state");
     std::env::set_var("CARL_HOME", tmp.clone());
     std::env::set_var("CARL_STATE_DIR", state);
     assert!(config::init_home());
     let _ = add_job("sync-job", "every 300s", "", "/bin/echo ok", "home");
-    let before = hermes_jobs_json(true);
+    let before = api_jobs_json(true);
     assert!(before.starts_with("{\"jobs\":["));
     assert!(before.contains("\"name\":\"sync-job\""));
     assert!(before.contains("\"state\":\"scheduled\""));
@@ -1330,7 +1330,7 @@ fn test_hermes_jobs_and_running_state() {
     assert!(try_claim_running("sync-job", 1767225600000));
     assert!(!try_claim_running("sync-job", 1767225605000));
     assert_eq!(running_count(), 1);
-    let active = hermes_jobs_json(true);
+    let active = api_jobs_json(true);
     assert!(active.contains("\"state\":\"running\""));
     assert!(active.contains("\"last_status\":\"running\""));
     assert!(active.contains("\"running\":true"));
@@ -1341,8 +1341,8 @@ fn test_hermes_jobs_and_running_state() {
     clear_running_if_owned("sync-job", 1767225600000);
     assert_eq!(running_count(), 0);
     assert!(set_enabled("sync-job", false));
-    assert_eq!(hermes_jobs_json(false), "{\"jobs\":[]}");
-    assert!(hermes_jobs_json(true).contains("\"state\":\"disabled\""));
+    assert_eq!(api_jobs_json(false), "{\"jobs\":[]}");
+    assert!(api_jobs_json(true).contains("\"state\":\"disabled\""));
 
     // Concurrent non-blocking dispatch: a slow job must not block a fast due job on CARL_SCHED_QUEUE.
     let lock = std::sync::mutex_new();

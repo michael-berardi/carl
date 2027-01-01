@@ -416,7 +416,7 @@ fn handle_connection(fd: i64, lock: i64) {
     }
     if path == "/api/jobs" && method == "GET" {
         let inc = query.contains("include_disabled=true") || query.contains("include_disabled=1");
-        respond(fd, 200, schedules::hermes_jobs_json(inc));
+        respond(fd, 200, schedules::api_jobs_json(inc));
         std::net::close(fd);
         return;
     }
@@ -431,7 +431,7 @@ fn handle_connection(fd: i64, lock: i64) {
             else if action == "resume" { ok = schedules::set_enabled(jid.clone(), true); }
             else if action == "run" { ok = schedules::trigger_run_by_id(jid.clone()); }
             if ok {
-                let job_json = schedules::hermes_job_by_id_json(jid);
+                let job_json = schedules::api_job_by_id_json(jid);
                 respond(fd, 200, format!("{{\"ok\":true,\"job\":{}}}", job_json));
             } else {
                 respond(fd, 404, error_body("not_found", "schedule not found or unknown action"));
@@ -447,7 +447,7 @@ fn handle_connection(fd: i64, lock: i64) {
         return;
     }
     if path == "/api/intake/capabilities" && method == "GET" {
-        respond(fd, 200, "{\"contract\":\"hermes.canonical-intake.v1\",\"durable\":true,\"idempotent\":true,\"canonicalMessaging\":true}");
+        respond(fd, 200, "{\"contract\":\"carl.canonical-intake.v1\",\"durable\":true,\"idempotent\":true,\"canonicalMessaging\":true}");
         std::net::close(fd);
         return;
     }
@@ -886,12 +886,12 @@ fn handle_compat_session(fd: i64, method: String, path: String, query: String, h
             let st = util::js(prior, "state");
             if st == "route_changed" {
                 respond(fd, 202, format!(
-                    "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
+                    "{{\"contract\":\"carl.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
                     util::jq(request_id), util::jq(session_id)
                 ));
             } else {
                 respond(fd, 202, format!(
-                    "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
+                    "{{\"contract\":\"carl.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
                     util::jq(request_id), util::jq(session_id)
                 ));
             }
@@ -906,7 +906,7 @@ fn handle_compat_session(fd: i64, method: String, path: String, query: String, h
             let _ = util::write_private(rec_path, format!("{}\n", rec));
             std::sync::mutex_unlock(lock);
             respond(fd, 202, format!(
-                "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
+                "{{\"contract\":\"carl.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true,\"execution\":\"route_changed\"}}",
                 util::jq(request_id), util::jq(session_id)
             ));
             return true;
@@ -925,7 +925,7 @@ fn handle_compat_session(fd: i64, method: String, path: String, query: String, h
             run_intake_job(job);
         }
         respond(fd, 202, format!(
-            "{{\"contract\":\"hermes.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
+            "{{\"contract\":\"carl.canonical-intake.v1\",\"requestId\":{},\"sessionId\":{},\"accepted\":true}}",
             util::jq(request_id), util::jq(session_id)
         ));
         return true;

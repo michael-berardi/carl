@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.13"
+check "clack.toml version" "$toml_version" "1.2.14"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -469,7 +469,7 @@ if grep -q "$BOT_TOKEN" "$TMP/tg.out" "$TMP/tg.err" 2>/dev/null; then fail "tele
 contains "telegram: unlisted chat is logged locally" "$(cat "$TMP/tg.err")" "ignored a message from chat 999"
 check "telegram: used approvals are kept as records, none pending" "$(ls "$CARL_STATE_DIR/approvals/pending" | wc -l | tr -d ' '):$(ls "$CARL_STATE_DIR/approvals/used" | wc -l | tr -d ' ')" "0:2"
 
-# carl send -t telegram:<chat> --json contract (Hermes-compatible success + positive message_id + default HOME hermes.jsonl receipt log)
+# carl send -t telegram:<chat> --json contract (success + positive message_id + default HOME carl.jsonl receipt log)
 FAKE_HOME="$TMP/fake-home"; mkdir -p "$FAKE_HOME"
 send_out="$(HOME="$FAKE_HOME" CARL_TELEGRAM_API_BASE="$TG_BASE" CARL_TELEGRAM_BOT_TOKEN="$BOT_TOKEN" ULTRABOT_LOG_SOURCE="alert" ULTRABOT_LOG_KIND="done" ULTRABOT_LOG_JOB="J-41,J-42" ULTRABOT_LOG_ALERT="a1,a2" "$BIN" send -t telegram:4242 --json "hello alert $BOT_TOKEN")"
 send_rc=$?
@@ -489,8 +489,8 @@ ok = (
 print("ok" if ok else repr(d))
 PY
 )" "ok"
-DEFAULT_HERMES_LOG="$FAKE_HOME/.ultraterm/logs/ultrabot-messages/hermes.jsonl"
-check "telegram send writes v1 receipt under \$HOME (not CARL_HOME) with masked text & comma IDs" "$(python3 - "$DEFAULT_HERMES_LOG" "$send_out" "$BOT_TOKEN" <<'PY'
+DEFAULT_CARL_LOG="$FAKE_HOME/.ultraterm/logs/ultrabot-messages/carl.jsonl"
+check "telegram send writes v1 receipt under \$HOME (not CARL_HOME) with masked text & comma IDs" "$(python3 - "$DEFAULT_CARL_LOG" "$send_out" "$BOT_TOKEN" <<'PY'
 import json, os, sys
 path, raw, tok = sys.argv[1], sys.argv[2], sys.argv[3]
 mode = os.stat(path).st_mode & 0o777
@@ -499,7 +499,7 @@ res = json.loads(raw)
 ok = (
     mode == 0o600
     and row.get("v") == 1
-    and row.get("writer") == "hermes"
+    and row.get("writer") == "carl"
     and row.get("gateway") == "carl"
     and row.get("source") == "alert"
     and row.get("kind") == "done"
@@ -683,7 +683,7 @@ contains "POST /carl/schedules adds job" "$csch" '"name":"webcheck"'
 cschl="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/schedules")"
 contains "GET /carl/schedules lists job" "$cschl" '"webcheck"'
 hjobs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/jobs?include_disabled=true")"
-contains "GET /api/jobs returns Hermes jobs array" "$hjobs" '"jobs":['
+contains "GET /api/jobs returns jobs array" "$hjobs" '"jobs":['
 contains "GET /api/jobs includes webcheck with schedule_display" "$hjobs" '"schedule_display":"every 15m"'
 hpause="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" -X POST "http://127.0.0.1:$PORTAL_PORT/api/jobs/webcheck/pause")"
 contains "POST /api/jobs/:id/pause returns disabled job" "$hpause" '"state":"disabled"'
@@ -696,7 +696,7 @@ contains "POST /carl/conversations/:key/messages streams SSE" "$cmsg" "event: do
 clogs="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/carl/logs?lines=20")"
 contains "GET /carl/logs returns log data" "$clogs" '"data":['
 icap="$(curl -fsS -H "Authorization: Bearer $PORTAL_TOK" "http://127.0.0.1:$PORTAL_PORT/api/intake/capabilities")"
-contains "GET /api/intake/capabilities reports canonical intake" "$icap" '"contract":"hermes.canonical-intake.v1"'
+contains "GET /api/intake/capabilities reports canonical intake" "$icap" '"contract":"carl.canonical-intake.v1"'
 icode="$(curl -s -o "$TMP/intake1.body" -w '%{http_code}' -H "Authorization: Bearer $PORTAL_TOK" -H "Idempotency-Key: req-compat-1" -H "Content-Type: application/json" -X POST -d '{"message":"hello compat","mirror":false,"recipient":""}' "http://127.0.0.1:$PORTAL_PORT/api/sessions/telegram%3Adm%3A4242/intake")"
 check "POST /api/sessions/:id/intake returns 202" "$icode" "202"
 contains "POST /api/sessions/:id/intake accepts request" "$(cat "$TMP/intake1.body")" '"accepted":true'

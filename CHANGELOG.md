@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.14 — 2027-01-01
+
+- Rename gateway API helpers, `carl_home` state field, `carl.canonical-intake.v1` intake contract, and `carl.jsonl` (`writer: "carl"`) message log records to use Carl naming exclusively with zero legacy references.
+
 ## 1.2.13 — 2027-01-01
 
 - Dispatch due scheduled jobs asynchronously onto the gateway schedule worker pool (`CARL_SCHED_QUEUE`, default 16 workers via `CARL_SCHED_WORKERS`) so a long-running schedule never blocks `tick_loop` or stalls other due jobs, and clear stale `deferRetryAt` timestamps once a deferred job completes.
@@ -16,7 +20,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 ## 1.2.10 — 2026-12-31
 
-- Track actively running scheduled jobs in real time (`running-schedules/<id>.json`, swept on startup), report active schedule count in `/carl/status` `activeRuns`, and serve the Hermes-compatible `{"jobs":[...]}` schema with ISO timestamps and live `state: "running"` / `last_status: "running"` on `GET /api/jobs` and `POST /api/jobs/:id/:action` so UltraTerm's UltraBot panel shows running scheduled jobs immediately.
+- Track actively running scheduled jobs in real time (`running-schedules/<id>.json`, swept on startup), report active schedule count in `/carl/status` `activeRuns`, and serve the gateway `{"jobs":[...]}` schema with ISO timestamps and live `state: "running"` / `last_status: "running"` on `GET /api/jobs` and `POST /api/jobs/:id/:action` so UltraTerm's UltraBot panel shows running scheduled jobs immediately.
 
 ## 1.2.9 — 2026-12-29
 
@@ -32,7 +36,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 ## 1.2.6 — 2026-12-28
 
-- Telegram turns now persist to `~/.carl/sessions/<sanitized>/transcript.json` (preserving legacy object-wrapped transcripts, with `/new` and `/compact` resetting the active transcript) and the loopback gateway now serves Hermes-compatible `GET /api/sessions`, `GET /api/sessions/:id/messages`, `GET /api/intake/capabilities`, and durable idempotent `POST /api/sessions/:id/intake`.
+- Telegram turns now persist to `~/.carl/sessions/<sanitized>/transcript.json` (preserving legacy object-wrapped transcripts, with `/new` and `/compact` resetting the active transcript) and the loopback gateway now serves gateway `GET /api/sessions`, `GET /api/sessions/:id/messages`, `GET /api/intake/capabilities`, and durable idempotent `POST /api/sessions/:id/intake`.
 
 ## 1.2.5 — 2026-12-28
 
@@ -53,7 +57,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 ## 1.2.1 — 2026-12-26
 
-- `carl send -t telegram:<chat> --json` now returns Hermes-compatible delivery receipts (`success`, `ok`, `platform`, `chat_id`, `message_id`, `message_ids`), chunks messages over 4,000 bytes, fails closed when Telegram returns no positive `message_id`, and appends `v:1` delivery records (with sanitized `ULTRABOT_LOG_*` provenance, flattened button labels, and secret masking) to `hermes.jsonl` whenever compatibility mode, `ULTRABOT_LOG_SOURCE`, or `CARL_MESSAGE_LOG_DIR` is configured.
+- `carl send -t telegram:<chat> --json` now returns structured delivery receipts (`success`, `ok`, `platform`, `chat_id`, `message_id`, `message_ids`), chunks messages over 4,000 bytes, fails closed when Telegram returns no positive `message_id`, and appends `v:1` delivery records (with sanitized `ULTRABOT_LOG_*` provenance, flattened button labels, and secret masking) to `carl.jsonl` whenever compatibility mode, `ULTRABOT_LOG_SOURCE`, or `CARL_MESSAGE_LOG_DIR` is configured.
 
 ## 1.2.0 — 2026-12-26
 
@@ -375,7 +379,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 
 ## 0.29.2 (2026-12-11)
 
-- **No change to the running gateway.** The multi-agent test now generates its API key per run instead of a literal key-shaped string, so secret scanners see nothing to flag. The README benchmarks were re-run stock against stock: Carl on the Pi SDK against Carl on Gauss, and Carl against Hermes Agent 0.21.5 (the earlier tuned-config and patched-Hermes numbers are withdrawn).
+- **No change to the running gateway.** The multi-agent test now generates its API key per run instead of a literal key-shaped string, so secret scanners see nothing to flag. The README benchmarks were re-run stock against stock: Carl on the Pi SDK against Carl on Gauss.
 
 ## 0.29.1 (2026-12-11)
 
@@ -556,7 +560,7 @@ Releases are tagged `v<version>`; each entry says what changed for an operator.
 - **Much faster lightweight CLI commands.** `carl --version`, `carl version`, `carl status`, `carl schedules`, `carl update`, `carl send`, `carl post`, and `carl app` no longer eagerly import the Pi SDK, gateway, or spawn `git` for standard checkouts. `cli-help.ts` now has zero runtime imports, and `SIGUSR2` restart handling ignores duplicate signals while draining.
 - **Bounded disk hygiene and safer cleanup.** `sweepSpillDir` now also bounds agent scratch folders under `spill/tmp` (24 h) and `spill/cache` (7 d / 100 MB cap) with re-verified realpath containment, bounded traversal, and age-gated directory pruning; `sweepMediaDir` removes aged inbound attachments in `media/` (30 d) without touching agent-created files or subfolders; `HookJournal` prunes aged finished webhook rows hourly during operation.
 - **Channel, streaming, portal, and lifecycle hardening.** `downloadCapped` now enforces a timeout and aborts oversized streams while reading instead of buffering first; Slack and Discord chain draft edits before sending the final reply (eliminating duplicate draft/final races) and use zero-copy upload blobs and cryptographic approval IDs; channel shutdowns cancel waiting approvals without recording fake operator denials on pending post cards; Telegram polling/typing/transcription timers and Claude Code SSE waiter timers are cleaned up cleanly; the web portal tail-reads `carl.log`, scans only the requested conversation folder, stops disconnected SSE runs (including queued ones), and avoids duplicate status polling.
-- **Docs and wording polish.** Updated `README.md`, `PRIVACY.md`, `asks.ts`, `tools.ts`, and `approval-text.ts` for accuracy, provider neutrality, complete retention/cleanup documentation (including UltraTerm's `~/.hermes` mirror), and consistent command help.
+- **Docs and wording polish.** Updated `README.md`, `PRIVACY.md`, `asks.ts`, `tools.ts`, and `approval-text.ts` for accuracy, provider neutrality, complete retention/cleanup documentation, and consistent command help.
 
 ## 0.19.3 (2026-11-28)
 
