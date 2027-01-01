@@ -682,8 +682,9 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
     schedules::sweep_running();
     let sched_q = std::sync::channel_new();
     std::env::set_var("CARL_SCHED_QUEUE", format!("{}", sched_q));
+    let sched_workers = util::clamp_i64(util::env_i64("CARL_SCHED_WORKERS", 16), 4, 64);
     let mut sq: i64 = 0;
-    while sq < 4 {
+    while sq < sched_workers {
         let _ = std::thread::spawn(schedules::run_worker_loop, sched_q);
         sq = sq + 1;
     }

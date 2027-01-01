@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.13 — 2027-01-01
+
+- Dispatch due scheduled jobs asynchronously onto the gateway schedule worker pool (`CARL_SCHED_QUEUE`, default 16 workers via `CARL_SCHED_WORKERS`) so a long-running schedule never blocks `tick_loop` or stalls other due jobs, and clear stale `deferRetryAt` timestamps once a deferred job completes.
+
 ## 1.2.12 — 2027-01-01
 
 - Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls). The end-to-end tests pass with Gauss 2.3.18.

@@ -805,6 +805,8 @@ fn update_job_fields(
     }
     if defer_retry_ms > 0 {
         obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_retry_ms));
+    } else if util::ji(obj.clone(), "deferRetryAt", 0) > 0 {
+        obj = util::json_set_field(obj, "deferRetryAt", "null");
     }
     obj
 }
@@ -956,6 +958,8 @@ fn merge_run_outcome(latest: String, outcome: String) -> String {
     let defer_ms = util::ji(outcome, "deferRetryAt", 0);
     if defer_ms > 0 {
         obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_ms));
+    } else if util::ji(obj.clone(), "deferRetryAt", 0) > 0 {
+        obj = util::json_set_field(obj, "deferRetryAt", "null");
     }
     obj
 }
@@ -1113,6 +1117,7 @@ pub fn tick_due() -> i64 {
         }
         idx = idx + 1;
     }
+    let q = util::env_i64("CARL_SCHED_QUEUE", 0);
     let mut ran: i64 = 0;
     for id in ids {
         let now_ms = std::time::unix_ms();
@@ -1121,8 +1126,13 @@ pub fn tick_due() -> i64 {
         if item.is_empty() || item == "BUSY" {
             continue;
         }
-        let updated = execute_job_once(item, now_ms);
-        save_updated_job_and_release(id, updated, now_ms);
+        if q > 0 {
+            let payload = format!("{{\"id\":{},\"startedAt\":{}}}", util::jq(id), now_ms);
+            let _ = std::sync::channel_send(q, payload);
+        } else {
+            let updated = execute_job_once(item, now_ms);
+            save_updated_job_and_release(id, updated, now_ms);
+        }
         ran = ran + 1;
     }
     ran
@@ -1303,8 +1313,12 @@ fn test_cron_and_field_preservation() {
 
 #[test]
 fn test_hermes_jobs_and_running_state() {
+    let prev_home = util::env_or("CARL_HOME", "");
+    let prev_state = util::env_or("CARL_STATE_DIR", "");
     let tmp = std::path::join(std::env::temp_dir(), format!("carl-hermes-jobs-{}", std::time::monotonic_ns()));
+    let state = std::path::join(tmp.clone(), "state");
     std::env::set_var("CARL_HOME", tmp.clone());
+    std::env::set_var("CARL_STATE_DIR", state);
     assert!(config::init_home());
     let _ = add_job("sync-job", "every 300s", "", "/bin/echo ok", "home");
     let before = hermes_jobs_json(true);
@@ -1329,6 +1343,54 @@ fn test_hermes_jobs_and_running_state() {
     assert!(set_enabled("sync-job", false));
     assert_eq!(hermes_jobs_json(false), "{\"jobs\":[]}");
     assert!(hermes_jobs_json(true).contains("\"state\":\"disabled\""));
+
+    // Concurrent non-blocking dispatch: a slow job must not block a fast due job on CARL_SCHED_QUEUE.
+    let lock = std::sync::mutex_new();
+    let q = std::sync::channel_new();
+    std::env::set_var("CARL_SCHED_LOCK", format!("{}", lock));
+    std::env::set_var("CARL_SCHED_QUEUE", format!("{}", q));
+    let _ = std::thread::spawn(run_worker_loop, q);
+    let _ = std::thread::spawn(run_worker_loop, q);
+    let past = std::time::unix_ms() - 60000;
+    let slow = format!(
+        "{{\"id\":\"j-slow\",\"name\":\"slow-job\",\"when\":\"every 3600s\",\"command\":\"/bin/sleep 2\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":0,\"noop_runs\":0,\"nextRunAt\":{},\"lastRunAt\":null,\"lastStatus\":null,\"lastError\":null}}",
+        past
+    );
+    let fast = format!(
+        "{{\"id\":\"j-fast\",\"name\":\"fast-job\",\"when\":\"every 3600s\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":0,\"noop_runs\":0,\"nextRunAt\":{},\"lastRunAt\":null,\"lastStatus\":null,\"lastError\":null,\"deferRetryAt\":{}}}",
+        past, past
+    );
+    assert!(save_all(format!("[{},{}]", slow, fast)));
+    let t0 = std::time::unix_ms();
+    let dispatched = tick_due();
+    let dt = std::time::unix_ms() - t0;
+    assert_eq!(dispatched, 2);
+    assert!(dt < 1000);
+    let mut fast_done_while_slow_running = false;
+    let mut tries: i64 = 0;
+    while tries < 40 {
+        std::time::sleep_ms(50);
+        let fj = find_job_by_id("j-fast");
+        if util::ji(fj.clone(), "runs", 0) == 1 && running_started_ms("j-slow") > 0 {
+            assert_eq!(util::js(fj.clone(), "lastStatus"), "ok");
+            assert_eq!(util::ji(fj, "deferRetryAt", 0), 0);
+            fast_done_while_slow_running = true;
+            break;
+        }
+        tries = tries + 1;
+    }
+    assert!(fast_done_while_slow_running);
+    let mut wait_slow: i64 = 0;
+    while wait_slow < 80 && running_count() > 0 {
+        std::time::sleep_ms(50);
+        wait_slow = wait_slow + 1;
+    }
+    assert_eq!(running_count(), 0);
+    assert_eq!(util::ji(find_job_by_id("j-slow"), "runs", 0), 1);
+
+    std::env::set_var("CARL_SCHED_QUEUE", "");
+    std::env::set_var("CARL_SCHED_LOCK", "");
+    std::env::set_var("CARL_HOME", prev_home);
+    std::env::set_var("CARL_STATE_DIR", prev_state);
     let _ = std::fs::remove_dir_all(tmp);
-    std::env::set_var("CARL_HOME", "");
 }
