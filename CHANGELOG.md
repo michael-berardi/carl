@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.12 — 2027-01-01
+
+- Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls). The end-to-end tests pass with Gauss 2.3.18.
+
 ## 1.2.11 — 2026-12-31
 
 - Hardened scheduled-job concurrency and persistence: exclusive mutex-guarded running claims and ownership-checked clears, fresh per-job reload in `tick_due`, outcome-only merges preserving concurrent edits, and asynchronous background dispatch for `POST /api/jobs/:id/run` and `POST /carl/schedules/:id/run`.
