@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.18 — 2027-01-02
+
+- Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.12.0. End-to-end tests verified with Gauss 2.3.21.
+
 ## 1.2.17 — 2027-01-02
 
 - Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.11.0. End-to-end tests verified with Gauss 2.3.20.
