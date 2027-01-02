@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.17 — 2027-01-02
+
+- Rebuilt the macOS arm64 and static Linux arm64/x86_64 release binaries on Clack 0.11.0. End-to-end tests verified with Gauss 2.3.20.
+
 ## 1.2.16 — 2027-01-02
 
 - Bound automatic fast retries (default `maxRetries: 5`, or `CARL_SCHED_MAX_RETRIES`) so persistently failing schedules escalate cleanly to `failed` (`retrying: false`) instead of remaining stuck in `retrying` indefinitely while continuing hourly/scheduled recovery checks.
