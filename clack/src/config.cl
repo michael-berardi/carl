@@ -39,6 +39,10 @@ pub fn logs_file() -> String {
     std::path::join(std::path::join(carl_home(), "logs"), "carl.log")
 }
 
+pub fn schedule_errors_file() -> String {
+    std::path::join(std::path::join(carl_home(), "logs"), "schedule-errors.log")
+}
+
 pub fn schedules_file() -> String {
     std::path::join(carl_home(), "schedules.json")
 }
@@ -506,6 +510,30 @@ pub fn append_log(level: String, msg: String) {
         }
     }
     let _ = std::fs::write_atomic(p, format!("{}{}", existing, line));
+}
+
+pub fn append_schedule_error(line: String) {
+    let dir = std::path::join(carl_home(), "logs");
+    let _ = std::fs::create_dir_all(dir);
+    let p = schedule_errors_file();
+    let mut existing = String::new();
+    if std::fs::is_file(p.clone()) {
+        let r = std::fs::read_to_string(p.clone());
+        if r.is_ok() {
+            existing = r.unwrap();
+            if (existing.len() as i64) > 262144 {
+                let start = (existing.len() as i64) - 131072;
+                let cut = existing.slice(start, existing.len() as i64);
+                let nl = cut.find("\n");
+                if nl >= 0 {
+                    existing = cut.slice(nl + 1, cut.len() as i64);
+                } else {
+                    existing = cut;
+                }
+            }
+        }
+    }
+    let _ = util::write_private(p, format!("{}{}", existing, line));
 }
 
 pub fn read_logs_json(limit: i64) -> String {

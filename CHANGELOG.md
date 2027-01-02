@@ -2,6 +2,10 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.15 — 2027-01-01
+
+- Automatically retry failed enabled schedules on bounded backoff (1m, 2m, 5m, 10m, then every 15m, capped at the normal interval) until they succeed and resume their normal schedule, recover pre-existing failed schedules into retry mode on gateway startup, expose `retrying` / `retry_at` / `retrying_since` / `last_triage_at` on `/api/jobs` (and camelCase equivalents on `/carl/schedules`), log failures to `logs/schedule-errors.log`, suppress chat spam on the first two transient retries, support an optional `hooks["schedule-failure"]` self-triage hook, and add `carl schedules run|pause|resume`.
+
 ## 1.2.14 — 2027-01-01
 
 - Rename gateway API helpers, `carl_home` state field, `carl.canonical-intake.v1` intake contract, and `carl.jsonl` (`writer: "carl"`) message log records to use Carl naming exclusively with zero legacy references.

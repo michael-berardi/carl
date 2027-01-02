@@ -29,7 +29,7 @@ mod mcpcall;
 mod gateway;
 
 fn usage() -> String {
-    "carl — native Clack bot gateway for AI agents (private, free, neutral)\n\nUsage:\n  carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]\n  carl init                     create starter ~/.carl home & psyche files\n  carl setup [--provider P] [--model M] [--non-interactive]\n  carl doctor [--json]          check runtime, gauss, sandbox, config & channels\n  carl status [--json]          inspect live gateway or local state\n  carl ask [-c key] <text>      run one turn through Gauss\n  carl mcp-call <server>/<tool> [json]  trusted MCP server, for the agent of a turn\n  carl prompt [--full]          inspect system prompt, psyche & tool overhead\n  carl policy check <command>   classify a command (allow / confirm / deny)\n  carl send -t <ch>:<id> <text> send via telegram:, slack:, or discord:\n  carl schedules [list|add|remove|audit]\n  carl reflect [--pending|--approve ID|--decline ID|--revert ID]\n  carl post [status|dry-run|approve] [draft]\n  carl login [provider] [--api-key KEY]\n  carl logout <provider>\n  carl app [--open]             show or open the local web portal\n  carl update [--check|--json|--rollback]\n  carl --version | --help\n\nEnvironment:\n  CARL_HOME                 home directory (default ~/.carl)\n  CARL_API_TOKEN            bearer token required on /v1 routes when set\n  CARL_GAUSS_BIN            Gauss binary (defaults to `gauss` on PATH)\n  CARL_PROVIDER, CARL_MODEL passed to Gauss when set; no built-in default\n  CARL_TELEGRAM_BOT_TOKEN   Telegram Bot API token for --telegram & send\n  CARL_ALLOWED_CHAT_IDS     comma-separated Telegram chat ids (strict allowlist)\n  CARL_HOST, CARL_PORT      gateway bind defaults (127.0.0.1:8642)"
+    "carl — native Clack bot gateway for AI agents (private, free, neutral)\n\nUsage:\n  carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]\n  carl init                     create starter ~/.carl home & psyche files\n  carl setup [--provider P] [--model M] [--non-interactive]\n  carl doctor [--json]          check runtime, gauss, sandbox, config & channels\n  carl status [--json]          inspect live gateway or local state\n  carl ask [-c key] <text>      run one turn through Gauss\n  carl mcp-call <server>/<tool> [json]  trusted MCP server, for the agent of a turn\n  carl prompt [--full]          inspect system prompt, psyche & tool overhead\n  carl policy check <command>   classify a command (allow / confirm / deny)\n  carl send -t <ch>:<id> <text> send via telegram:, slack:, or discord:\n  carl schedules [list|add|run|pause|resume|remove|audit]\n  carl reflect [--pending|--approve ID|--decline ID|--revert ID]\n  carl post [status|dry-run|approve] [draft]\n  carl login [provider] [--api-key KEY]\n  carl logout <provider>\n  carl app [--open]             show or open the local web portal\n  carl update [--check|--json|--rollback]\n  carl --version | --help\n\nEnvironment:\n  CARL_HOME                 home directory (default ~/.carl)\n  CARL_API_TOKEN            bearer token required on /v1 routes when set\n  CARL_GAUSS_BIN            Gauss binary (defaults to `gauss` on PATH)\n  CARL_PROVIDER, CARL_MODEL passed to Gauss when set; no built-in default\n  CARL_TELEGRAM_BOT_TOKEN   Telegram Bot API token for --telegram & send\n  CARL_ALLOWED_CHAT_IDS     comma-separated Telegram chat ids (strict allowlist)\n  CARL_HOST, CARL_PORT      gateway bind defaults (127.0.0.1:8642)"
 }
 
 fn check_json(name: String, status: String, detail: String) -> String {
@@ -277,9 +277,14 @@ fn run_cli() -> i64 {
         return mcpcall::cmd_mcp_call(args);
     }
     config::load_env_file();
-    // Both belong to this process alone; a value inherited from another Carl would name nothing here.
+    // Process-local handles and PID cache belong to this process alone; values inherited from another Carl name nothing here.
     std::env::set_var("CARL_SPAWN_LOCK", format!("{}", std::sync::mutex_new()));
     std::env::set_var("CARL_TURN_QUEUE", "");
+    std::env::set_var("CARL_SELF_PID", "");
+    std::env::set_var("CARL_SCHED_PID", "");
+    std::env::set_var("CARL_SCHED_LOCK", "");
+    std::env::set_var("CARL_SCHED_QUEUE", "");
+    std::env::set_var("CARL_INTAKE_QUEUE", "");
     if n < 2 {
         println!("{}", usage());
         return 2;

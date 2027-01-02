@@ -300,9 +300,11 @@ $("#new-conversation").addEventListener("click", () => {
 /** How a job's last run ended. The reason often begins with the same word ("interrupted by restart"), which is said once. */
 function lastRun(j) {
   if (!j.lastStatus) return el("span", { class: "none" }, "never");
+  const label = j.retrying && j.lastStatus !== "running" ? `retrying (${j.failureStreak || 1})` : j.lastStatus;
+  const cls = j.retrying && j.lastStatus !== "running" ? "retrying" : j.lastStatus;
   const why = plain(j.lastError || "");
   const rest = why.toLowerCase().startsWith(j.lastStatus) && !/^\w/.test(why.slice(j.lastStatus.length)) ? why.slice(j.lastStatus.length).replace(/^[\s:]+/, "") : why;
-  return el("span", {}, el("span", { class: `state ${j.lastStatus}` }, j.lastStatus),
+  return el("span", {}, el("span", { class: `state ${cls}` }, label),
     rest ? el("span", { class: "why", title: j.lastError }, ` ${clip(rest, 160)}`) : null,
     j.lastRunAt ? el("small", {}, ` ${time(j.lastRunAt)}`) : null);
 }

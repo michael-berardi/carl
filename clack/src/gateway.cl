@@ -678,8 +678,10 @@ pub fn serve(host: String, port: i64, telegram_on: bool, once: bool) -> i64 {
         }
     }
     gate::sweep();
+    std::env::set_var("CARL_SCHED_PID", format!("{}", util::self_pid()));
     std::env::set_var("CARL_SCHED_LOCK", format!("{}", std::sync::mutex_new()));
     schedules::sweep_running();
+    let _ = schedules::recover_failed_schedules();
     let sched_q = std::sync::channel_new();
     std::env::set_var("CARL_SCHED_QUEUE", format!("{}", sched_q));
     let sched_workers = util::clamp_i64(util::env_i64("CARL_SCHED_WORKERS", 16), 4, 64);

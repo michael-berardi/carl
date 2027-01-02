@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.14"
+check "clack.toml version" "$toml_version" "1.2.15"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -989,6 +989,72 @@ contains "a server that ends at once is reported" "$(mc "$BIN mcp-call fake/note
 if [ $((SECONDS - mc_at)) -lt 20 ]; then pass "a server that ends at once is not waited for"; else fail "a server that ends at once is not waited for"; fi
 contains "oversized arguments are refused" "$(mc "$BIN mcp-call fake/note \"{\\\"a\\\":\\\"\$(printf %09000d 0)\\\"}\"")" "longer than 8000 bytes"
 contains "mcp-call outside a turn is refused" "$(CARL_HOME="$MC" CARL_STATE_DIR="$MC/state" "$BIN" mcp-call fake/note '{}' 2>&1)" "only an agent that Carl is running"
+
+echo "--- schedule auto-retry and failure triage hook"
+SR="$TMP/sched-retry"; mkdir -p "$SR"
+SR_FLAG="$SR/fixed.flag"
+SR_TRIAGE="$SR/triage.seen"
+cat >"$SR/mock-triage-gauss.sh" <<'SH'
+#!/bin/sh
+prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help) echo "  --tool-gate <program>       Ask this program before every Bash command"; exit 0 ;;
+    -p) prompt="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$prompt" >> "$CARL_TRIAGE_OUT"
+echo "triaged"
+SH
+chmod +x "$SR/mock-triage-gauss.sh"
+printf '{"hooks":{"schedule-failure":{"prompt":"Triage failed schedule: {{payload}}","deliver":"none","afterFailures":2,"cooldownMinutes":60}}}' >"$SR/carl.json"
+NOW_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+cat >"$SR/schedules.json" <<JSON
+{"jobs":[{"id":"j-flaky","name":"flaky-job","when":"every 60m","command":"test -f '$SR_FLAG' || (echo transient-err >&2; exit 1)","deliver":"none","enabled":true,"unsandboxed":true,"runs":0,"noop_runs":0,"nextRunAt":$((NOW_MS + 3600000)),"lastRunAt":null,"lastStatus":null,"lastError":null}]}
+JSON
+# 1st failure via CLI `schedules run`: enters retry mode, logs error, does not fire triage yet (afterFailures=2)
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_GAUSS_BIN="$SR/mock-triage-gauss.sh" CARL_TRIAGE_OUT="$SR_TRIAGE" CARL_SCHED_RETRY_BASE_SECS=1 "$BIN" schedules run flaky-job 2>&1 || true)"
+contains "schedules run reports failure and auto-retry" "$out" "auto-retry scheduled"
+contains "schedules.json marks retrying true after 1st failure" "$(cat "$SR/schedules.json")" '"retrying":true'
+contains "schedule-errors.log records failure" "$(cat "$SR/logs/schedule-errors.log")" "flaky-job"
+check "triage hook does not fire before afterFailures" "$(test -f "$SR_TRIAGE" && echo yes || echo no)" "no"
+# Pause and resume via CLI (resuming a failed job queues an immediate retry)
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules pause flaky-job)"
+contains "schedules pause succeeds" "$out" "paused schedule"
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules resume flaky-job)"
+contains "schedules resume succeeds" "$out" "resumed schedule"
+# Start gateway without flag: automatic 2nd failure fires schedule-failure triage hook and stays retrying
+SR_PORT=$((18700 + (RANDOM % 900)))
+SR_TOK="tok-sr-test"
+CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_API_TOKEN="$SR_TOK" CARL_GAUSS_BIN="$SR/mock-triage-gauss.sh" CARL_TRIAGE_OUT="$SR_TRIAGE" CARL_SCHED_RETRY_BASE_SECS=1 "$BIN" gateway --host 127.0.0.1 --port "$SR_PORT" >/dev/null 2>&1 &
+SR_PID=$!
+for _ in $(seq 1 40); do curl -fsS "http://127.0.0.1:$SR_PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 40); do [ -s "$SR_TRIAGE" ] && break; sleep 0.25; done
+contains "schedule-failure hook fired on 2nd failure with job id" "$(cat "$SR_TRIAGE" 2>/dev/null || true)" "j-flaky"
+sr_mid="$(curl -fsS -H "Authorization: Bearer $SR_TOK" "http://127.0.0.1:$SR_PORT/api/jobs?include_disabled=true" 2>/dev/null || true)"
+contains "GET /api/jobs reports retrying true during backoff" "$sr_mid" '"retrying":true'
+# Now fix the underlying flag: automatic retry picks it up and clears retrying/error
+touch "$SR_FLAG"
+sr_ok=""
+for _ in $(seq 1 60); do
+  sr_jobs="$(curl -fsS -H "Authorization: Bearer $SR_TOK" "http://127.0.0.1:$SR_PORT/api/jobs?include_disabled=true" 2>/dev/null || true)"
+  if [[ "$sr_jobs" == *'"last_status":"ok"'* && "$sr_jobs" == *'"retrying":false'* ]]; then
+    sr_ok="yes"
+    break
+  fi
+  sleep 0.25
+done
+kill "$SR_PID" >/dev/null 2>&1 || true
+wait "$SR_PID" >/dev/null 2>&1 || true
+check "gateway auto-retries failed schedule and clears retrying on success" "$sr_ok" "yes"
+# Child CLI invocations inheriting gateway CARL_SCHED_LOCK/QUEUE from another PID must never panic or save stale triage cooldown
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_SELF_PID=999999 CARL_SCHED_PID=999999 CARL_SCHED_LOCK=999999 CARL_SCHED_QUEUE=999999 "$BIN" schedules pause flaky-job 2>&1)"
+contains "inherited gateway handles + CARL_SELF_PID do not crash schedules pause" "$out" "paused schedule"
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_SELF_PID=999999 CARL_SCHED_PID=999999 CARL_SCHED_LOCK=999999 CARL_SCHED_QUEUE=999999 "$BIN" schedules resume flaky-job 2>&1)"
+contains "inherited gateway handles + CARL_SELF_PID do not crash schedules resume" "$out" "resumed schedule"
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_SELF_PID=999999 CARL_SCHED_PID=999999 CARL_SCHED_LOCK=999999 CARL_SCHED_QUEUE=999999 "$BIN" schedules run flaky-job 2>&1)"
+contains "inherited gateway handles + CARL_SELF_PID do not crash schedules run" "$out" "finished: ok"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

@@ -80,6 +80,7 @@ main { overflow: hidden; display: flex; min-width: 0; }
 .state.error { color: var(--error); border-color: currentColor; font-weight: 600; }
 .state.interrupted { color: var(--warn); border-color: currentColor; font-weight: 600; }
 .state.running { color: var(--accent); border-color: currentColor; }
+.state.retrying { color: var(--warn); border-color: currentColor; font-weight: 600; }
 .table th { color: var(--muted); font-weight: 500; font-size: 13px; }
 .table td button { margin-right: 4px; padding: 3px 10px; }
 .stack { display: grid; gap: 10px; max-width: 760px; }

@@ -8,6 +8,7 @@ use crate::approvals;
 use crate::channels;
 use crate::feedback;
 use crate::psyche;
+use crate::hooks;
 
 #[ensures(result >= 10)]
 pub fn clamp_interval(secs: i64) -> i64 {
@@ -192,7 +193,21 @@ fn pid_alive(pid: i64) -> bool {
     r.ok && !util::trim(r.stdout_str).is_empty()
 }
 
+fn sched_owned_by_self() -> bool {
+    util::env_i64("CARL_SCHED_PID", 0) == util::self_pid()
+}
+
+fn sched_queue_handle() -> i64 {
+    if !sched_owned_by_self() {
+        return 0;
+    }
+    util::env_i64("CARL_SCHED_QUEUE", 0)
+}
+
 fn sched_lock(on: bool) {
+    if !sched_owned_by_self() {
+        return;
+    }
     let l = util::env_i64("CARL_SCHED_LOCK", 0);
     if l > 0 {
         if on { std::sync::mutex_lock(l); } else { std::sync::mutex_unlock(l); }
@@ -358,9 +373,16 @@ fn normalize_job(item: String) -> String {
     let next_ms = util::ji(item.clone(), "nextRunAt", 0);
     let last_ms = util::ji(item.clone(), "lastRunAt", 0);
     let mut last_status = util::js(item.clone(), "lastStatus");
-    let last_err = util::js(item, "lastError");
+    let last_err = util::js(item.clone(), "lastError");
+    let streak = util::ji(item.clone(), "failureStreak", 0);
+    let stored_retrying = util::jtrue(item.clone(), "retrying");
+    let stored_retry_ms = util::ji(item.clone(), "retryAt", 0);
+    let retrying_since_ms = util::ji(item.clone(), "retryingSince", 0);
+    let last_triage_ms = util::ji(item, "lastTriageAt", 0);
     let run_ms = running_started_ms(id.clone());
     let is_running = run_ms > 0;
+    let is_retrying = enabled && (if is_running { stored_retrying || streak > 0 } else { stored_retrying });
+    let eff_retry_ms = if is_retrying && !is_running { if stored_retry_ms > 0 { stored_retry_ms } else { next_ms } } else { 0 };
     let state = if is_running { "running" } else if !enabled { "disabled" } else { "scheduled" };
     if is_running {
         last_status = "running".to_string();
@@ -369,6 +391,11 @@ fn normalize_job(item: String) -> String {
     obj = util::json_set_field(obj, "state", util::jq(state.to_string()));
     obj = util::json_set_field(obj, "running", if is_running { "true" } else { "false" });
     obj = util::json_set_field(obj, "runningSince", if is_running { format!("{}", run_ms) } else { "null" });
+    obj = util::json_set_field(obj, "failureStreak", format!("{}", streak));
+    obj = util::json_set_field(obj, "retrying", if is_retrying { "true" } else { "false" });
+    obj = util::json_set_field(obj, "retryAt", if eff_retry_ms > 0 { format!("{}", eff_retry_ms) } else { "null" });
+    obj = util::json_set_field(obj, "retryingSince", if is_retrying && retrying_since_ms > 0 { format!("{}", retrying_since_ms) } else { "null" });
+    obj = util::json_set_field(obj, "lastTriageAt", if last_triage_ms > 0 { format!("{}", last_triage_ms) } else { "null" });
     obj
 }
 
@@ -394,6 +421,10 @@ pub fn api_job_json(item: String) -> String {
     let stored_status = util::js(item.clone(), "lastStatus");
     let last_err = util::js(item.clone(), "lastError");
     let streak = util::ji(item.clone(), "failureStreak", 0);
+    let stored_retrying = util::jtrue(item.clone(), "retrying");
+    let stored_retry_ms = util::ji(item.clone(), "retryAt", 0);
+    let retrying_since_ms = util::ji(item.clone(), "retryingSince", 0);
+    let last_triage_ms = util::ji(item.clone(), "lastTriageAt", 0);
     let paused_reason = util::js(item, "pausedReason");
     let run_ms = running_started_ms(id.clone());
     let is_running = run_ms > 0;
@@ -409,15 +440,21 @@ pub fn api_job_json(item: String) -> String {
     let now_ms = std::time::unix_ms();
     let ref_ms = if now_ms > run_ms { now_ms } else { run_ms };
     let eff_next_ms = if is_running && next_ms <= ref_ms { compute_next_run_ms(when.clone(), ref_ms) } else { next_ms };
+    let is_retrying = enabled && (if is_running { stored_retrying || streak > 0 } else { stored_retrying });
+    let eff_retry_ms = if is_retrying && !is_running { if stored_retry_ms > 0 { stored_retry_ms } else { eff_next_ms } } else { 0 };
     let next_run_f = ms_to_iso_json(eff_next_ms);
     let run_since_f = ms_to_iso_json(run_ms);
+    let retry_at_f = ms_to_iso_json(eff_retry_ms);
+    let retrying_since_f = ms_to_iso_json(if is_retrying { retrying_since_ms } else { 0 });
+    let last_triage_f = ms_to_iso_json(last_triage_ms);
     let err_f = if last_err.is_empty() { "null".to_string() } else { util::jq(last_err) };
     let paused_f = if paused_reason.is_empty() { "null".to_string() } else { util::jq(paused_reason) };
     let no_agent = if util::trim(prompt).is_empty() { "true" } else { "false" };
     let en = if enabled { "true" } else { "false" };
     let running_f = if is_running { "true" } else { "false" };
+    let retrying_f = if is_retrying { "true" } else { "false" };
     format!(
-        "{{\"id\":{},\"name\":{},\"schedule_display\":{},\"state\":{},\"enabled\":{},\"running\":{},\"running_since\":{},\"next_run_at\":{},\"last_run_at\":{},\"last_status\":{},\"last_error\":{},\"failure_streak\":{},\"deliver\":{},\"no_agent\":{},\"paused_reason\":{},\"repeat\":{{\"completed\":{}}}}}",
+        "{{\"id\":{},\"name\":{},\"schedule_display\":{},\"state\":{},\"enabled\":{},\"running\":{},\"running_since\":{},\"retrying\":{},\"retry_at\":{},\"retrying_since\":{},\"last_triage_at\":{},\"next_run_at\":{},\"last_run_at\":{},\"last_status\":{},\"last_error\":{},\"failure_streak\":{},\"deliver\":{},\"no_agent\":{},\"paused_reason\":{},\"repeat\":{{\"completed\":{}}}}}",
         util::jq(id),
         util::jq(name),
         util::jq(when),
@@ -425,6 +462,10 @@ pub fn api_job_json(item: String) -> String {
         en,
         running_f,
         run_since_f,
+        retrying_f,
+        retry_at_f,
+        retrying_since_f,
+        last_triage_f,
         next_run_f,
         last_run_f,
         last_status_f,
@@ -490,7 +531,7 @@ pub fn add_job(name: String, when: String, prompt: String, command: String, deli
     let id = make_job_id(name.clone());
     let every = parse_when_secs(when.clone());
     let now_ms = std::time::unix_ms();
-    let next_ms = now_ms + every * 1000;
+    let next_ms = compute_next_run_ms(when.clone(), now_ms);
     let del = if util::trim(deliver.clone()).is_empty() { "home" } else { util::trim(deliver.clone()) };
     let new_item = build_job_json(
         id.clone(), name, when, every, prompt, command, del, true, 0, 0, next_ms, 0, "", ""
@@ -531,7 +572,23 @@ pub fn set_enabled(id: String, enabled: bool) -> bool {
         if util::js(item.clone(), "id") == id {
             found = true;
             let en_str = if enabled { "true" } else { "false" };
-            let updated = util::json_set_field(item, "enabled", en_str);
+            let mut updated = util::json_set_field(item.clone(), "enabled", en_str);
+            if !enabled {
+                updated = util::json_set_field(updated, "retrying", "false");
+                updated = util::json_set_field(updated, "retryAt", "null");
+            } else {
+                let st = util::js(item.clone(), "lastStatus");
+                let streak = util::ji(item.clone(), "failureStreak", 0);
+                if st == "error" || streak > 0 {
+                    let now_ms = std::time::unix_ms();
+                    updated = util::json_set_field(updated, "retrying", "true");
+                    updated = util::json_set_field(updated, "retryAt", format!("{}", now_ms));
+                    updated = util::json_set_field(updated, "nextRunAt", format!("{}", now_ms));
+                    if util::ji(item, "retryingSince", 0) <= 0 {
+                        updated = util::json_set_field(updated, "retryingSince", format!("{}", now_ms));
+                    }
+                }
+            }
             out = format!("{}{}", out, updated);
         } else {
             out = format!("{}{}", out, item);
@@ -733,6 +790,44 @@ pub fn compute_next_run_ms(when: String, now_ms: i64) -> i64 {
     now_ms + parse_when_secs(when) * 1000
 }
 
+// Bounded exponential retry backoff for failed enabled schedules (1m -> 2m -> 5m -> 10m -> 15m).
+// Keeps retrying regularly until the job succeeds and resumes its normal schedule.
+pub fn compute_retry_delay_secs(streak: i64, item: String) -> i64 {
+    let base_override = util::env_i64("CARL_SCHED_RETRY_BASE_SECS", 0);
+    if base_override > 0 {
+        let mult: i64 = if streak <= 1 { 1 } else if streak == 2 { 2 } else if streak == 3 { 4 } else if streak == 4 { 8 } else { 15 };
+        return util::clamp_i64(base_override * mult, 1, 900);
+    }
+    let custom_mins = util::ji(item, "retryMinutes", 0);
+    if custom_mins > 0 {
+        return util::clamp_i64(custom_mins, 1, 60) * 60;
+    }
+    if streak <= 1 { return 60; }
+    if streak == 2 { return 120; }
+    if streak == 3 { return 300; }
+    if streak == 4 { return 600; }
+    900
+}
+
+pub fn compute_retry_next_ms(when: String, now_ms: i64, streak: i64, item: String) -> i64 {
+    let normal_ms = compute_next_run_ms(when, now_ms);
+    let delay_ms = compute_retry_delay_secs(streak, item) * 1000;
+    let candidate = now_ms + delay_ms;
+    if normal_ms > now_ms && normal_ms < candidate {
+        return normal_ms;
+    }
+    candidate
+}
+
+fn format_retry_delay(delay_ms: i64) -> String {
+    let secs = if delay_ms > 0 { delay_ms / 1000 } else { 0 };
+    if secs < 60 {
+        return format!("{}s", if secs > 0 { secs } else { 1 });
+    }
+    let mins = (secs + 59) / 60;
+    format!("{}m", mins)
+}
+
 fn is_progress_exit(item: String, code: i64) -> bool {
     let w = util::jsub(item, "waste");
     if w == "null" || !w.starts_with("{") {
@@ -811,6 +906,23 @@ fn update_job_fields(
     obj
 }
 
+fn apply_retry_fields(
+    orig: String,
+    retrying: bool,
+    retry_at_ms: i64,
+    retrying_since_ms: i64,
+    last_triage_ms: i64,
+    triage_count: i64,
+) -> String {
+    let mut obj = orig;
+    obj = util::json_set_field(obj, "retrying", if retrying { "true" } else { "false" });
+    obj = util::json_set_field(obj, "retryAt", if retry_at_ms > 0 { format!("{}", retry_at_ms) } else { "null" });
+    obj = util::json_set_field(obj, "retryingSince", if retrying_since_ms > 0 { format!("{}", retrying_since_ms) } else { "null" });
+    obj = util::json_set_field(obj, "lastTriageAt", if last_triage_ms > 0 { format!("{}", last_triage_ms) } else { "null" });
+    obj = util::json_set_field(obj, "triageCount", format!("{}", triage_count));
+    obj
+}
+
 fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
     let id = util::js(item.clone(), "id");
     let name = util::js(item.clone(), "name");
@@ -825,6 +937,11 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
     let timeout_mins = util::clamp_i64(util::ji(item.clone(), "timeoutMinutes", 10), 1, 1440);
     let timeout_ms = timeout_mins * 60000;
     let prev_runs = util::ji(item.clone(), "runs", 0);
+    let prev_streak = util::ji(item.clone(), "failureStreak", 0);
+    let prev_retrying = util::jtrue(item.clone(), "retrying");
+    let prev_retrying_since = util::ji(item.clone(), "retryingSince", 0);
+    let prev_triage_ms = util::ji(item.clone(), "lastTriageAt", 0);
+    let prev_triage_count = util::ji(item.clone(), "triageCount", 0);
     let mut noops = util::ji(item.clone(), "noop_runs", 0);
     let now_ms = std::time::unix_ms();
 
@@ -836,10 +953,26 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
             let gate_unsandboxed = util::jtrue(defer_obj.clone(), "unsandboxed");
             let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
             if util::ji(gr, "exit_code", 1) != 0 {
+                let gate_done_ms = std::time::unix_ms();
                 let retry_mins = util::clamp_i64(util::ji(defer_obj, "retryMinutes", 20), 1, 1440);
-                let retry_ms = now_ms + retry_mins * 60000;
+                let retry_ms = gate_done_ms + retry_mins * 60000;
                 let prev_last = util::ji(item.clone(), "lastRunAt", 0);
-                return update_job_fields(item, prev_runs, noops, retry_ms, prev_last, "deferred", "", retry_ms);
+                let prev_err = util::js(item.clone(), "lastError");
+                let mut upd = update_job_fields(item, prev_runs, noops, retry_ms, prev_last, "deferred", "", retry_ms);
+                if prev_streak > 0 || prev_retrying {
+                    if !prev_err.is_empty() {
+                        upd = util::json_set_field(upd, "lastError", util::jq(prev_err));
+                    }
+                    upd = util::json_set_field(upd, "failureStreak", format!("{}", prev_streak));
+                    let live_now = find_job_by_id(id.clone());
+                    let cur_enabled = if !live_now.is_empty() { util::jbool(live_now, "enabled", true) } else { util::jbool(upd.clone(), "enabled", true) };
+                    if cur_enabled {
+                        let rs = if prev_retrying_since > 0 { prev_retrying_since } else { gate_done_ms };
+                        return apply_retry_fields(upd, true, retry_ms, rs, prev_triage_ms, prev_triage_count);
+                    }
+                    return apply_retry_fields(upd, false, 0, 0, prev_triage_ms, prev_triage_count);
+                }
+                return apply_retry_fields(upd, false, 0, 0, prev_triage_ms, prev_triage_count);
             }
         }
     }
@@ -852,15 +985,17 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
             let gate_unsandboxed = util::jtrue(skip_obj, "unsandboxed");
             let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
             if util::ji(gr, "exit_code", 1) != 0 {
-                let next_ms = compute_next_run_ms(when, now_ms);
-                return update_job_fields(item, prev_runs, noops + 1, next_ms, now_ms, "skipped", "", 0);
+                let done_ms = std::time::unix_ms();
+                let next_ms = compute_next_run_ms(when, done_ms);
+                let mut upd = update_job_fields(item, prev_runs, noops + 1, next_ms, done_ms, "skipped", "", 0);
+                upd = util::json_set_field(upd, "failureStreak", "0");
+                return apply_retry_fields(upd, false, 0, 0, prev_triage_ms, prev_triage_count);
             }
         }
     }
 
     let runs = prev_runs + 1;
-    let mut next_ms = compute_next_run_ms(when, now_ms);
-    let mut defer_retry_ms: i64 = 0;
+    let mut prog_exit = false;
     let mut status = "ok";
     let mut err_msg = String::new();
     let mut out_text = String::new();
@@ -876,12 +1011,8 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
     } else if !command.is_empty() {
         let res = run_shell_command(command.clone(), unsandboxed, timeout_ms);
         let code = util::ji(res.clone(), "exit_code", 1);
-        let prog_exit = code != 0 && is_progress_exit(item.clone(), code);
+        prog_exit = code != 0 && is_progress_exit(item.clone(), code);
         let ok = util::jtrue(res.clone(), "executed") && (code == 0 || prog_exit);
-        if prog_exit {
-            defer_retry_ms = now_ms + 20 * 60000;
-            next_ms = defer_retry_ms;
-        }
         out_text = util::trim(util::js(res.clone(), "output"));
         if !ok {
             status = "error";
@@ -904,18 +1035,126 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
         }
     }
 
-    // Deliver output or error unless suppressed.
-    if deliver != "none" {
-        if status == "error" && !err_msg.is_empty() {
-            let _ = channels::send_target(deliver, format!("Schedule {} failed: {}", name, util::truncate_utf8(err_msg.clone(), 3200)));
-        } else if !out_text.is_empty() || (!only_if_output && !command.is_empty()) {
-            if !out_text.is_empty() {
-                let _ = channels::send_target(deliver, format!("{}\n\n{}", name, util::truncate_utf8(out_text, 3500)));
+    // Measure retry backoff, next normal run, and triage cooldown from completion time (never run start).
+    let done_ms = std::time::unix_ms();
+    let mut defer_retry_ms: i64 = 0;
+    let mut next_ms = compute_next_run_ms(when.clone(), done_ms);
+    if prog_exit {
+        defer_retry_ms = done_ms + 20 * 60000;
+        next_ms = defer_retry_ms;
+    }
+
+    let mut retrying = false;
+    let mut retry_at_ms: i64 = 0;
+    let mut retrying_since_ms: i64 = 0;
+    let mut last_triage_ms: i64 = prev_triage_ms;
+    let mut triage_count: i64 = prev_triage_count;
+
+    if status == "error" {
+        let live_now = find_job_by_id(id.clone());
+        let is_enabled = if !live_now.is_empty() { util::jbool(live_now, "enabled", true) } else { util::jbool(item.clone(), "enabled", true) };
+        let new_streak = prev_streak + 1;
+        let retry_ms = compute_retry_next_ms(when.clone(), done_ms, new_streak, item.clone());
+        if is_enabled {
+            next_ms = retry_ms;
+            retrying = true;
+            retry_at_ms = retry_ms;
+            retrying_since_ms = if prev_retrying_since > 0 { prev_retrying_since } else { done_ms };
+        }
+
+        let retry_label = if is_enabled { util::iso_from_secs(retry_ms / 1000) } else { "paused".to_string() };
+        config::append_schedule_error(format!(
+            "{} ERROR [schedule:{}] {} (streak={}, retry_at={}): {}\n",
+            util::iso_from_secs(done_ms / 1000),
+            id,
+            name,
+            new_streak,
+            retry_label,
+            util::truncate_utf8(err_msg.clone(), 800)
+        ));
+        let log_tail = if is_enabled {
+            format!("retrying in {}", format_retry_delay(retry_ms - done_ms))
+        } else {
+            "paused; not auto-retrying".to_string()
+        };
+        config::append_log("warn", format!(
+            "schedule {} ({}) failed (streak {}); {}",
+            name,
+            id,
+            new_streak,
+            log_tail
+        ));
+
+        // Only spawn async triage hook inside the owning gateway process (never inherit handles or drop threads on CLI exit).
+        if is_enabled && sched_queue_handle() > 0 {
+            let triage_payload = format!(
+                "{{\"id\":{},\"name\":{},\"when\":{},\"command\":{},\"prompt\":{},\"failureStreak\":{},\"lastError\":{},\"lastOutput\":{},\"retryAt\":{},\"retryingSince\":{},\"runs\":{}}}",
+                util::jq(id.clone()),
+                util::jq(name.clone()),
+                util::jq(when.clone()),
+                util::jq(command.clone()),
+                util::jq(util::truncate_utf8(prompt.clone(), 1200)),
+                new_streak,
+                util::jq(util::truncate_utf8(err_msg.clone(), 1200)),
+                util::jq(util::truncate_utf8(out_text.clone(), 2000)),
+                retry_ms,
+                retrying_since_ms,
+                runs
+            );
+            let triaged_ms = hooks::trigger_schedule_failure(triage_payload, new_streak, prev_triage_ms, done_ms);
+            if triaged_ms > 0 {
+                last_triage_ms = triaged_ms;
+                triage_count = prev_triage_count + 1;
+                config::append_log("info", format!(
+                    "schedule {} ({}) dispatched schedule-failure triage hook (streak {}, triage #{})",
+                    name, id, new_streak, triage_count
+                ));
+            }
+        }
+
+        // Suppress chat spam on the first two transient retries; notify on persistent failure (streak 3, then every 12 retries).
+        if deliver != "none" && !err_msg.is_empty() && (new_streak == 3 || (new_streak > 3 && (new_streak - 3) % 12 == 0)) {
+            let chat_msg = if is_enabled {
+                format!(
+                    "Schedule {} failed ({}x in a row, retrying in {}): {}",
+                    name,
+                    new_streak,
+                    format_retry_delay(retry_ms - done_ms),
+                    util::truncate_utf8(err_msg.clone(), 3000)
+                )
+            } else {
+                format!(
+                    "Schedule {} failed ({}x in a row, paused): {}",
+                    name,
+                    new_streak,
+                    util::truncate_utf8(err_msg.clone(), 3000)
+                )
+            };
+            let _ = channels::send_target(deliver, chat_msg);
+        }
+    } else {
+        if prev_streak > 0 {
+            config::append_log("info", format!(
+                "schedule {} ({}) recovered after {} failure(s); resumed normal schedule",
+                name, id, prev_streak
+            ));
+        }
+        if deliver != "none" {
+            if !out_text.is_empty() || (!only_if_output && !command.is_empty()) {
+                if !out_text.is_empty() {
+                    let _ = channels::send_target(deliver, format!("{}\n\n{}", name, util::truncate_utf8(out_text, 3500)));
+                }
+            } else if prev_streak >= 3 {
+                let _ = channels::send_target(deliver, format!(
+                    "Schedule {} recovered after {} failures and resumed its normal schedule.",
+                    name, prev_streak
+                ));
             }
         }
     }
 
-    update_job_fields(item, runs, noops, next_ms, now_ms, status, err_msg, defer_retry_ms)
+    let upd = update_job_fields(item, runs, noops, next_ms, done_ms, status, err_msg, defer_retry_ms);
+    apply_retry_fields(upd, retrying, retry_at_ms, retrying_since_ms, last_triage_ms, triage_count)
 }
 
 fn find_job_by_id(id: String) -> String {
@@ -955,13 +1194,39 @@ fn merge_run_outcome(latest: String, outcome: String) -> String {
         obj = util::json_set_field(obj, "lastError", util::jq(err));
     }
     obj = util::json_set_field(obj, "failureStreak", format!("{}", util::ji(outcome.clone(), "failureStreak", 0)));
-    let defer_ms = util::ji(outcome, "deferRetryAt", 0);
+    let defer_ms = util::ji(outcome.clone(), "deferRetryAt", 0);
     if defer_ms > 0 {
         obj = util::json_set_field(obj, "deferRetryAt", format!("{}", defer_ms));
     } else if util::ji(obj.clone(), "deferRetryAt", 0) > 0 {
         obj = util::json_set_field(obj, "deferRetryAt", "null");
     }
-    obj
+    let latest_enabled = util::jbool(obj.clone(), "enabled", true);
+    let out_status = util::js(outcome.clone(), "lastStatus");
+    let out_streak = util::ji(outcome.clone(), "failureStreak", 0);
+    let mut retrying = util::jtrue(outcome.clone(), "retrying");
+    let mut retry_at = util::ji(outcome.clone(), "retryAt", 0);
+    let mut retrying_since = util::ji(outcome.clone(), "retryingSince", 0);
+    if !latest_enabled {
+        retrying = false;
+        retry_at = 0;
+        retrying_since = 0;
+    } else if out_status == "error" && !retrying {
+        let ref_ms = if last_ms > 0 { last_ms } else { std::time::unix_ms() };
+        let eff_streak = if out_streak > 0 { out_streak } else { 1 };
+        let when = util::js(obj.clone(), "when");
+        let computed = compute_retry_next_ms(when, ref_ms, eff_streak, obj.clone());
+        obj = util::json_set_field(obj, "nextRunAt", format!("{}", computed));
+        retrying = true;
+        retry_at = computed;
+        if retrying_since <= 0 { retrying_since = ref_ms; }
+    }
+    let prev_lt = util::ji(obj.clone(), "lastTriageAt", 0);
+    let out_lt = util::ji(outcome.clone(), "lastTriageAt", 0);
+    let last_triage = if out_lt > prev_lt { out_lt } else { prev_lt };
+    let prev_tc = util::ji(obj.clone(), "triageCount", 0);
+    let out_tc = util::ji(outcome, "triageCount", 0);
+    let triage_count = if out_tc > prev_tc { out_tc } else { prev_tc };
+    apply_retry_fields(obj, retrying, retry_at, retrying_since, last_triage, triage_count)
 }
 
 fn clear_marker_unlocked(id: String, started_ms: i64) {
@@ -1064,18 +1329,22 @@ pub fn run_worker_loop(queue: i64) -> i64 {
     0
 }
 
-pub fn run_by_id(id: String) -> bool {
+pub fn run_by_id_status(id: String) -> i64 {
     let now_ms = std::time::unix_ms();
     let item = try_claim_job_locked(id.clone(), now_ms, false);
     if item.is_empty() {
-        return false;
+        return 0;
     }
     if item == "BUSY" {
-        return true;
+        return 1;
     }
     let updated = execute_job_once(item, now_ms);
     save_updated_job_and_release(id, updated, now_ms);
-    true
+    2
+}
+
+pub fn run_by_id(id: String) -> bool {
+    run_by_id_status(id) > 0
 }
 
 // Asynchronous manual trigger for HTTP endpoints: claims the running marker atomically
@@ -1090,7 +1359,7 @@ pub fn trigger_run_by_id(id: String) -> bool {
     if item == "BUSY" {
         return true;
     }
-    let q = util::env_i64("CARL_SCHED_QUEUE", 0);
+    let q = sched_queue_handle();
     if q > 0 {
         let payload = format!("{{\"id\":{},\"startedAt\":{}}}", util::jq(id), now_ms);
         let _ = std::sync::channel_send(q, payload);
@@ -1099,6 +1368,80 @@ pub fn trigger_run_by_id(id: String) -> bool {
     let updated = execute_job_once(item, now_ms);
     save_updated_job_and_release(id, updated, now_ms);
     true
+}
+
+// Put any enabled schedule that is sitting in a failed state (e.g. from before a restart or upgrade)
+// straight into automatic retry mode so it retries immediately once its backoff has elapsed.
+pub fn recover_failed_schedules() -> i64 {
+    sched_lock(true);
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    if len <= 0 {
+        sched_lock(false);
+        return 0;
+    }
+    let now_ms = std::time::unix_ms();
+    let mut out = "[";
+    let mut first = true;
+    let mut recovered: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len {
+        let item = util::jarr_item(arr.clone(), i);
+        if !first { out = format!("{},", out); }
+        let id = util::js(item.clone(), "id");
+        let enabled = util::jbool(item.clone(), "enabled", true);
+        let st = util::js(item.clone(), "lastStatus");
+        let streak = util::ji(item.clone(), "failureStreak", 0);
+        let already_retrying = util::jtrue(item.clone(), "retrying");
+        let retry_at = util::ji(item.clone(), "retryAt", 0);
+        let next_ms = util::ji(item.clone(), "nextRunAt", 0);
+        let last_ms = util::ji(item.clone(), "lastRunAt", 0);
+        let defer_ms = util::ji(item.clone(), "deferRetryAt", 0);
+        let is_failed = st == "error" || streak > 0;
+        if enabled && is_failed && running_started_ms(id) == 0 {
+            let eff_streak = if streak > 0 { streak } else { 1 };
+            let delay_ms = compute_retry_delay_secs(eff_streak, item.clone()) * 1000;
+            let base_ms = if last_ms > 0 { last_ms } else { now_ms };
+            let mut target_ms = base_ms + delay_ms;
+            if target_ms < now_ms {
+                target_ms = now_ms;
+            }
+            if defer_ms > target_ms {
+                target_ms = defer_ms;
+            }
+            if defer_ms <= now_ms && next_ms > 0 && next_ms < target_ms {
+                target_ms = next_ms;
+            }
+            if !already_retrying || next_ms <= 0 || next_ms > target_ms || retry_at <= 0 {
+                let rs_prev = util::ji(item.clone(), "retryingSince", 0);
+                let rs = if rs_prev > 0 { rs_prev } else if last_ms > 0 { last_ms } else { now_ms };
+                let lt = util::ji(item.clone(), "lastTriageAt", 0);
+                let tc = util::ji(item.clone(), "triageCount", 0);
+                let mut upd = util::json_set_field(item, "nextRunAt", format!("{}", target_ms));
+                upd = apply_retry_fields(upd, true, target_ms, rs, lt, tc);
+                out = format!("{}{}", out, upd);
+                recovered = recovered + 1;
+            } else {
+                out = format!("{}{}", out, item);
+            }
+        } else {
+            out = format!("{}{}", out, item);
+        }
+        first = false;
+        i = i + 1;
+    }
+    out = format!("{}]", out);
+    let mut saved_recovered: i64 = 0;
+    if recovered > 0 {
+        if save_all(out) {
+            saved_recovered = recovered;
+            config::append_log("info", format!("recovered {} failed schedule(s) into automatic retry mode", recovered));
+        } else {
+            config::append_log("error", "recover_failed_schedules: failed to save schedules.json".to_string());
+        }
+    }
+    sched_lock(false);
+    saved_recovered
 }
 
 pub fn tick_due() -> i64 {
@@ -1117,7 +1460,7 @@ pub fn tick_due() -> i64 {
         }
         idx = idx + 1;
     }
-    let q = util::env_i64("CARL_SCHED_QUEUE", 0);
+    let q = sched_queue_handle();
     let mut ran: i64 = 0;
     for id in ids {
         let now_ms = std::time::unix_ms();
@@ -1146,6 +1489,25 @@ pub fn tick_loop(_arg: i64) -> i64 {
     0
 }
 
+fn resolve_schedule_id(target: String) -> String {
+    let arr = load_all();
+    let len = util::jarr_len(arr.clone());
+    let mut by_name = String::new();
+    let mut i: i64 = 0;
+    while i < len {
+        let it = util::jarr_item(arr.clone(), i);
+        let id = util::js(it.clone(), "id");
+        if id == target {
+            return id;
+        }
+        if by_name.is_empty() && util::js(it, "name") == target {
+            by_name = id;
+        }
+        i = i + 1;
+    }
+    by_name
+}
+
 pub fn cmd_schedules(args: Vec<String>) -> i64 {
     let _ = config::init_home();
     let n = args.len() as i64;
@@ -1162,13 +1524,20 @@ pub fn cmd_schedules(args: Vec<String>) -> i64 {
         while i < len {
             let item = normalize_job(util::jarr_item(arr.clone(), i));
             let en = if util::jbool(item.clone(), "enabled", true) { "on" } else { "paused" };
+            let st = util::js(item.clone(), "lastStatus");
+            let retry_tag = if util::jtrue(item.clone(), "retrying") {
+                format!(" retrying(streak={})", util::ji(item.clone(), "failureStreak", 0))
+            } else {
+                String::new()
+            };
             println!(
-                "{}  [{}]  when={}  runs={}  status={}",
+                "{}  [{}]  when={}  runs={}  status={}{}",
                 util::js(item.clone(), "name"),
                 en,
                 util::js(item.clone(), "when"),
                 util::ji(item.clone(), "runs", 0),
-                util::js(item, "lastStatus")
+                st,
+                retry_tag
             );
             i = i + 1;
         }
@@ -1222,6 +1591,62 @@ pub fn cmd_schedules(args: Vec<String>) -> i64 {
         return 0;
     }
 
+    if sub == "run" {
+        if n < 4 {
+            util::note("usage: carl schedules run <id-or-name>");
+            return 2;
+        }
+        let target = args[3].clone();
+        let resolved = resolve_schedule_id(target.clone());
+        if resolved.is_empty() {
+            util::note(format!("schedule '{}' not found", target));
+            return 1;
+        }
+        let rc = run_by_id_status(resolved.clone());
+        if rc == 0 {
+            util::note(format!("schedule '{}' could not be started", target));
+            return 1;
+        }
+        if rc == 1 {
+            println!("schedule '{}' is already running", target);
+            return 0;
+        }
+        let after = find_job_by_id(resolved.clone());
+        let st = util::js(after.clone(), "lastStatus");
+        let err = util::js(after.clone(), "lastError");
+        let is_retrying = util::jtrue(after, "retrying");
+        if st == "error" {
+            if is_retrying {
+                println!("schedule '{}' failed (auto-retry scheduled): {}", target, err);
+            } else {
+                println!("schedule '{}' failed (paused; not auto-retrying): {}", target, err);
+            }
+            return 1;
+        }
+        println!("schedule '{}' finished: {}", target, if st.is_empty() { "ok" } else { st.as_str() });
+        return 0;
+    }
+
+    if sub == "pause" || sub == "resume" {
+        if n < 4 {
+            util::note(format!("usage: carl schedules {} <id-or-name>", sub));
+            return 2;
+        }
+        let target = args[3].clone();
+        let resolved = resolve_schedule_id(target.clone());
+        if resolved.is_empty() {
+            util::note(format!("schedule '{}' not found", target));
+            return 1;
+        }
+        let enable = sub == "resume";
+        if !set_enabled(resolved, enable) {
+            util::note(format!("schedule '{}' not found", target));
+            return 1;
+        }
+        println!("{}d schedule '{}'.", sub, target);
+        return 0;
+    }
+
     if sub == "remove" {
         if n < 4 {
             util::note("usage: carl schedules remove <id>");
@@ -1270,7 +1695,7 @@ pub fn cmd_schedules(args: Vec<String>) -> i64 {
         return 0;
     }
 
-    util::note(format!("unknown schedules subcommand '{}'; try list, add, remove, or audit", sub));
+    util::note(format!("unknown schedules subcommand '{}'; try list, add, run, pause, resume, remove, or audit", sub));
     2
 }
 
@@ -1347,6 +1772,7 @@ fn test_api_jobs_and_running_state() {
     // Concurrent non-blocking dispatch: a slow job must not block a fast due job on CARL_SCHED_QUEUE.
     let lock = std::sync::mutex_new();
     let q = std::sync::channel_new();
+    std::env::set_var("CARL_SCHED_PID", format!("{}", util::self_pid()));
     std::env::set_var("CARL_SCHED_LOCK", format!("{}", lock));
     std::env::set_var("CARL_SCHED_QUEUE", format!("{}", q));
     let _ = std::thread::spawn(run_worker_loop, q);
@@ -1388,8 +1814,152 @@ fn test_api_jobs_and_running_state() {
     assert_eq!(running_count(), 0);
     assert_eq!(util::ji(find_job_by_id("j-slow"), "runs", 0), 1);
 
+    std::env::set_var("CARL_SCHED_PID", "");
     std::env::set_var("CARL_SCHED_QUEUE", "");
     std::env::set_var("CARL_SCHED_LOCK", "");
+    std::env::set_var("CARL_HOME", prev_home);
+    std::env::set_var("CARL_STATE_DIR", prev_state);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn test_failure_retry_backoff_and_recovery() {
+    let prev_home = util::env_or("CARL_HOME", "");
+    let prev_state = util::env_or("CARL_STATE_DIR", "");
+    let prev_base = util::env_or("CARL_SCHED_RETRY_BASE_SECS", "");
+    let tmp = std::path::join(std::env::temp_dir(), format!("carl-retry-test-{}", std::time::monotonic_ns()));
+    let state = std::path::join(tmp.clone(), "state");
+    let flag = std::path::join(tmp.clone(), "ok.flag");
+    std::env::set_var("CARL_HOME", tmp.clone());
+    std::env::set_var("CARL_STATE_DIR", state);
+    std::env::set_var("CARL_SCHED_RETRY_BASE_SECS", "");
+    assert!(config::init_home());
+
+    // Default backoff progression: 1m, 2m, 5m, 10m, 15m (capped).
+    assert_eq!(compute_retry_delay_secs(1, "{}"), 60);
+    assert_eq!(compute_retry_delay_secs(2, "{}"), 120);
+    assert_eq!(compute_retry_delay_secs(3, "{}"), 300);
+    assert_eq!(compute_retry_delay_secs(4, "{}"), 600);
+    assert_eq!(compute_retry_delay_secs(5, "{}"), 900);
+    assert_eq!(compute_retry_delay_secs(12, "{}"), 900);
+
+    // Failing command schedule enters automatic retry with short backoff instead of waiting 1h.
+    let cmd = format!("test -f '{}' || (echo temp-fail >&2; exit 1)", flag);
+    let past = std::time::unix_ms() - 5000;
+    let job = format!(
+        "{{\"id\":\"j-retry\",\"name\":\"flaky-sync\",\"when\":\"every 60m\",\"command\":{},\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":0,\"noop_runs\":0,\"nextRunAt\":{},\"lastRunAt\":null,\"lastStatus\":null,\"lastError\":null}}",
+        util::jq(cmd),
+        past
+    );
+    assert!(save_all(format!("[{}]", job)));
+    assert!(run_by_id("j-retry"));
+    let j1 = find_job_by_id("j-retry");
+    assert_eq!(util::js(j1.clone(), "lastStatus"), "error");
+    assert_eq!(util::ji(j1.clone(), "failureStreak", 0), 1);
+    assert!(util::jtrue(j1.clone(), "retrying"));
+    let r1 = util::ji(j1.clone(), "retryAt", 0);
+    let last1 = util::ji(j1.clone(), "lastRunAt", 0);
+    assert!(r1 > last1 && r1 - last1 <= 65000);
+    assert_eq!(util::ji(j1, "nextRunAt", 0), r1);
+    let api1 = api_job_by_id_json("j-retry");
+    assert!(api1.contains("\"retrying\":true"));
+    assert!(!api1.contains("\"retry_at\":null"));
+    assert!(portal_list_json().contains("\"retryingSince\":"));
+    assert!(std::fs::is_file(config::schedule_errors_file()));
+    // set_enabled is ID-only (must not match by name).
+    assert!(!set_enabled("flaky-sync", false));
+
+    // Second failure increases backoff to 2m.
+    assert!(run_by_id("j-retry"));
+    let j2 = find_job_by_id("j-retry");
+    assert_eq!(util::ji(j2.clone(), "failureStreak", 0), 2);
+    assert!(util::jtrue(j2.clone(), "retrying"));
+    let r2 = util::ji(j2.clone(), "retryAt", 0);
+    let last2 = util::ji(j2, "lastRunAt", 0);
+    assert!(r2 - last2 >= 115000 && r2 - last2 <= 125000);
+
+    // Once the underlying condition clears, the next retry succeeds and resumes normal 60m schedule.
+    assert!(std::fs::write(flag.clone(), "ok").is_ok());
+    assert!(run_by_id("j-retry"));
+    let j3 = find_job_by_id("j-retry");
+    assert_eq!(util::js(j3.clone(), "lastStatus"), "ok");
+    assert_eq!(util::ji(j3.clone(), "failureStreak", 0), 0);
+    assert!(!util::jtrue(j3.clone(), "retrying"));
+    assert_eq!(util::ji(j3.clone(), "retryAt", 0), 0);
+    let next3 = util::ji(j3.clone(), "nextRunAt", 0);
+    let last3 = util::ji(j3, "lastRunAt", 0);
+    assert!(next3 - last3 >= 3590000);
+    let api3 = api_job_by_id_json("j-retry");
+    assert!(api3.contains("\"retrying\":false"));
+    assert!(api3.contains("\"retry_at\":null"));
+
+    // Backoff is measured from completion time (not start time), and lastTriageAt survives recovery.
+    let slow_fail = format!(
+        "{{\"id\":\"j-slowfail\",\"name\":\"slow-fail\",\"when\":\"every 60m\",\"command\":\"/bin/sleep 2; exit 1\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":0,\"noop_runs\":0,\"lastTriageAt\":1700000000000,\"triageCount\":1,\"nextRunAt\":{},\"lastRunAt\":null,\"lastStatus\":null,\"lastError\":null}}",
+        past
+    );
+    std::env::set_var("CARL_SCHED_RETRY_BASE_SECS", "1");
+    assert!(save_all(format!("[{}]", slow_fail)));
+    assert!(run_by_id("j-slowfail"));
+    let sf_after = find_job_by_id("j-slowfail");
+    assert!(util::ji(sf_after.clone(), "retryAt", 0) > std::time::unix_ms());
+    assert_eq!(util::ji(sf_after, "lastTriageAt", 0), 1700000000000);
+    // Success preserves lastTriageAt cooldown.
+    let recover_ok = format!(
+        "{{\"id\":\"j-rec\",\"name\":\"rec-ok\",\"when\":\"every 60m\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":2,\"retrying\":true,\"lastStatus\":\"error\",\"lastError\":\"boom\",\"lastTriageAt\":1700000000000,\"triageCount\":1,\"nextRunAt\":{}}}",
+        past
+    );
+    assert!(save_all(format!("[{}]", recover_ok)));
+    assert!(run_by_id("j-rec"));
+    let rec_after = find_job_by_id("j-rec");
+    assert_eq!(util::js(rec_after.clone(), "lastStatus"), "ok");
+    assert!(!util::jtrue(rec_after.clone(), "retrying"));
+    assert_eq!(util::ji(rec_after, "lastTriageAt", 0), 1700000000000);
+    std::env::set_var("CARL_SCHED_RETRY_BASE_SECS", "");
+
+    // Startup recovery moves pre-existing failed jobs into immediate retry, while respecting deferRetryAt.
+    let stale_last = std::time::unix_ms() - 120000;
+    let stale_next = std::time::unix_ms() + 3400000;
+    let future_defer = std::time::unix_ms() + 600000;
+    let legacy = format!(
+        "{{\"id\":\"j-legacy\",\"name\":\"legacy-fail\",\"when\":\"every 60m\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":1,\"lastStatus\":\"error\",\"lastError\":\"dns failed\",\"lastRunAt\":{},\"nextRunAt\":{}}}",
+        stale_last,
+        stale_next
+    );
+    let deferred = format!(
+        "{{\"id\":\"j-def\",\"name\":\"def-fail\",\"when\":\"0 9 * * *\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":1,\"lastStatus\":\"deferred\",\"lastError\":\"prev\",\"deferRetryAt\":{},\"lastRunAt\":{},\"nextRunAt\":{}}}",
+        future_defer,
+        stale_last,
+        future_defer
+    );
+    assert!(save_all(format!("[{},{}]", legacy, deferred)));
+    assert_eq!(recover_failed_schedules(), 2);
+    let jl = find_job_by_id("j-legacy");
+    assert!(util::jtrue(jl.clone(), "retrying"));
+    assert!(util::ji(jl, "nextRunAt", 0) <= std::time::unix_ms() + 1000);
+    let jd = find_job_by_id("j-def");
+    assert!(util::jtrue(jd.clone(), "retrying"));
+    assert_eq!(util::ji(jd, "nextRunAt", 0), future_defer);
+    // Mid-run pause clears retrying/retryAt/retryingSince; mid-run resume activates short backoff retry.
+    let paused_latest = "{\"id\":\"j-mid\",\"name\":\"mid\",\"when\":\"every 60m\",\"enabled\":false}";
+    let failed_outcome = "{\"runs\":1,\"noop_runs\":0,\"lastRunAt\":1700000000000,\"nextRunAt\":1700000060000,\"lastStatus\":\"error\",\"lastError\":\"boom\",\"failureStreak\":1,\"retrying\":true,\"retryAt\":1700000060000,\"retryingSince\":1700000000000,\"lastTriageAt\":null,\"triageCount\":0}";
+    let m_paused = merge_run_outcome(paused_latest.to_string(), failed_outcome.to_string());
+    assert!(!util::jtrue(m_paused.clone(), "retrying"));
+    assert_eq!(util::ji(m_paused.clone(), "retryAt", 0), 0);
+    assert_eq!(util::ji(m_paused, "retryingSince", 0), 0);
+    let resumed_latest = "{\"id\":\"j-mid\",\"name\":\"mid\",\"when\":\"every 60m\",\"enabled\":true}";
+    let paused_outcome = "{\"runs\":1,\"noop_runs\":0,\"lastRunAt\":1700000000000,\"nextRunAt\":1700003600000,\"lastStatus\":\"error\",\"lastError\":\"boom\",\"failureStreak\":1,\"retrying\":false,\"retryAt\":null,\"retryingSince\":null,\"lastTriageAt\":null,\"triageCount\":0}";
+    let m_resumed = merge_run_outcome(resumed_latest.to_string(), paused_outcome.to_string());
+    assert!(util::jtrue(m_resumed.clone(), "retrying"));
+    assert_eq!(util::ji(m_resumed.clone(), "retryAt", 0), 1700000060000);
+    assert_eq!(util::ji(m_resumed, "nextRunAt", 0), 1700000060000);
+
+    // add_job computes first nextRunAt using cron expression (not default 1h).
+    let cron_job = add_job("cron-check", "0 9 * * *", "ping", "", "none");
+    let expected_cron = compute_next_run_ms("0 9 * * *", std::time::unix_ms() - 1000);
+    assert!((util::ji(cron_job, "nextRunAt", 0) - expected_cron) <= 60000);
+
+    std::env::set_var("CARL_SCHED_RETRY_BASE_SECS", prev_base);
     std::env::set_var("CARL_HOME", prev_home);
     std::env::set_var("CARL_STATE_DIR", prev_state);
     let _ = std::fs::remove_dir_all(tmp);

@@ -240,6 +240,32 @@ pub fn handle_hook(name: String, head: String, body: String, bearer_authorized: 
     respond(202, json!({"accepted": true, "id": id}))
 }
 
+// Optional operator-configured self-triage hook for persistent schedule failures.
+// Configured under hooks["schedule-failure"] with prompt, optional deliver (default "none"),
+// afterFailures (default 2) and cooldownMinutes (default 60). Returns dispatch timestamp ms or 0.
+pub fn trigger_schedule_failure(payload_json: String, streak: i64, last_triage_ms: i64, now_ms: i64) -> i64 {
+    let c = cfg();
+    let hook = c["hooks"]["schedule-failure"].clone();
+    let prompt = hook["prompt"].as_str().unwrap_or("").to_string();
+    if util::trim(prompt.clone()).is_empty() {
+        return 0;
+    }
+    let after_failures = util::clamp_i64(hook["afterFailures"].as_i64().unwrap_or(2), 1, 100);
+    if streak < after_failures {
+        return 0;
+    }
+    let cooldown_mins = util::clamp_i64(hook["cooldownMinutes"].as_i64().unwrap_or(60), 1, 1440);
+    if last_triage_ms > 0 && (now_ms - last_triage_ms) < cooldown_mins * 60000 {
+        return 0;
+    }
+    let random = std::crypto::sha256::str(&format!("{}:{}", std::time::monotonic_ns(), payload_json));
+    let run_id = format!("hook-schedule-failure-{}-{}", base36(now_ms), random.slice(0, 6));
+    let text = frame(prompt, "schedule-failure".to_string(), payload_json);
+    let deliver = hook["deliver"].as_str().unwrap_or("none").to_string();
+    let _ = std::thread::spawn(move || run_hook("schedule-failure".to_string(), run_id, text, deliver));
+    now_ms
+}
+
 #[test]
 fn test_hmac_and_signature() {
     let want = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
@@ -268,4 +294,21 @@ fn test_delivery_record_deduplicates_and_prunes() {
     assert_eq!(again.0, "id1");
     assert!(!record(dir.clone(), "h", "d1", "id3", 1000 + KEEP_MS).unwrap().1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_schedule_failure_hook_gates() {
+    let prev_home = util::env_or("CARL_HOME", "");
+    let tmp = std::path::join(std::env::temp_dir(), format!("carl-hook-sf-{}", std::time::monotonic_ns()));
+    std::env::set_var("CARL_HOME", tmp.clone());
+    assert!(config::init_home());
+    // No schedule-failure hook configured -> never triggers.
+    assert_eq!(trigger_schedule_failure("{\"id\":\"j-1\"}", 5, 0, 1000000), 0);
+    // Configure threshold 2 and cooldown 60m -> gated by streak and cooldown.
+    let cfg_body = "{\"hooks\":{\"schedule-failure\":{\"prompt\":\"Triage: {{payload}}\",\"deliver\":\"none\",\"afterFailures\":2,\"cooldownMinutes\":60}}}";
+    assert!(util::write_private(config::config_file(), cfg_body.to_string()));
+    assert_eq!(trigger_schedule_failure("{\"id\":\"j-1\"}", 1, 0, 1000000), 0);
+    assert_eq!(trigger_schedule_failure("{\"id\":\"j-1\"}", 2, 1000000, 1000000 + 30 * 60000), 0);
+    std::env::set_var("CARL_HOME", prev_home);
+    let _ = std::fs::remove_dir_all(tmp);
 }
