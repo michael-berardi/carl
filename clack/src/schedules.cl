@@ -378,10 +378,15 @@ fn normalize_job(item: String) -> String {
     let stored_retrying = util::jtrue(item.clone(), "retrying");
     let stored_retry_ms = util::ji(item.clone(), "retryAt", 0);
     let retrying_since_ms = util::ji(item.clone(), "retryingSince", 0);
-    let last_triage_ms = util::ji(item, "lastTriageAt", 0);
+    let last_triage_ms = util::ji(item.clone(), "lastTriageAt", 0);
+    let max_retries = max_fast_retries(item);
     let run_ms = running_started_ms(id.clone());
     let is_running = run_ms > 0;
-    let is_retrying = enabled && (if is_running { stored_retrying || streak > 0 } else { stored_retrying });
+    let is_retrying = enabled && (if is_running {
+        stored_retrying || (streak > 0 && streak <= max_retries)
+    } else {
+        stored_retrying && last_status != "deferred" && streak <= max_retries
+    });
     let eff_retry_ms = if is_retrying && !is_running { if stored_retry_ms > 0 { stored_retry_ms } else { next_ms } } else { 0 };
     let state = if is_running { "running" } else if !enabled { "disabled" } else { "scheduled" };
     if is_running {
@@ -576,6 +581,7 @@ pub fn set_enabled(id: String, enabled: bool) -> bool {
             if !enabled {
                 updated = util::json_set_field(updated, "retrying", "false");
                 updated = util::json_set_field(updated, "retryAt", "null");
+                updated = util::json_set_field(updated, "retryingSince", "null");
             } else {
                 let st = util::js(item.clone(), "lastStatus");
                 let streak = util::ji(item.clone(), "failureStreak", 0);
@@ -792,6 +798,18 @@ pub fn compute_next_run_ms(when: String, now_ms: i64) -> i64 {
 
 // Bounded exponential retry backoff for failed enabled schedules (1m -> 2m -> 5m -> 10m -> 15m).
 // Keeps retrying regularly until the job succeeds and resumes its normal schedule.
+pub fn max_fast_retries(item: String) -> i64 {
+    let custom = util::ji(item, "maxRetries", 0);
+    if custom > 0 {
+        return util::clamp_i64(custom, 1, 100);
+    }
+    let env_max = util::env_i64("CARL_SCHED_MAX_RETRIES", 0);
+    if env_max > 0 {
+        return util::clamp_i64(env_max, 1, 100);
+    }
+    5
+}
+
 pub fn compute_retry_delay_secs(streak: i64, item: String) -> i64 {
     let base_override = util::env_i64("CARL_SCHED_RETRY_BASE_SECS", 0);
     if base_override > 0 {
@@ -923,7 +941,7 @@ fn apply_retry_fields(
     obj
 }
 
-fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
+fn execute_job_once(item: String, preclaimed_ms: i64, manual: bool) -> String {
     let id = util::js(item.clone(), "id");
     let name = util::js(item.clone(), "name");
     let when = util::js(item.clone(), "when");
@@ -945,34 +963,31 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
     let mut noops = util::ji(item.clone(), "noop_runs", 0);
     let now_ms = std::time::unix_ms();
 
-    // Check deferUnless gate before running the job.
-    let defer_obj = util::jsub(item.clone(), "deferUnless");
-    if defer_obj != "null" && defer_obj.starts_with("{") {
-        let gate_cmd = util::js(defer_obj.clone(), "command");
-        if !gate_cmd.is_empty() {
-            let gate_unsandboxed = util::jtrue(defer_obj.clone(), "unsandboxed");
-            let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
-            if util::ji(gr, "exit_code", 1) != 0 {
-                let gate_done_ms = std::time::unix_ms();
-                let retry_mins = util::clamp_i64(util::ji(defer_obj, "retryMinutes", 20), 1, 1440);
-                let retry_ms = gate_done_ms + retry_mins * 60000;
-                let prev_last = util::ji(item.clone(), "lastRunAt", 0);
-                let prev_err = util::js(item.clone(), "lastError");
-                let mut upd = update_job_fields(item, prev_runs, noops, retry_ms, prev_last, "deferred", "", retry_ms);
-                if prev_streak > 0 || prev_retrying {
-                    if !prev_err.is_empty() {
-                        upd = util::json_set_field(upd, "lastError", util::jq(prev_err));
+    // Check deferUnless gate on scheduled ticks; explicit manual runs bypass deferUnless so operators
+    // and repair verification can run and clear recovery state without getting bounced by idle gates.
+    if !manual {
+        let defer_obj = util::jsub(item.clone(), "deferUnless");
+        if defer_obj != "null" && defer_obj.starts_with("{") {
+            let gate_cmd = util::js(defer_obj.clone(), "command");
+            if !gate_cmd.is_empty() {
+                let gate_unsandboxed = util::jtrue(defer_obj.clone(), "unsandboxed");
+                let gr = run_shell_command(gate_cmd, gate_unsandboxed, 60000);
+                if util::ji(gr, "exit_code", 1) != 0 {
+                    let gate_done_ms = std::time::unix_ms();
+                    let retry_mins = util::clamp_i64(util::ji(defer_obj, "retryMinutes", 20), 1, 1440);
+                    let retry_ms = gate_done_ms + retry_mins * 60000;
+                    let prev_last = util::ji(item.clone(), "lastRunAt", 0);
+                    let prev_err = util::js(item.clone(), "lastError");
+                    let mut upd = update_job_fields(item, prev_runs, noops, retry_ms, prev_last, "deferred", "", retry_ms);
+                    if prev_streak > 0 {
+                        if !prev_err.is_empty() {
+                            upd = util::json_set_field(upd, "lastError", util::jq(prev_err));
+                        }
+                        upd = util::json_set_field(upd, "failureStreak", format!("{}", prev_streak));
                     }
-                    upd = util::json_set_field(upd, "failureStreak", format!("{}", prev_streak));
-                    let live_now = find_job_by_id(id.clone());
-                    let cur_enabled = if !live_now.is_empty() { util::jbool(live_now, "enabled", true) } else { util::jbool(upd.clone(), "enabled", true) };
-                    if cur_enabled {
-                        let rs = if prev_retrying_since > 0 { prev_retrying_since } else { gate_done_ms };
-                        return apply_retry_fields(upd, true, retry_ms, rs, prev_triage_ms, prev_triage_count);
-                    }
+                    // Deferred waiting on gate is not actively retrying; clear retrying so UI never gets stuck.
                     return apply_retry_fields(upd, false, 0, 0, prev_triage_ms, prev_triage_count);
                 }
-                return apply_retry_fields(upd, false, 0, 0, prev_triage_ms, prev_triage_count);
             }
         }
     }
@@ -1054,15 +1069,32 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
         let live_now = find_job_by_id(id.clone());
         let is_enabled = if !live_now.is_empty() { util::jbool(live_now, "enabled", true) } else { util::jbool(item.clone(), "enabled", true) };
         let new_streak = prev_streak + 1;
+        let max_retries = max_fast_retries(item.clone());
         let retry_ms = compute_retry_next_ms(when.clone(), done_ms, new_streak, item.clone());
-        if is_enabled {
+        if is_enabled && new_streak <= max_retries {
             next_ms = retry_ms;
             retrying = true;
             retry_at_ms = retry_ms;
             retrying_since_ms = if prev_retrying_since > 0 { prev_retrying_since } else { done_ms };
+        } else if is_enabled {
+            // Fast retries exhausted: stop claiming active retry so clients escalate honestly to failed,
+            // while keeping a slow recovery check (hourly or normal schedule, whichever is sooner).
+            let slow_ms = done_ms + 60 * 60000;
+            if next_ms <= done_ms || next_ms > slow_ms {
+                next_ms = slow_ms;
+            }
+            retrying = false;
+            retry_at_ms = 0;
+            retrying_since_ms = 0;
         }
 
-        let retry_label = if is_enabled { util::iso_from_secs(retry_ms / 1000) } else { "paused".to_string() };
+        let retry_label = if retrying {
+            util::iso_from_secs(retry_ms / 1000)
+        } else if is_enabled {
+            format!("failed-next:{}", util::iso_from_secs(next_ms / 1000))
+        } else {
+            "paused".to_string()
+        };
         config::append_schedule_error(format!(
             "{} ERROR [schedule:{}] {} (streak={}, retry_at={}): {}\n",
             util::iso_from_secs(done_ms / 1000),
@@ -1072,8 +1104,10 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
             retry_label,
             util::truncate_utf8(err_msg.clone(), 800)
         ));
-        let log_tail = if is_enabled {
+        let log_tail = if retrying {
             format!("retrying in {}", format_retry_delay(retry_ms - done_ms))
+        } else if is_enabled {
+            format!("fast retries exhausted (max {}); marked failed, next check in {}", max_retries, format_retry_delay(next_ms - done_ms))
         } else {
             "paused; not auto-retrying".to_string()
         };
@@ -1097,8 +1131,8 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
                 new_streak,
                 util::jq(util::truncate_utf8(err_msg.clone(), 1200)),
                 util::jq(util::truncate_utf8(out_text.clone(), 2000)),
-                retry_ms,
-                retrying_since_ms,
+                if retry_at_ms > 0 { format!("{}", retry_at_ms) } else { "null".to_string() },
+                if retrying_since_ms > 0 { format!("{}", retrying_since_ms) } else { "null".to_string() },
                 runs
             );
             let triaged_ms = hooks::trigger_schedule_failure(triage_payload, new_streak, prev_triage_ms, done_ms);
@@ -1114,12 +1148,20 @@ fn execute_job_once(item: String, preclaimed_ms: i64) -> String {
 
         // Suppress chat spam on the first two transient retries; notify on persistent failure (streak 3, then every 12 retries).
         if deliver != "none" && !err_msg.is_empty() && (new_streak == 3 || (new_streak > 3 && (new_streak - 3) % 12 == 0)) {
-            let chat_msg = if is_enabled {
+            let chat_msg = if retrying {
                 format!(
                     "Schedule {} failed ({}x in a row, retrying in {}): {}",
                     name,
                     new_streak,
                     format_retry_delay(retry_ms - done_ms),
+                    util::truncate_utf8(err_msg.clone(), 3000)
+                )
+            } else if is_enabled {
+                format!(
+                    "Schedule {} failed ({}x in a row, next check in {}): {}",
+                    name,
+                    new_streak,
+                    format_retry_delay(next_ms - done_ms),
                     util::truncate_utf8(err_msg.clone(), 3000)
                 )
             } else {
@@ -1211,14 +1253,16 @@ fn merge_run_outcome(latest: String, outcome: String) -> String {
         retry_at = 0;
         retrying_since = 0;
     } else if out_status == "error" && !retrying {
-        let ref_ms = if last_ms > 0 { last_ms } else { std::time::unix_ms() };
         let eff_streak = if out_streak > 0 { out_streak } else { 1 };
-        let when = util::js(obj.clone(), "when");
-        let computed = compute_retry_next_ms(when, ref_ms, eff_streak, obj.clone());
-        obj = util::json_set_field(obj, "nextRunAt", format!("{}", computed));
-        retrying = true;
-        retry_at = computed;
-        if retrying_since <= 0 { retrying_since = ref_ms; }
+        if eff_streak <= max_fast_retries(obj.clone()) {
+            let ref_ms = if last_ms > 0 { last_ms } else { std::time::unix_ms() };
+            let when = util::js(obj.clone(), "when");
+            let computed = compute_retry_next_ms(when, ref_ms, eff_streak, obj.clone());
+            obj = util::json_set_field(obj, "nextRunAt", format!("{}", computed));
+            retrying = true;
+            retry_at = computed;
+            if retrying_since <= 0 { retrying_since = ref_ms; }
+        }
     }
     let prev_lt = util::ji(obj.clone(), "lastTriageAt", 0);
     let out_lt = util::ji(outcome.clone(), "lastTriageAt", 0);
@@ -1301,13 +1345,13 @@ fn try_claim_job_locked(id: String, started_ms: i64, require_due: bool) -> Strin
     item
 }
 
-fn execute_claimed_id(id: String, claimed_ms: i64) {
+fn execute_claimed_id(id: String, claimed_ms: i64, manual: bool) {
     let item = find_job_by_id(id.clone());
     if item.is_empty() {
         clear_running_if_owned(id, claimed_ms);
         return;
     }
-    let updated = execute_job_once(item, claimed_ms);
+    let updated = execute_job_once(item, claimed_ms, manual);
     save_updated_job_and_release(id, updated, claimed_ms);
 }
 
@@ -1316,9 +1360,10 @@ pub fn run_worker_loop(queue: i64) -> i64 {
         match std::sync::channel_recv(queue) {
             Some(payload) => {
                 let id = util::js(payload.clone(), "id");
-                let claimed_ms = util::ji(payload, "startedAt", 0);
+                let claimed_ms = util::ji(payload.clone(), "startedAt", 0);
+                let manual = util::jtrue(payload, "manual");
                 if !id.is_empty() {
-                    execute_claimed_id(id, claimed_ms);
+                    execute_claimed_id(id, claimed_ms, manual);
                 }
             }
             None => {
@@ -1338,7 +1383,7 @@ pub fn run_by_id_status(id: String) -> i64 {
     if item == "BUSY" {
         return 1;
     }
-    let updated = execute_job_once(item, now_ms);
+    let updated = execute_job_once(item, now_ms, true);
     save_updated_job_and_release(id, updated, now_ms);
     2
 }
@@ -1361,11 +1406,11 @@ pub fn trigger_run_by_id(id: String) -> bool {
     }
     let q = sched_queue_handle();
     if q > 0 {
-        let payload = format!("{{\"id\":{},\"startedAt\":{}}}", util::jq(id), now_ms);
+        let payload = format!("{{\"id\":{},\"startedAt\":{},\"manual\":true}}", util::jq(id), now_ms);
         let _ = std::sync::channel_send(q, payload);
         return true;
     }
-    let updated = execute_job_once(item, now_ms);
+    let updated = execute_job_once(item, now_ms, true);
     save_updated_job_and_release(id, updated, now_ms);
     true
 }
@@ -1400,29 +1445,44 @@ pub fn recover_failed_schedules() -> i64 {
         let is_failed = st == "error" || streak > 0;
         if enabled && is_failed && running_started_ms(id) == 0 {
             let eff_streak = if streak > 0 { streak } else { 1 };
-            let delay_ms = compute_retry_delay_secs(eff_streak, item.clone()) * 1000;
-            let base_ms = if last_ms > 0 { last_ms } else { now_ms };
-            let mut target_ms = base_ms + delay_ms;
-            if target_ms < now_ms {
-                target_ms = now_ms;
-            }
-            if defer_ms > target_ms {
-                target_ms = defer_ms;
-            }
-            if defer_ms <= now_ms && next_ms > 0 && next_ms < target_ms {
-                target_ms = next_ms;
-            }
-            if !already_retrying || next_ms <= 0 || next_ms > target_ms || retry_at <= 0 {
+            let max_retries = max_fast_retries(item.clone());
+            let is_deferred_wait = st == "deferred" && defer_ms > now_ms;
+            if is_deferred_wait || eff_streak > max_retries {
                 let rs_prev = util::ji(item.clone(), "retryingSince", 0);
-                let rs = if rs_prev > 0 { rs_prev } else if last_ms > 0 { last_ms } else { now_ms };
-                let lt = util::ji(item.clone(), "lastTriageAt", 0);
-                let tc = util::ji(item.clone(), "triageCount", 0);
-                let mut upd = util::json_set_field(item, "nextRunAt", format!("{}", target_ms));
-                upd = apply_retry_fields(upd, true, target_ms, rs, lt, tc);
-                out = format!("{}{}", out, upd);
-                recovered = recovered + 1;
+                if already_retrying || retry_at > 0 || rs_prev > 0 {
+                    let lt = util::ji(item.clone(), "lastTriageAt", 0);
+                    let tc = util::ji(item.clone(), "triageCount", 0);
+                    let upd = apply_retry_fields(item, false, 0, 0, lt, tc);
+                    out = format!("{}{}", out, upd);
+                    recovered = recovered + 1;
+                } else {
+                    out = format!("{}{}", out, item);
+                }
             } else {
-                out = format!("{}{}", out, item);
+                let delay_ms = compute_retry_delay_secs(eff_streak, item.clone()) * 1000;
+                let base_ms = if last_ms > 0 { last_ms } else { now_ms };
+                let mut target_ms = base_ms + delay_ms;
+                if target_ms < now_ms {
+                    target_ms = now_ms;
+                }
+                if defer_ms > target_ms {
+                    target_ms = defer_ms;
+                }
+                if defer_ms <= now_ms && next_ms > 0 && next_ms < target_ms {
+                    target_ms = next_ms;
+                }
+                if !already_retrying || next_ms <= 0 || next_ms > target_ms || retry_at <= 0 {
+                    let rs_prev = util::ji(item.clone(), "retryingSince", 0);
+                    let rs = if rs_prev > 0 { rs_prev } else if last_ms > 0 { last_ms } else { now_ms };
+                    let lt = util::ji(item.clone(), "lastTriageAt", 0);
+                    let tc = util::ji(item.clone(), "triageCount", 0);
+                    let mut upd = util::json_set_field(item, "nextRunAt", format!("{}", target_ms));
+                    upd = apply_retry_fields(upd, true, target_ms, rs, lt, tc);
+                    out = format!("{}{}", out, upd);
+                    recovered = recovered + 1;
+                } else {
+                    out = format!("{}{}", out, item);
+                }
             }
         } else {
             out = format!("{}{}", out, item);
@@ -1470,10 +1530,10 @@ pub fn tick_due() -> i64 {
             continue;
         }
         if q > 0 {
-            let payload = format!("{{\"id\":{},\"startedAt\":{}}}", util::jq(id), now_ms);
+            let payload = format!("{{\"id\":{},\"startedAt\":{},\"manual\":false}}", util::jq(id), now_ms);
             let _ = std::sync::channel_send(q, payload);
         } else {
-            let updated = execute_job_once(item, now_ms);
+            let updated = execute_job_once(item, now_ms, false);
             save_updated_job_and_release(id, updated, now_ms);
         }
         ran = ran + 1;
@@ -1614,12 +1674,15 @@ pub fn cmd_schedules(args: Vec<String>) -> i64 {
         let after = find_job_by_id(resolved.clone());
         let st = util::js(after.clone(), "lastStatus");
         let err = util::js(after.clone(), "lastError");
-        let is_retrying = util::jtrue(after, "retrying");
+        let is_retrying = util::jtrue(after.clone(), "retrying");
+        let is_enabled = util::jbool(after, "enabled", true);
         if st == "error" {
             if is_retrying {
                 println!("schedule '{}' failed (auto-retry scheduled): {}", target, err);
-            } else {
+            } else if !is_enabled {
                 println!("schedule '{}' failed (paused; not auto-retrying): {}", target, err);
+            } else {
+                println!("schedule '{}' failed (fast retries exhausted; marked failed): {}", target, err);
             }
             return 1;
         }
@@ -1917,7 +1980,7 @@ fn test_failure_retry_backoff_and_recovery() {
     assert_eq!(util::ji(rec_after, "lastTriageAt", 0), 1700000000000);
     std::env::set_var("CARL_SCHED_RETRY_BASE_SECS", "");
 
-    // Startup recovery moves pre-existing failed jobs into immediate retry, while respecting deferRetryAt.
+    // Startup recovery moves pre-existing failed jobs into immediate retry, while clearing stuck retrying on deferred/exhausted jobs.
     let stale_last = std::time::unix_ms() - 120000;
     let stale_next = std::time::unix_ms() + 3400000;
     let future_defer = std::time::unix_ms() + 600000;
@@ -1927,7 +1990,9 @@ fn test_failure_retry_backoff_and_recovery() {
         stale_next
     );
     let deferred = format!(
-        "{{\"id\":\"j-def\",\"name\":\"def-fail\",\"when\":\"0 9 * * *\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":1,\"lastStatus\":\"deferred\",\"lastError\":\"prev\",\"deferRetryAt\":{},\"lastRunAt\":{},\"nextRunAt\":{}}}",
+        "{{\"id\":\"j-def\",\"name\":\"def-fail\",\"when\":\"0 9 * * *\",\"command\":\"/bin/echo ok\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":2,\"retrying\":true,\"retryAt\":{},\"retryingSince\":{},\"lastStatus\":\"deferred\",\"lastError\":\"prev\",\"deferRetryAt\":{},\"lastRunAt\":{},\"nextRunAt\":{}}}",
+        future_defer,
+        stale_last,
         future_defer,
         stale_last,
         future_defer
@@ -1938,8 +2003,54 @@ fn test_failure_retry_backoff_and_recovery() {
     assert!(util::jtrue(jl.clone(), "retrying"));
     assert!(util::ji(jl, "nextRunAt", 0) <= std::time::unix_ms() + 1000);
     let jd = find_job_by_id("j-def");
-    assert!(util::jtrue(jd.clone(), "retrying"));
+    assert!(!util::jtrue(jd.clone(), "retrying"));
+    assert_eq!(util::ji(jd.clone(), "retryAt", 0), 0);
     assert_eq!(util::ji(jd, "nextRunAt", 0), future_defer);
+
+    // Scheduled tick blocked by deferUnless clears retrying instead of getting stuck retrying forever;
+    // manual run_by_id bypasses deferUnless and progressExitCodes clears prior failure state.
+    let gated_due = std::time::unix_ms() - 5000;
+    let gated_job = format!(
+        "{{\"id\":\"j-gated\",\"name\":\"gated-job\",\"when\":\"0 11 * * *\",\"command\":\"exit 75\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"runs\":1,\"noop_runs\":0,\"failureStreak\":2,\"retrying\":true,\"retryAt\":{},\"retryingSince\":{},\"lastStatus\":\"error\",\"lastError\":\"exit 126\",\"nextRunAt\":{},\"deferUnless\":{{\"command\":\"exit 1\",\"retryMinutes\":20,\"unsandboxed\":true}},\"waste\":{{\"progressExitCodes\":[75]}}}}",
+        gated_due,
+        stale_last,
+        gated_due
+    );
+    assert!(save_all(format!("[{}]", gated_job)));
+    assert_eq!(tick_due(), 1);
+    let gd = find_job_by_id("j-gated");
+    assert_eq!(util::js(gd.clone(), "lastStatus"), "deferred");
+    assert!(!util::jtrue(gd.clone(), "retrying"));
+    assert_eq!(util::ji(gd.clone(), "retryAt", 0), 0);
+    assert_eq!(util::ji(gd.clone(), "failureStreak", 0), 2);
+    assert_eq!(util::js(gd, "lastError"), "exit 126");
+    // Manual run bypasses deferUnless; progress exit 75 counts as ok and clears failureStreak/lastError/retrying.
+    assert!(run_by_id("j-gated"));
+    let gm = find_job_by_id("j-gated");
+    assert_eq!(util::js(gm.clone(), "lastStatus"), "ok");
+    assert!(!util::jtrue(gm.clone(), "retrying"));
+    assert_eq!(util::ji(gm.clone(), "failureStreak", 0), 0);
+    assert_eq!(util::js(gm, "lastError"), "");
+
+    // Bounded fast retries: once streak exceeds maxRetries, retrying flips false so UI escalates to failed.
+    let perm_job = format!(
+        "{{\"id\":\"j-perm\",\"name\":\"perm-fail\",\"when\":\"0 9 * * *\",\"command\":\"echo broken >&2; exit 1\",\"deliver\":\"none\",\"enabled\":true,\"unsandboxed\":true,\"maxRetries\":2,\"runs\":0,\"noop_runs\":0,\"nextRunAt\":{},\"lastRunAt\":null,\"lastStatus\":null,\"lastError\":null}}",
+        past
+    );
+    assert!(save_all(format!("[{}]", perm_job)));
+    assert!(run_by_id("j-perm"));
+    assert!(util::jtrue(find_job_by_id("j-perm"), "retrying"));
+    assert!(run_by_id("j-perm"));
+    assert!(util::jtrue(find_job_by_id("j-perm"), "retrying"));
+    assert!(run_by_id("j-perm"));
+    let jp = find_job_by_id("j-perm");
+    assert_eq!(util::ji(jp.clone(), "failureStreak", 0), 3);
+    assert_eq!(util::js(jp.clone(), "lastStatus"), "error");
+    assert!(!util::jtrue(jp.clone(), "retrying"));
+    assert_eq!(util::ji(jp.clone(), "retryAt", 0), 0);
+    assert!(util::ji(jp, "nextRunAt", 0) <= std::time::unix_ms() + 3660000);
+    let api_perm = api_job_by_id_json("j-perm");
+    assert!(api_perm.contains("\"retrying\":false"));
     // Mid-run pause clears retrying/retryAt/retryingSince; mid-run resume activates short backoff retry.
     let paused_latest = "{\"id\":\"j-mid\",\"name\":\"mid\",\"when\":\"every 60m\",\"enabled\":false}";
     let failed_outcome = "{\"runs\":1,\"noop_runs\":0,\"lastRunAt\":1700000000000,\"nextRunAt\":1700000060000,\"lastStatus\":\"error\",\"lastError\":\"boom\",\"failureStreak\":1,\"retrying\":true,\"retryAt\":1700000060000,\"retryingSince\":1700000000000,\"lastTriageAt\":null,\"triageCount\":0}";

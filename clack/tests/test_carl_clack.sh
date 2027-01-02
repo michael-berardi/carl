@@ -109,7 +109,7 @@ if grep -rnE 'CARL_MODEL|CARL_PROVIDER' "$HERE/src/runner.cl" >/dev/null && ! gr
 echo "--- cli"
 toml_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/clack.toml")"
 check "clack.toml name" "$(sed -n 's/^name = "\(.*\)"/\1/p' "$HERE/clack.toml")" "carl"
-check "clack.toml version" "$toml_version" "1.2.15"
+check "clack.toml version" "$toml_version" "1.2.16"
 check "--version" "$("$BIN" --version)" "carl $toml_version"
 contains "--help lists gateway" "$("$BIN" --help)" "carl gateway [--host 127.0.0.1] [--port 8642] [--telegram] [--once]"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits 2" "$?" "2"
@@ -1055,6 +1055,18 @@ out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_SELF_PID=999999 CARL_SCHE
 contains "inherited gateway handles + CARL_SELF_PID do not crash schedules resume" "$out" "resumed schedule"
 out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" CARL_SELF_PID=999999 CARL_SCHED_PID=999999 CARL_SCHED_LOCK=999999 CARL_SCHED_QUEUE=999999 "$BIN" schedules run flaky-job 2>&1)"
 contains "inherited gateway handles + CARL_SELF_PID do not crash schedules run" "$out" "finished: ok"
+# Manual schedules run bypasses deferUnless and clears stuck retrying/failureStreak on progress exit 75
+cat >"$SR/schedules.json" <<JSON
+{"jobs":[{"id":"j-defer","name":"defer-job","when":"0 11 * * *","command":"exit 75","deliver":"none","enabled":true,"unsandboxed":true,"runs":1,"noop_runs":0,"failureStreak":2,"retrying":true,"retryAt":$((NOW_MS + 600000)),"retryingSince":$((NOW_MS - 3600000)),"lastStatus":"deferred","lastError":"exit 126","nextRunAt":$((NOW_MS + 600000)),"deferRetryAt":$((NOW_MS + 600000)),"deferUnless":{"command":"exit 1","retryMinutes":20,"unsandboxed":true},"waste":{"progressExitCodes":[75]}},{"id":"j-exhaust","name":"exhaust-job","when":"0 9 * * *","command":"echo perm-err >&2; exit 1","deliver":"none","enabled":true,"unsandboxed":true,"maxRetries":1,"runs":0,"noop_runs":0,"nextRunAt":$((NOW_MS + 3600000)),"lastRunAt":null,"lastStatus":null,"lastError":null}]}
+JSON
+out="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules run defer-job 2>&1)"
+contains "manual schedules run bypasses deferUnless and succeeds on progress exit" "$out" "finished: ok"
+contains "manual run clears retrying on deferUnless job" "$(cat "$SR/schedules.json")" '"id":"j-defer"'
+check "deferUnless job failureStreak reset to 0" "$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules list | grep -c 'defer-job.*status=ok$')" "1"
+out1="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules run exhaust-job 2>&1 || true)"
+contains "first failure enters auto-retry" "$out1" "auto-retry scheduled"
+out2="$(CARL_HOME="$SR" CARL_STATE_DIR="$SR/state" "$BIN" schedules run exhaust-job 2>&1 || true)"
+contains "exceeding maxRetries escalates from retrying to failed" "$out2" "fast retries exhausted; marked failed"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

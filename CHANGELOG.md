@@ -2,6 +2,11 @@
 
 Releases are tagged `v<version>`; each entry says what changed for an operator.
 
+## 1.2.16 — 2027-01-02
+
+- Bound automatic fast retries (default `maxRetries: 5`, or `CARL_SCHED_MAX_RETRIES`) so persistently failing schedules escalate cleanly to `failed` (`retrying: false`) instead of remaining stuck in `retrying` indefinitely while continuing hourly/scheduled recovery checks.
+- Stop keeping `retrying: true` across `deferUnless` deferrals (and self-heal pre-existing stuck `retrying` flags on startup), and let explicit manual runs (`carl schedules run` and `/api/jobs/:id/run`) bypass `deferUnless` so operators and repair hooks can immediately verify and clear recovery state.
+
 ## 1.2.15 — 2027-01-01
 
 - Automatically retry failed enabled schedules on bounded backoff (1m, 2m, 5m, 10m, then every 15m, capped at the normal interval) until they succeed and resume their normal schedule, recover pre-existing failed schedules into retry mode on gateway startup, expose `retrying` / `retry_at` / `retrying_since` / `last_triage_at` on `/api/jobs` (and camelCase equivalents on `/carl/schedules`), log failures to `logs/schedule-errors.log`, suppress chat spam on the first two transient retries, support an optional `hooks["schedule-failure"]` self-triage hook, and add `carl schedules run|pause|resume`.
